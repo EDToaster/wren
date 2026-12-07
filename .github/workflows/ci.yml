@@ -24,6 +24,8 @@ jobs:
   firmware-nrf52840:
     name: Firmware build & UF2 (Corne nice!nano v2)
     runs-on: ubuntu-latest
+    env:
+      BINDGEN_EXTRA_CLANG_ARGS_thumbv7em_none_eabihf: "-ffreestanding -isystem /usr/include/newlib"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

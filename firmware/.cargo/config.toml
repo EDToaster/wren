@@ -6,3 +6,6 @@ rustflags = [
     "-C", "link-arg=-Tlink.x",
     "-C", "link-arg=--nmagic",
 ]
+
+[env]
+BINDGEN_EXTRA_CLANG_ARGS_thumbv7em_none_eabihf = { value = "-ffreestanding", force = false }
