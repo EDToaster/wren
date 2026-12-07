@@ -31,7 +31,8 @@ pub type Radio = MultiprotocolServiceLayer<'static>;
 static SHORT_EVENTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Nordic reserves 7.5 ms per ACL event by default. A keyboard rarely
-/// needs that airtime; leave room for the second link, scanning, and flash.
+/// needs that airtime; leave room for concurrent host links, the split
+/// link, scanning, and flash.
 /// Both vendor commands must precede connection creation or advertising.
 pub async fn prepare_multirole(stack: &BleStack<'_>) {
     use nrf_sdc::vendor::{NordicCentralAclEventSpacingSet, NordicEventLengthSet};
@@ -125,7 +126,10 @@ pub fn stack<const CENTRAL: bool>(
         .unwrap()
         .adv_count(u8::from(!dongle))
         .unwrap()
-        .buffer_cfg(251, 251, 3, 3)
+        // Six transmit buffers per link, which also sets how many packets
+        // the host stack may queue on one link, so a burst of reports goes
+        // out in one connection event.
+        .buffer_cfg(251, 251, 6, 3)
         .unwrap();
     let rng = RNG.init(Rng::new_blocking(rng));
     // Each image references only one of the two sets of buffers, so the
@@ -150,8 +154,11 @@ fn split_links(
     rng: &'static mut Entropy,
     mpsl: &'static Radio,
 ) -> BleStack<'static> {
-    // Two links with 3 × 251 B RX/TX buffers each, a legacy advertiser,
-    // scanner and subrating fit within 12 KiB by Nordic's sdc.h upper bounds.
+    // Two links with 6 × 251 B TX and 3 × 251 B RX buffers each, a legacy
+    // advertiser, scanner and subrating fit within 12 KiB by Nordic's sdc.h
+    // upper bounds: the dongle's worst case is two central links (2 × 3113),
+    // shared central memory (21), the scanner (720), initiator (384), filter
+    // accept list (68) and subrating on two links (132), 7 551 B.
     static MEM: StaticCell<Mem<12_288>> = StaticCell::new();
     static RES: StaticCell<HostResources<DefaultPacketPool, 2, 6, 1, 6>> = StaticCell::new();
     build(
@@ -172,10 +179,10 @@ fn host_links(
     mpsl: &'static Radio,
 ) -> BleStack<'static> {
     // Nordic's sdc.h upper bounds for one central and four peripheral links
-    // with 3 × 251 B RX/TX buffers each (2315 + 4 × 2435 + 38), the scanner
-    // (720), initiator (384), filter accept list (68), one legacy advertiser
-    // (574) and subrating on five links (312) add up to 14 151 B.
-    static MEM: StaticCell<Mem<18_432>> = StaticCell::new();
+    // with 6 × 251 B TX and 3 × 251 B RX buffers each (3113 + 4 × 3233 + 38),
+    // the scanner (720), initiator (384), filter accept list (68), one legacy
+    // advertiser (574) and subrating on five links (312) add up to 18 141 B.
+    static MEM: StaticCell<Mem<20_480>> = StaticCell::new();
     // Five links, and bonds for four hosts and the other half with room for
     // one that is still pairing.
     static RES: StaticCell<HostResources<DefaultPacketPool, 5, 12, 1, 8>> = StaticCell::new();

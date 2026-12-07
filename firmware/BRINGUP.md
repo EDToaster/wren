@@ -60,7 +60,12 @@ not erase the config or bond partition. Do not drag a raw ELF to the drive.
    again while active: ordinary typing must not restart advertising. Tap that
    same profile to reconnect using its existing bond. With a BLE trace, check
    the negotiated intervals for active and background links rather than
-   assuming the host accepted the requests. Read a complete layer over BLE
+   assuming the host accepted the requests: where the host accepts the
+   request, both should run at 15 ms or less, and switching profiles should
+   cause no connection update. Switch away and back, then type a fast burst
+   at once: there should be no lag and no dropped keys. Rapidly tap keys in
+   a burst over BLE and stop: output should stop at once, without a trailing
+   backlog. Read a complete layer over BLE
    (multiple ATT chunks), compare it with the USB result from step 2, and
    check bond persistence after rebooting both halves.
    On a host that was bonded to an earlier image, forget and re-pair the

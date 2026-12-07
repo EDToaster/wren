@@ -7,10 +7,11 @@
 //! Every profile has its own slot: a bond, the notifications its host
 //! enabled, and at most one link. Hosts of several profiles can be connected
 //! at the same time. Only the host of the *active* profile, the one
-//! [`bus::PROFILE`] names, is sent key reports, and its link is kept fast. The
-//! others see every key released, are asked for slow link parameters, and
-//! still get the battery levels and the configuration service. Switching
-//! profiles therefore does not reconnect anything.
+//! [`bus::PROFILE`] names, is sent key reports. The others see every key
+//! released, and still get the battery levels and the configuration service.
+//! Every link is asked for the same fast parameters, which an idle link
+//! sleeps through on peripheral latency, so switching profiles neither
+//! reconnects nor renegotiates anything.
 //!
 //! The keyboard advertises only while the active profile has no link. A
 //! host in the background can therefore reconnect only then: along with the
@@ -166,11 +167,17 @@ const SETTLE_STEP: Duration = Duration::from_millis(25);
 const SETTLE_STEPS: u8 = 40;
 /// Pause after turning a peer away at the door.
 const WRONG_HOST_BACKOFF: Duration = Duration::from_millis(500);
-/// Lets service discovery finish before the link is slowed down, and an
-/// update of the link parameters finish before the next is asked for.
+/// Lets service discovery finish before link parameters are asked for, and
+/// a refused or failed request settle before the next one.
 const TUNE_DELAY: Duration = Duration::from_secs(1);
 /// How often link parameters are asked for before giving up.
 const TUNE_ATTEMPTS: u8 = 3;
+/// How long a granted request may take to show up as a completed link layer
+/// procedure. The controller confirms a request long before the update.
+const TUNE_WAIT: Duration = Duration::from_secs(2);
+/// How often a host that slows a tuned link down again is asked to undo it,
+/// over the life of the link, before it is left at what it wants.
+const HOST_RECLAIM_ATTEMPTS: u8 = 3;
 /// Room for an encoded `RpcResponse::Error`, small enough for one chunk at
 /// the default MTU.
 const ERROR_RESPONSE_LEN: usize = 8;
@@ -272,9 +279,12 @@ use server::HostServer;
 // Link parameters.
 // ---------------------------------------------------------------------------
 
-/// Asked of the active profile's host once it is trusted: a short interval
-/// for latency, and enough peripheral latency to idle cheaply.
-fn active_params() -> RequestedConnParams {
+/// Asked of every host once it is trusted, whether its profile is active or
+/// in the background: a short interval for latency, and enough peripheral
+/// latency to idle cheaply. A background link sends no reports, so it
+/// already sleeps through up to 30 intervals at a time, and switching
+/// profiles needs no renegotiation that a host may take seconds over.
+fn host_params() -> RequestedConnParams {
     RequestedConnParams {
         min_connection_interval: Duration::from_micros(7_500),
         // Leaves hosts that do not go below 15 ms something to accept.
@@ -286,16 +296,47 @@ fn active_params() -> RequestedConnParams {
     }
 }
 
-/// Asked of a host whose profile is in the background. It is sent no keys,
-/// so its link only has to stay alive, leaving the radio to the active one.
-fn inactive_params() -> RequestedConnParams {
-    RequestedConnParams {
-        min_connection_interval: Duration::from_millis(45),
-        max_connection_interval: Duration::from_millis(60),
-        max_latency: 30,
-        min_event_length: Duration::from_micros(0),
-        max_event_length: Duration::from_micros(0),
-        supervision_timeout: Duration::from_secs(6),
+/// The link runs at an interval `host_params` asks for.
+fn interval_ok(params: ConnParams) -> bool {
+    params.conn_interval <= host_params().max_connection_interval
+}
+
+/// The link runs as `host_params` asks for, idling included.
+fn params_ok(params: ConnParams) -> bool {
+    interval_ok(params) && params.peripheral_latency > 0
+}
+
+/// Asks the host for `host_params`, until it shows up on the link or
+/// `TUNE_ATTEMPTS` requests were made. `params_updated` is signalled for
+/// every completed update of the link parameters.
+async fn request_host_params(stack: &BleStack<'_>, gatt: &Gatt<'_, '_>, params_updated: &Wake) {
+    let params = host_params();
+    if params_ok(gatt.raw().params()) {
+        return;
+    }
+    for _ in 0..TUNE_ATTEMPTS {
+        params_updated.reset();
+        match gatt.raw().update_connection_params(stack, &params).await {
+            Ok(()) => match select(params_updated.wait(), Timer::after(TUNE_WAIT)).await {
+                Either::First(()) => {
+                    // A host that grants the interval but no peripheral
+                    // latency, such as macOS, is not asked again.
+                    if interval_ok(gatt.raw().params()) {
+                        return;
+                    }
+                    // Turned down; let the host settle first.
+                    Timer::after(TUNE_DELAY).await;
+                }
+                Either::Second(()) => {
+                    // The update may have completed without a word.
+                    if params_ok(gatt.raw().params()) {
+                        return;
+                    }
+                }
+            },
+            // The controller is still busy with an earlier procedure.
+            Err(_) => Timer::after(TUNE_DELAY).await,
+        }
     }
 }
 
@@ -404,6 +445,9 @@ struct HostSlot<'a> {
     identity: Cell<Option<Identity>>,
     /// This is the profile that gets the keys.
     active: Cell<bool>,
+    /// The slot left active while a report may have been held or in flight;
+    /// cleared once an empty report has been flushed to the host.
+    release_pending: Cell<bool>,
     /// The link is trusted, so reports may be queued for it.
     up: Cell<bool>,
     /// A new link, handed over by the advertiser.
@@ -411,7 +455,9 @@ struct HostSlot<'a> {
     /// The latest command, with `Clear` outliving `Disconnect`.
     cmd: Signal<NoopRawMutex, SlotCmd>,
     /// Reports for the host, while the profile is active and its link up.
-    hid: Channel<NoopRawMutex, HidReport, 16>,
+    /// As deep as `bus::BLE_HID`, so that a burst of typing or a few radio
+    /// retries do not overflow it.
+    hid: Channel<NoopRawMutex, HidReport, 48>,
     /// A pairing on another link replaced this slot's bond in the stack.
     mend: Wake,
     // One per waiter, so that a change wakes each of them. Every waiter
@@ -420,8 +466,6 @@ struct HostSlot<'a> {
     stop_wake: Wake,
     /// `active` changed, for the reports.
     reports_wake: Wake,
-    /// `active` changed, for the link parameters.
-    tune_wake: Wake,
     /// The transmit power changed.
     power_wake: Wake,
     /// A battery level changed.
@@ -437,6 +481,7 @@ impl HostSlot<'_> {
             locked: Cell::new(true),
             identity: Cell::new(None),
             active: Cell::new(false),
+            release_pending: Cell::new(false),
             up: Cell::new(false),
             link: Signal::new(),
             cmd: Signal::new(),
@@ -444,7 +489,6 @@ impl HostSlot<'_> {
             mend: Signal::new(),
             stop_wake: Signal::new(),
             reports_wake: Signal::new(),
-            tune_wake: Signal::new(),
             power_wake: Signal::new(),
             battery_wake: Signal::new(),
         }
@@ -469,9 +513,13 @@ impl HostSlot<'_> {
         self.active.set(active);
         // Reports are meant for whoever was active when they were made.
         self.hid.clear();
+        if !active {
+            // Latched so a rapid switch away and back still flushes all-keys-up
+            // before sending reports from the new session.
+            self.release_pending.set(true);
+        }
         self.stop_wake.signal(());
         self.reports_wake.signal(());
-        self.tune_wake.signal(());
     }
 
     fn command(&self, cmd: SlotCmd) {
@@ -1079,6 +1127,10 @@ async fn serve<'a>(
     let went_up = Wake::new();
     // The host changed what it is subscribed to.
     let resync = Wake::new();
+    // The link layer finished an update of the link parameters or the PHY,
+    // whoever asked for it.
+    let params_updated = Wake::new();
+    let phy_updated = Wake::new();
     // A reset into the bootloader was granted and must not be lost.
     let reboot = Cell::new(false);
     let id = hosts.next_link();
@@ -1138,6 +1190,7 @@ async fn serve<'a>(
                 // The coordinator sends its current report once it sees
                 // the link; anything older is stale.
                 slot.hid.clear();
+                slot.release_pending.set(false);
                 up.set(true);
                 bus::EVENTS.send(Event::Host(index, true)).await;
                 went_up.signal(());
@@ -1146,6 +1199,10 @@ async fn serve<'a>(
                 Some(GattConnectionEvent::RequestConnectionParams(request)) => {
                     let _ = request.accept(None, stack).await;
                 }
+                Some(GattConnectionEvent::ConnectionParamsUpdated { .. }) => {
+                    params_updated.signal(())
+                }
+                Some(GattConnectionEvent::PhyUpdated { .. }) => phy_updated.signal(()),
                 Some(GattConnectionEvent::Gatt { event }) if gated && !trusted => {
                     if let Ok(reply) = event.reject(AttErrorCode::INSUFFICIENT_AUTHENTICATION) {
                         reply.send().await;
@@ -1225,15 +1282,30 @@ async fn serve<'a>(
         let mut keyboard_told = wanted.keyboard_bytes();
         let mut consumer_told = wanted.consumer_bytes();
         loop {
-            // A host that subscribes late still gets the current state.
-            let woken = select3(slot.hid.receive(), resync.wait(), slot.reports_wake.wait());
-            if let Either3::First(report) = woken.await {
-                wanted = report;
-            }
             if !slot.active.get() {
                 // In the background every key is released, at once.
                 slot.hid.clear();
+                slot.release_pending.set(false);
                 wanted = HidReport::EMPTY;
+            } else if slot.release_pending.get() {
+                // Switched away and back while a notify was in flight: flush
+                // all-keys-up first without discarding newer queued reports.
+                slot.release_pending.set(false);
+                wanted = HidReport::EMPTY;
+            } else {
+                // A host that subscribes late still gets the current state.
+                let woken = select3(slot.hid.receive(), resync.wait(), slot.reports_wake.wait());
+                if let Either3::First(report) = woken.await {
+                    wanted = report;
+                }
+                if !slot.active.get() {
+                    slot.hid.clear();
+                    slot.release_pending.set(false);
+                    wanted = HidReport::EMPTY;
+                } else if slot.release_pending.get() {
+                    slot.release_pending.set(false);
+                    wanted = HidReport::EMPTY;
+                }
             }
             // Never stored in the table, which the other links can read.
             let next = wanted.keyboard_bytes();
@@ -1249,6 +1321,9 @@ async fn serve<'a>(
                     break;
                 }
                 consumer_told = next;
+            }
+            if !slot.active.get() {
+                select(resync.wait(), slot.reports_wake.wait()).await;
             }
         }
     };
@@ -1286,34 +1361,52 @@ async fn serve<'a>(
         }
     };
 
+    // Never returns, so that it never ends the session.
     let tune = async {
         Timer::after(TUNE_DELAY).await;
-        // These are requests the host may turn down.
-        let _ = gatt.raw().set_phy(stack, PhyKind::Le2M).await;
-        loop {
-            let active = slot.active.get();
-            let params = if active {
-                active_params()
-            } else {
-                inactive_params()
-            };
-            for _ in 0..TUNE_ATTEMPTS {
-                if slot.active.get() != active
-                    || gatt
-                        .raw()
-                        .update_connection_params(stack, &params)
-                        .await
-                        .is_ok()
-                {
-                    break;
-                }
-                // The controller is still busy with an earlier update.
+        // One link layer procedure at a time: the controller turns down a
+        // second one while the first is in flight, and the stack does not
+        // pass a failed update on, so the outcome is read off the link.
+        request_host_params(stack, &gatt, &params_updated).await;
+        let had_fast = interval_ok(gatt.raw().params());
+        // A request the host may turn down; retry once if the controller is
+        // still finishing an earlier procedure after a timed-out update.
+        for attempt in 0..2 {
+            phy_updated.reset();
+            if gatt.raw().set_phy(stack, PhyKind::Le2M).await.is_ok() {
+                select(phy_updated.wait(), Timer::after(TUNE_WAIT)).await;
+                break;
+            }
+            if attempt == 0 {
                 Timer::after(TUNE_DELAY).await;
             }
-            while slot.active.get() == active {
-                slot.tune_wake.wait().await;
+        }
+        // Some hosts slow a link down again on their own a while after it
+        // connected. One that granted a short interval is asked to keep
+        // it, a bounded number of times; one that refused is left alone.
+        if had_fast {
+            let mut reclaims = HOST_RECLAIM_ATTEMPTS;
+            // A slowdown may have come in while the PHY was being updated.
+            let mut check_now = !interval_ok(gatt.raw().params());
+            while reclaims > 0 {
+                if !check_now {
+                    params_updated.wait().await;
+                }
+                check_now = false;
+                if interval_ok(gatt.raw().params()) {
+                    continue;
+                }
+                reclaims -= 1;
+                // Gives the host a moment, in case it is about to change its
+                // mind on its own.
+                Timer::after(TUNE_DELAY).await;
+                if interval_ok(gatt.raw().params()) {
+                    continue;
+                }
+                request_host_params(stack, &gatt, &params_updated).await;
             }
         }
+        pending::<()>().await;
     };
 
     // Runs only on a trusted link.
