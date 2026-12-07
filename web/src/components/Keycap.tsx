@@ -10,7 +10,7 @@ export function renderActionKey(action: Action | undefined, layerNames: string[]
     title: l.title,
     content: (
       <>
-        <span className={`key-tap${l.tap.length > 4 ? " key-tap-long" : ""}`}>{l.tap}</span>
+        <span className={`key-tap${l.tap.length > 4 ? " key-tap-long" : l.tap.length > 3 ? " key-tap-text" : ""}`}>{l.tap}</span>
         {l.hold && <span className="key-hold">{l.hold}</span>}
       </>
     ),

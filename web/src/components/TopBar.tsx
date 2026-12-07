@@ -2,6 +2,7 @@ import { BATTERY_UNKNOWN, SPLIT_BASE_INTERVAL_MS, type LiveStatus, type OutputMo
 import { isWebBluetoothSupported, isWebHidSupported } from "../transport";
 import { useDevice } from "../state/device";
 import { Badge, Button, Segmented } from "./ui";
+import wrenLogo from "../assets/wren-logo.webp";
 
 const POWER_TONE: Record<PowerState, "good" | "info" | "accent" | "neutral"> = {
   Active: "good",
@@ -15,15 +16,6 @@ const POWER_LABEL: Record<PowerState, string> = {
   DeepIdle: "Deep idle",
   CoordinatedSleep: "Sleeping",
 };
-
-export function Logo() {
-  return (
-    <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
-      <rect width="32" height="32" rx="8" fill="var(--surface-3)" />
-      <path d="M7 10l4 13 5-9 5 9 4-13" fill="none" stroke="var(--accent)" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
 
 function Battery({ label, pct }: { label: string; pct: number }) {
   const unknown = pct === BATTERY_UNKNOWN || pct > 100;
@@ -79,11 +71,9 @@ export function TopBar() {
   return (
     <header className="topbar">
       <div className="brand">
-        <Logo />
-        <div className="brand-text">
-          <span className="brand-name">Wren</span>
-          <span className="brand-sub">Configurator</span>
-        </div>
+        <img className="brand-logo" src={wrenLogo} alt="Wren" width={75} height={38} draggable={false} />
+        <span className="brand-rule" aria-hidden="true" />
+        <span className="brand-sub">Configurator</span>
       </div>
 
       {ready && connection ? (

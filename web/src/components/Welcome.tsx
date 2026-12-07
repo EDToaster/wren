@@ -4,6 +4,7 @@ import { useDevice } from "../state/device";
 import { Keyboard } from "./Keyboard";
 import { renderActionKey } from "./Keycap";
 import { Button } from "./ui";
+import wrenLogo from "../assets/wren-logo.webp";
 import { defaultCorneLayers } from "../protocol";
 
 const PREVIEW = defaultCorneLayers()[0]!;
@@ -34,6 +35,7 @@ export function Welcome() {
   return (
     <div className="welcome">
       <div className="hero">
+        <img className="hero-logo" src={wrenLogo} alt="Wren" width={252} height={128} draggable={false} />
         <h1>Configure your Wren keyboard</h1>
         <p className="muted">
           Remap keys, tune bilateral hold-tap and combos, and shape the radio power policy of your wireless Corne — live, from the browser, no
