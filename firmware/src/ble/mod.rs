@@ -97,13 +97,11 @@ pub fn stack<const CENTRAL: bool>(
     mpsl: &'static Radio,
 ) -> BleStack<'static> {
     static RNG: StaticCell<Rng<'static, Blocking>> = StaticCell::new();
-    // Two links with 3 × 251 B RX/TX buffers each, a legacy advertiser,
-    // scanner and subrating fit within 12 KiB by Nordic's sdc.h upper bounds.
-    // Builder::build also checks the controller's actual required_memory().
-    static MEM: StaticCell<Mem<12_288>> = StaticCell::new();
-    static RES: StaticCell<HostResources<DefaultPacketPool, 2, 6, 1, 6>> = StaticCell::new();
     let mut builder = nrf_sdc::Builder::new().unwrap().support_le_2m_phy();
     let dongle = CENTRAL && cfg!(feature = "dongle");
+    // The central half of a keyboard serves every BLE host profile at once,
+    // next to its link to the other half.
+    let hosts = CENTRAL && !dongle;
     if CENTRAL {
         builder = builder
             .support_scan()
@@ -120,23 +118,89 @@ pub fn stack<const CENTRAL: bool>(
             .support_dle_peripheral()
             .support_connection_subrating_peripheral();
     }
-    let ctrl = builder
+    let builder = builder
         .central_count(if dongle { 2 } else { u8::from(CENTRAL) })
         .unwrap()
-        .peripheral_count(u8::from(!dongle))
+        .peripheral_count(if hosts { HOST_LINKS } else { u8::from(!dongle) })
         .unwrap()
         .adv_count(u8::from(!dongle))
         .unwrap()
         .buffer_cfg(251, 251, 3, 3)
-        .unwrap()
-        .build(
-            p,
-            RNG.init(Rng::new_blocking(rng)),
-            mpsl,
-            MEM.init_with(Mem::new),
-        )
         .unwrap();
-    trouble_host::new(ctrl, RES.init_with(HostResources::new))
+    let rng = RNG.init(Rng::new_blocking(rng));
+    // Each image references only one of the two sets of buffers, so the
+    // other set does not end up in it.
+    if hosts {
+        host_links(builder, p, rng, mpsl)
+    } else {
+        split_links(builder, p, rng, mpsl)
+    }
+}
+
+/// Host links of the central half: one per BLE host profile.
+const HOST_LINKS: u8 = wren_protocol::MAX_BT_PROFILES as u8;
+const _: () = assert!(HOST_LINKS == 4);
+
+type Entropy = Rng<'static, Blocking>;
+
+/// Buffers of the peripheral half and of the dongle: at most two links.
+fn split_links(
+    builder: nrf_sdc::Builder,
+    p: nrf_sdc::Peripherals<'static>,
+    rng: &'static mut Entropy,
+    mpsl: &'static Radio,
+) -> BleStack<'static> {
+    // Two links with 3 × 251 B RX/TX buffers each, a legacy advertiser,
+    // scanner and subrating fit within 12 KiB by Nordic's sdc.h upper bounds.
+    static MEM: StaticCell<Mem<12_288>> = StaticCell::new();
+    static RES: StaticCell<HostResources<DefaultPacketPool, 2, 6, 1, 6>> = StaticCell::new();
+    build(
+        builder,
+        p,
+        rng,
+        mpsl,
+        MEM.init_with(Mem::new),
+        RES.init_with(HostResources::new),
+    )
+}
+
+/// Buffers of the central half: the other half plus [`HOST_LINKS`] hosts.
+fn host_links(
+    builder: nrf_sdc::Builder,
+    p: nrf_sdc::Peripherals<'static>,
+    rng: &'static mut Entropy,
+    mpsl: &'static Radio,
+) -> BleStack<'static> {
+    // Nordic's sdc.h upper bounds for one central and four peripheral links
+    // with 3 × 251 B RX/TX buffers each (2315 + 4 × 2435 + 38), the scanner
+    // (720), initiator (384), filter accept list (68), one legacy advertiser
+    // (574) and subrating on five links (312) add up to 14 151 B.
+    static MEM: StaticCell<Mem<18_432>> = StaticCell::new();
+    // Five links, and bonds for four hosts and the other half with room for
+    // one that is still pairing.
+    static RES: StaticCell<HostResources<DefaultPacketPool, 5, 12, 1, 8>> = StaticCell::new();
+    build(
+        builder,
+        p,
+        rng,
+        mpsl,
+        MEM.init_with(Mem::new),
+        RES.init_with(HostResources::new),
+    )
+}
+
+/// Starts the controller and the host stack on the given buffers.
+/// `Builder::build` checks the controller's actual `required_memory()`.
+fn build<const MEM: usize, const CONNS: usize, const CHANNELS: usize, const BONDS: usize>(
+    builder: nrf_sdc::Builder,
+    p: nrf_sdc::Peripherals<'static>,
+    rng: &'static mut Entropy,
+    mpsl: &'static Radio,
+    mem: &'static mut Mem<MEM>,
+    resources: &'static mut HostResources<DefaultPacketPool, CONNS, CHANNELS, 1, BONDS>,
+) -> BleStack<'static> {
+    let ctrl = builder.build(p, rng, mpsl, mem).unwrap();
+    trouble_host::new(ctrl, resources)
         .set_random_address(address())
         .set_io_capabilities(trouble_host::IoCapabilities::NoInputNoOutput)
         .build()

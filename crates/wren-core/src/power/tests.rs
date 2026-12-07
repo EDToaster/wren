@@ -544,6 +544,560 @@ fn advertising_backoff_stops_instead_of_advertising_forever() {
     assert_eq!(manager.last_activity_ms(), day_ms + 3_000);
 }
 
+// ---------------------------------------------------------------------
+// Advertising control for several BLE hosts
+// ---------------------------------------------------------------------
+
+/// A policy that never sleeps, so the backoff can run to its end.
+const NO_SLEEP: PowerPolicy = PowerPolicy {
+    sleep_timeout_ms: 0,
+    ..POLICY
+};
+
+/// A started central with the split link up and no BLE host, at 0. It
+/// scans nothing and advertises `Fast`.
+fn hostless_central() -> PowerManager {
+    let mut manager = PowerManager::central(0);
+    let _ = manager.start(0, &NO_SLEEP);
+    let _ = manager.on_split_connected(true, 0, &NO_SLEEP);
+    assert_eq!(manager.adv_mode(), AdvMode::Fast);
+    assert_eq!(manager.scan_mode(), ScanMode::Stopped);
+    assert!(!manager.adv_suppressed());
+    manager
+}
+
+/// The advertising commands of a log.
+fn adv_changes(log: &[(u64, PowerCommand)]) -> Vec<(u64, AdvMode)> {
+    log.iter()
+        .filter_map(|&(at, command)| match command {
+            SetAdvDuty(mode) => Some((at, mode)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn suppressing_stops_advertising_at_once() {
+    let mut manager = hostless_central();
+
+    let commands = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Stopped)]);
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(manager.adv_suppressed());
+    // It is no activity.
+    assert_eq!(manager.last_activity_ms(), 0);
+
+    // Suppressing again changes nothing.
+    assert!(
+        manager
+            .set_adv_suppressed(true, 1_500, &NO_SLEEP)
+            .is_empty()
+    );
+    assert!(manager.adv_suppressed());
+
+    // It also stops advertising that had already slowed down.
+    let mut manager = hostless_central();
+    let log = run_until(&mut manager, &NO_SLEEP, 0, ADV_FAST_WINDOW_MS);
+    assert_eq!(adv_changes(&log), [(ADV_FAST_WINDOW_MS, AdvMode::Slow)]);
+    let commands = manager.set_adv_suppressed(true, ADV_FAST_WINDOW_MS + 1, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Stopped)]);
+}
+
+#[test]
+fn suppressed_advertising_is_not_restarted_by_activity() {
+    let mut manager = hostless_central();
+    let _ = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+
+    // Typing right away, and typing after a long idle time.
+    assert!(manager.on_activity(2_000, &NO_SLEEP).is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    let day_ms = 24 * HOUR_MS;
+    let log = run_until(&mut manager, &NO_SLEEP, 2_000, day_ms);
+    assert_eq!(adv_changes(&log), [], "the backoff has nothing to do");
+    let commands = manager.on_activity(day_ms, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetSplitSubrate(1)]);
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert_eq!(manager.last_activity_ms(), day_ms);
+
+    // Plugging USB in or out counts as activity, and does not restart it
+    // either.
+    let commands = manager.on_host_connected(true, false, day_ms + 1_000, &NO_SLEEP);
+    assert!(!commands.iter().any(|c| matches!(c, SetAdvDuty(_))));
+    let commands = manager.on_host_connected(false, false, day_ms + 2_000, &NO_SLEEP);
+    assert!(!commands.iter().any(|c| matches!(c, SetAdvDuty(_))));
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(manager.adv_suppressed());
+}
+
+#[test]
+fn suppressed_advertising_is_not_restarted_by_a_lost_host() {
+    let mut manager = hostless_central();
+    let _ = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+
+    // Reporting "still disconnected" does nothing.
+    assert!(
+        manager
+            .on_host_connected(false, false, 2_000, &NO_SLEEP)
+            .is_empty()
+    );
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    // The host comes back by itself and is lost again: without the
+    // suppression this would advertise `Fast`.
+    let commands = manager.on_host_connected(false, true, 3_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetHostTxPower(0)]);
+    assert!(manager.adv_suppressed(), "connecting does not lift it");
+    let commands = manager.on_host_connected(false, false, 4_000, &NO_SLEEP);
+    assert!(commands.is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(!manager.ble_connected());
+
+    // Nor by typing afterwards, nor by waiting.
+    assert!(manager.on_activity(4_500, &NO_SLEEP).is_empty());
+    let log = run_until(&mut manager, &NO_SLEEP, 4_500, HOUR_MS);
+    assert_eq!(adv_changes(&log), []);
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+}
+
+#[test]
+fn lifting_the_suppression_advertises_fast_without_a_host() {
+    let mut manager = hostless_central();
+    let _ = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+    let _ = run_until(&mut manager, &NO_SLEEP, 1_000, 50_000);
+
+    let commands = manager.set_adv_suppressed(false, 50_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    assert_eq!(manager.adv_mode(), AdvMode::Fast);
+    assert!(!manager.adv_suppressed());
+    assert_eq!(manager.last_activity_ms(), 0, "it is no activity");
+
+    // The backoff starts over from that moment.
+    let log = run_until(&mut manager, &NO_SLEEP, 50_000, HOUR_MS);
+    assert_eq!(
+        adv_changes(&log),
+        [
+            (50_000 + ADV_FAST_WINDOW_MS, AdvMode::Slow),
+            (
+                50_000 + ADV_FAST_WINDOW_MS + ADV_SLOW_WINDOW_MS,
+                AdvMode::Stopped
+            ),
+        ]
+    );
+
+    // And activity and a lost host restart advertising as before.
+    let commands = manager.on_activity(HOUR_MS, &NO_SLEEP);
+    assert_eq!(
+        commands.as_slice(),
+        [SetAdvDuty(AdvMode::Fast), SetSplitSubrate(1)]
+    );
+    let commands = manager.on_host_connected(false, true, HOUR_MS + 1_000, &NO_SLEEP);
+    assert_eq!(
+        commands.as_slice(),
+        [SetHostTxPower(0), SetAdvDuty(AdvMode::Stopped)]
+    );
+    let commands = manager.on_host_connected(false, false, HOUR_MS + 2_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+}
+
+#[test]
+fn lifting_the_suppression_keeps_advertising_stopped_with_a_host() {
+    // Suppressed while the active profile is connected.
+    let mut manager = linked_central();
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(manager.set_adv_suppressed(true, 1_000, &POLICY).is_empty());
+    assert!(manager.adv_suppressed());
+
+    let commands = manager.set_adv_suppressed(false, 2_000, &POLICY);
+    assert!(commands.is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(!manager.adv_suppressed());
+    assert!(manager.ble_connected());
+
+    // Suppressed without a host, which then connects before the
+    // suppression is lifted.
+    let mut manager = hostless_central();
+    let _ = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+    let _ = manager.on_host_connected(false, true, 2_000, &NO_SLEEP);
+    let commands = manager.set_adv_suppressed(false, 3_000, &NO_SLEEP);
+    assert!(commands.is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(!manager.adv_suppressed());
+
+    // Once it is lifted, losing that host advertises again.
+    let commands = manager.on_host_connected(false, false, 4_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+}
+
+#[test]
+fn rearm_restarts_fast_advertising_after_the_backoff_slowed_down() {
+    let mut manager = hostless_central();
+    let log = run_until(&mut manager, &NO_SLEEP, 0, 100_000);
+    assert_eq!(adv_changes(&log), [(ADV_FAST_WINDOW_MS, AdvMode::Slow)]);
+    assert_eq!(manager.adv_mode(), AdvMode::Slow);
+
+    let commands = manager.rearm_advertising(100_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    assert_eq!(manager.adv_mode(), AdvMode::Fast);
+    assert_eq!(manager.last_activity_ms(), 0, "it is no activity");
+
+    // A fresh, full window.
+    let log = run_until(&mut manager, &NO_SLEEP, 100_000, HOUR_MS);
+    assert_eq!(
+        adv_changes(&log),
+        [
+            (100_000 + ADV_FAST_WINDOW_MS, AdvMode::Slow),
+            (
+                100_000 + ADV_FAST_WINDOW_MS + ADV_SLOW_WINDOW_MS,
+                AdvMode::Stopped
+            ),
+        ]
+    );
+}
+
+#[test]
+fn rearm_restarts_fast_advertising_after_the_backoff_stopped() {
+    let mut manager = hostless_central();
+    let log = run_until(&mut manager, &NO_SLEEP, 0, HOUR_MS);
+    assert_eq!(
+        adv_changes(&log),
+        [
+            (ADV_FAST_WINDOW_MS, AdvMode::Slow),
+            (ADV_FAST_WINDOW_MS + ADV_SLOW_WINDOW_MS, AdvMode::Stopped),
+        ]
+    );
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    let commands = manager.rearm_advertising(HOUR_MS, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    assert_eq!(manager.adv_mode(), AdvMode::Fast);
+    assert_eq!(
+        manager.next_deadline_ms(&NO_SLEEP),
+        Some(HOUR_MS + ADV_FAST_WINDOW_MS)
+    );
+}
+
+#[test]
+fn rearm_extends_a_fast_window_that_is_still_running() {
+    let mut manager = hostless_central();
+    let _ = run_until(&mut manager, &NO_SLEEP, 0, 20_000);
+    assert_eq!(manager.adv_mode(), AdvMode::Fast);
+
+    // Nothing to command, but the 30 s count from now.
+    assert!(manager.rearm_advertising(20_000, &NO_SLEEP).is_empty());
+    let log = run_until(&mut manager, &NO_SLEEP, 20_000, 100_000);
+    assert_eq!(
+        adv_changes(&log),
+        [(20_000 + ADV_FAST_WINDOW_MS, AdvMode::Slow)]
+    );
+}
+
+#[test]
+fn rearm_lifts_the_suppression() {
+    let mut manager = hostless_central();
+    let _ = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    let commands = manager.rearm_advertising(2_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    assert!(!manager.adv_suppressed());
+
+    // Advertising behaves as if it had never been suppressed.
+    let log = run_until(&mut manager, &NO_SLEEP, 2_000, HOUR_MS);
+    assert_eq!(
+        adv_changes(&log),
+        [
+            (2_000 + ADV_FAST_WINDOW_MS, AdvMode::Slow),
+            (
+                2_000 + ADV_FAST_WINDOW_MS + ADV_SLOW_WINDOW_MS,
+                AdvMode::Stopped
+            ),
+        ]
+    );
+    let commands = manager.on_activity(HOUR_MS, &NO_SLEEP);
+    assert_eq!(
+        commands.as_slice(),
+        [SetAdvDuty(AdvMode::Fast), SetSplitSubrate(1)]
+    );
+}
+
+#[test]
+fn rearm_does_not_advertise_while_a_host_is_connected() {
+    let mut manager = linked_central();
+    assert!(manager.rearm_advertising(1_000, &POLICY).is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    // It still lifts a suppression, so that losing the host advertises.
+    let _ = manager.set_adv_suppressed(true, 2_000, &POLICY);
+    assert!(manager.rearm_advertising(3_000, &POLICY).is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(!manager.adv_suppressed());
+    assert!(manager.ble_connected());
+
+    let log = run_until(&mut manager, &POLICY, 3_000, 10 * 60_000);
+    assert_eq!(adv_changes(&log), []);
+
+    let commands = manager.on_host_connected(false, false, 10 * 60_000, &POLICY);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+}
+
+#[test]
+fn switching_between_disconnected_profiles_restarts_the_fast_window() {
+    // Profile 0 is the active one and never connects: its advertising
+    // slows down.
+    let mut manager = hostless_central();
+    let _ = run_until(&mut manager, &NO_SLEEP, 0, 60_000);
+    assert_eq!(manager.adv_mode(), AdvMode::Slow);
+
+    // The user selects profile 1, also disconnected. The link state does
+    // not change, so only the re-arm restarts advertising.
+    assert!(
+        manager
+            .on_host_connected(false, false, 60_000, &NO_SLEEP)
+            .is_empty()
+    );
+    let commands = manager.rearm_advertising(60_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+
+    // Profile 1 is disconnected on purpose ...
+    let commands = manager.set_adv_suppressed(true, 70_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Stopped)]);
+    // ... and tapping its select key again advertises for it.
+    let commands = manager.rearm_advertising(80_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    assert!(!manager.adv_suppressed());
+
+    // Selecting profile 2, which is connected in the background, stops
+    // advertising and does not start it again.
+    let commands = manager.on_host_connected(false, true, 90_000, &NO_SLEEP);
+    assert_eq!(
+        commands.as_slice(),
+        [SetHostTxPower(0), SetAdvDuty(AdvMode::Stopped)]
+    );
+    assert!(manager.rearm_advertising(90_000, &NO_SLEEP).is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+}
+
+#[test]
+fn suppression_does_not_affect_the_split_scan() {
+    // A central without peripheral and without host scans and advertises.
+    let mut manager = PowerManager::central(0);
+    let _ = manager.start(0, &NO_SLEEP);
+    assert_eq!(manager.scan_mode(), ScanMode::Fast);
+
+    let commands = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Stopped)]);
+    assert_eq!(manager.scan_mode(), ScanMode::Fast);
+
+    // The scan backs off on its own schedule, counted from the start.
+    let log = without_battery(run_until(&mut manager, &NO_SLEEP, 1_000, HOUR_MS));
+    assert_eq!(
+        log,
+        [
+            (SCAN_FAST_WINDOW_MS, SetScanDuty(ScanMode::Slow)),
+            (
+                SCAN_FAST_WINDOW_MS + SCAN_SLOW_WINDOW_MS,
+                SetScanDuty(ScanMode::Stopped)
+            ),
+        ]
+    );
+
+    // Activity restarts the scan, and only the scan.
+    let commands = manager.on_activity(HOUR_MS, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Fast)]);
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    // The split link coming and going drives the scan as usual.
+    let commands = manager.on_split_connected(true, HOUR_MS + 1_000, &NO_SLEEP);
+    assert!(commands.contains(&SetScanDuty(ScanMode::Stopped)));
+    assert!(!commands.iter().any(|c| matches!(c, SetAdvDuty(_))));
+    let commands = manager.on_split_connected(false, HOUR_MS + 2_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Fast)]);
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    // Lifting the suppression, either way, leaves the scan window alone.
+    let commands = manager.set_adv_suppressed(false, HOUR_MS + 10_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    let _ = manager.set_adv_suppressed(true, HOUR_MS + 11_000, &NO_SLEEP);
+    let commands = manager.rearm_advertising(HOUR_MS + 12_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    assert_eq!(manager.scan_mode(), ScanMode::Fast);
+    assert_eq!(
+        manager.next_deadline_ms(&NO_SLEEP),
+        Some(HOUR_MS + 2_000 + SCAN_FAST_WINDOW_MS),
+        "the scan window still counts from the link loss"
+    );
+}
+
+#[test]
+fn suppression_has_no_effect_on_the_peripheral() {
+    let mut manager = PowerManager::peripheral(0);
+    let _ = manager.start(0, &NO_SLEEP);
+    assert_eq!(manager.adv_mode(), AdvMode::Fast);
+
+    // The flag is recorded, but the peripheral keeps advertising for the
+    // central, with an unchanged window.
+    assert!(
+        manager
+            .set_adv_suppressed(true, 1_000, &NO_SLEEP)
+            .is_empty()
+    );
+    assert!(manager.adv_suppressed());
+    assert_eq!(manager.adv_mode(), AdvMode::Fast);
+    assert_eq!(manager.scan_mode(), ScanMode::Stopped);
+
+    let log = run_until(&mut manager, &NO_SLEEP, 1_000, HOUR_MS);
+    assert_eq!(
+        adv_changes(&log),
+        [
+            (ADV_FAST_WINDOW_MS, AdvMode::Slow),
+            (ADV_FAST_WINDOW_MS + ADV_SLOW_WINDOW_MS, AdvMode::Stopped),
+        ]
+    );
+
+    // A keypress restarts it although the flag is set.
+    let commands = manager.on_activity(HOUR_MS, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+
+    // So does losing the central.
+    let commands = manager.on_split_connected(true, HOUR_MS + 1_000, &NO_SLEEP);
+    assert!(commands.contains(&SetAdvDuty(AdvMode::Stopped)));
+    let commands = manager.on_split_connected(false, HOUR_MS + 2_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    assert!(manager.adv_suppressed());
+
+    // Lifting it, either way, neither starts nor restarts anything.
+    let _ = run_until(&mut manager, &NO_SLEEP, HOUR_MS + 2_000, 2 * HOUR_MS);
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(
+        manager
+            .set_adv_suppressed(false, 2 * HOUR_MS, &NO_SLEEP)
+            .is_empty()
+    );
+    assert!(!manager.adv_suppressed());
+    assert!(manager.rearm_advertising(2 * HOUR_MS, &NO_SLEEP).is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    // While the central is connected, they do not make it advertise.
+    let mut manager = PowerManager::peripheral(0);
+    let _ = manager.start(0, &NO_SLEEP);
+    let _ = manager.on_split_connected(true, 100, &NO_SLEEP);
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(manager.set_adv_suppressed(false, 200, &NO_SLEEP).is_empty());
+    assert!(manager.rearm_advertising(300, &NO_SLEEP).is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+}
+
+#[test]
+fn suppressing_before_the_first_event_starts_without_advertising() {
+    let mut manager = PowerManager::central(0);
+    let commands = manager.set_adv_suppressed(true, 40, &POLICY);
+    assert_eq!(
+        commands.as_slice(),
+        [
+            SetSplitTxPower(-4),
+            SetHostTxPower(0),
+            SetScanDuty(ScanMode::Fast),
+            SampleBattery,
+        ]
+    );
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(manager.adv_suppressed());
+
+    // The re-arm starts a manager as well.
+    let mut manager = PowerManager::central(0);
+    let commands = manager.rearm_advertising(40, &POLICY);
+    assert_eq!(
+        commands.as_slice(),
+        [
+            SetSplitTxPower(-4),
+            SetHostTxPower(0),
+            SetScanDuty(ScanMode::Fast),
+            SetAdvDuty(AdvMode::Fast),
+            SampleBattery,
+        ]
+    );
+    assert_eq!(
+        manager.next_deadline_ms(&POLICY),
+        Some(5_000),
+        "neither call is activity"
+    );
+}
+
+#[test]
+fn advertising_control_does_nothing_once_asleep() {
+    // Waiting for the peripheral's sleep acknowledgement: the flag is
+    // recorded, but the radio stays as the sleep entry left it.
+    let mut manager = PowerManager::central(0);
+    let _ = manager.start(0, &POLICY);
+    let _ = manager.on_split_connected(true, 0, &POLICY);
+    let _ = run_until(&mut manager, &POLICY, 0, HOUR_MS);
+    assert!(manager.is_sleeping());
+    assert!(!manager.is_off());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+
+    assert!(manager.rearm_advertising(HOUR_MS + 1, &POLICY).is_empty());
+    assert!(
+        manager
+            .set_adv_suppressed(false, HOUR_MS + 2, &POLICY)
+            .is_empty()
+    );
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(
+        manager
+            .set_adv_suppressed(true, HOUR_MS + 3, &POLICY)
+            .is_empty()
+    );
+    assert!(manager.adv_suppressed());
+    assert!(manager.is_sleeping());
+
+    // The grace period still ends on time, and afterwards nothing is
+    // recorded any more.
+    let commands = manager.set_adv_suppressed(false, HOUR_MS + SLEEP_ACK_GRACE_MS, &POLICY);
+    assert_eq!(commands.as_slice(), [EnterSystemOff]);
+    assert!(manager.is_off());
+    assert!(!manager.adv_suppressed());
+
+    assert!(
+        manager
+            .set_adv_suppressed(true, HOUR_MS + 1_000, &POLICY)
+            .is_empty()
+    );
+    assert!(!manager.adv_suppressed(), "off: not recorded");
+    assert!(
+        manager
+            .rearm_advertising(HOUR_MS + 2_000, &POLICY)
+            .is_empty()
+    );
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert_eq!(manager.next_deadline_ms(&POLICY), None);
+}
+
+#[test]
+fn suppressed_advertising_stays_off_through_sleep_entry() {
+    // Nothing to stop when the sleep timeout is reached.
+    let policy = PowerPolicy {
+        short_idle_ms: 1_000,
+        deep_idle_ms: 2_000,
+        sleep_timeout_ms: 10_000,
+        ..POLICY
+    };
+    let mut manager = PowerManager::central(0);
+    let _ = manager.start(0, &policy);
+    let _ = manager.on_split_connected(true, 0, &policy);
+    let _ = manager.set_adv_suppressed(true, 500, &policy);
+
+    let log = without_battery(run_until(&mut manager, &policy, 500, 10_000));
+    assert_eq!(
+        log,
+        [
+            (1_000, SetSplitSubrate(4)),
+            (2_000, SetSplitSubrate(16)),
+            (10_000, SendSplitSleep),
+        ]
+    );
+}
+
 #[test]
 fn suggested_radio_parameters() {
     assert_eq!(ScanMode::Fast.duty_percent(), 20);

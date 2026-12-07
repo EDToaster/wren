@@ -39,6 +39,10 @@ export const ACTION_VECTORS: [string, Action, string][] = [
   ["OutputToggle", { kind: "OutputToggle" }, "09"],
   ["Bootloader", { kind: "Bootloader" }, "0a"],
   ["SleepNow", { kind: "SleepNow" }, "0b"],
+  ["BtDisconnect(0)", { kind: "BtDisconnect", profile: 0 }, "0c 00"],
+  ["BtDisconnect(1)", { kind: "BtDisconnect", profile: 1 }, "0c 01"],
+  ["BtDisconnect(2)", { kind: "BtDisconnect", profile: 2 }, "0c 02"],
+  ["BtDisconnect(3)", { kind: "BtDisconnect", profile: 3 }, "0c 03"],
 ];
 
 export const HML_HEX = "00 01 98 02 af 01 96 01 01 c0 9f f0 87 fc 71";

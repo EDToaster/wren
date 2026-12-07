@@ -248,6 +248,32 @@ fn set_key_rejects_invalid_targets_and_actions() {
         set(0, 0, Action::key(KeyCode(0x1234))),
         RpcError::InvalidParameter,
     );
+    assert_rejected(set(0, 0, Action::BtSelect(4)), RpcError::InvalidParameter);
+    assert_rejected(
+        set(0, 0, Action::BtDisconnect(4)),
+        RpcError::InvalidParameter,
+    );
+}
+
+#[test]
+fn set_key_accepts_bt_disconnect_for_every_profile_slot() {
+    let (mut config, mut state) = setup();
+    for profile in 0..=3u8 {
+        let request = RpcRequest::SetKey {
+            layer: 1,
+            key_index: 36 + profile,
+            action: Action::BtDisconnect(profile),
+        };
+        assert_eq!(
+            handle_rpc_request(request, &mut config, &mut state),
+            (RpcResponse::Ok, RpcSideEffect::None)
+        );
+        assert_eq!(
+            config.action_at(1, 36 + profile),
+            Action::BtDisconnect(profile)
+        );
+    }
+    assert!(state.status.config_dirty);
 }
 
 #[test]

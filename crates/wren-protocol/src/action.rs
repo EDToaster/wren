@@ -54,9 +54,11 @@ pub enum Action {
         /// Modifiers sent with `tap_code`.
         tap_mods: Modifiers,
     },
-    /// `7`: switches the active BLE host profile (`0..4`).
+    /// `7`: makes a BLE host profile slot (`0..MAX_BT_PROFILES`) the active
+    /// one, which receives HID reports. Other connected BLE hosts stay
+    /// connected; their links are relaxed to low-power connection parameters.
     BtSelect(u8),
-    /// `8`: clears the bond of the currently selected BLE host profile.
+    /// `8`: disconnects the active BLE host profile and erases its bond.
     BtClear,
     /// `9`: toggles the USB versus BLE host output preference.
     OutputToggle,
@@ -65,6 +67,15 @@ pub enum Action {
     Bootloader,
     /// `11`: triggers an immediate coordinated deep sleep.
     SleepNow,
+    /// `12`: disconnects the BLE host in the given profile slot
+    /// (`0..MAX_BT_PROFILES`) without erasing its bond, so that host can
+    /// reconnect later. Useful when several BLE hosts are connected at once;
+    /// other slots are unaffected. Use [`Action::BtClear`] to also erase the
+    /// bond.
+    ///
+    /// Appended after the original variants so that discriminants `0..=11`,
+    /// and every config already stored in flash, keep their encoding.
+    BtDisconnect(u8),
 }
 
 impl Action {
@@ -217,15 +228,62 @@ mod tests {
 
     #[test]
     fn max_encoded_len_is_the_worst_case_hold_tap() {
-        let worst = Action::HoldTap {
-            profile_id: u8::MAX,
-            hold_code: KeyCode(u16::MAX),
-            hold_mods: Modifiers::ALL,
-            tap_code: KeyCode(u16::MAX),
-            tap_mods: Modifiers::ALL,
-        };
+        // Every variant with each field at the value that encodes longest.
+        let worst_cases = [
+            (Action::NoOp, 1),
+            (Action::Transparent, 1),
+            (
+                Action::Key {
+                    code: KeyCode(u16::MAX),
+                    mods: Modifiers::ALL,
+                },
+                5,
+            ),
+            (Action::MomentaryLayer(u8::MAX), 2),
+            (Action::ToggleLayer(u8::MAX), 2),
+            (
+                Action::HoldTap {
+                    profile_id: u8::MAX,
+                    hold_code: KeyCode(u16::MAX),
+                    hold_mods: Modifiers::ALL,
+                    tap_code: KeyCode(u16::MAX),
+                    tap_mods: Modifiers::ALL,
+                },
+                10,
+            ),
+            (
+                Action::LayerTap {
+                    profile_id: u8::MAX,
+                    layer: u8::MAX,
+                    tap_code: KeyCode(u16::MAX),
+                    tap_mods: Modifiers::ALL,
+                },
+                7,
+            ),
+            (Action::BtSelect(u8::MAX), 2),
+            (Action::BtClear, 1),
+            (Action::OutputToggle, 1),
+            (Action::Bootloader, 1),
+            (Action::SleepNow, 1),
+            (Action::BtDisconnect(u8::MAX), 2),
+        ];
         let mut buf = [0u8; 16];
-        let encoded = postcard::to_slice(&worst, &mut buf).unwrap();
-        assert_eq!(encoded.len(), Action::MAX_ENCODED_LEN);
+        for (action, expected_len) in worst_cases {
+            let encoded = postcard::to_slice(&action, &mut buf).unwrap();
+            assert_eq!(encoded.len(), expected_len, "{action:?}");
+        }
+        let longest = worst_cases.iter().map(|(_, len)| *len).max();
+        assert_eq!(longest, Some(Action::MAX_ENCODED_LEN));
+    }
+
+    #[test]
+    fn bt_disconnect_is_discriminant_12_followed_by_the_slot() {
+        for slot in 0..crate::constants::MAX_BT_PROFILES as u8 {
+            let action = Action::BtDisconnect(slot);
+            let mut buf = [0u8; Action::MAX_ENCODED_LEN];
+            let encoded = postcard::to_slice(&action, &mut buf).unwrap();
+            assert_eq!(encoded, [12, slot]);
+            assert_eq!(postcard::from_bytes::<Action>(&[12, slot]), Ok(action));
+        }
     }
 }

@@ -103,6 +103,9 @@ pub enum SystemEvent {
     /// Enter coordinated deep sleep now
     /// ([`PowerManager::request_sleep_now`](crate::PowerManager::request_sleep_now)).
     SleepNow,
+    /// Disconnect the given BLE host profile (`0..4`) without clearing its
+    /// bond.
+    BtDisconnect(u8),
 }
 
 /// Everything one [`KeymapEngine`](crate::KeymapEngine) step produced.

@@ -13,7 +13,8 @@ use wren_core::{
     SystemEvent,
 };
 use wren_protocol::{
-    PowerPolicy, RpcResponse, SplitCentralCommand as Command, SplitPeripheralEvent as Remote,
+    MAX_BT_PROFILES, PowerPolicy, RpcResponse, SplitCentralCommand as Command,
+    SplitPeripheralEvent as Remote,
 };
 
 fn now() -> u64 {
@@ -50,6 +51,12 @@ fn command(slot: usize, cmd: Command) {
     if q.try_send(cmd).is_err() && cmd == Command::EnterSleep {
         q.clear();
         let _ = q.try_send(cmd);
+    }
+}
+fn send_host_cmd(cmd: HostCmd) {
+    if HOST_CMD.try_send(cmd).is_err() {
+        HOST_CMD.clear();
+        let _ = HOST_CMD.try_send(cmd);
     }
 }
 fn sync_peer(slot: usize, policy: &PowerPolicy) {
@@ -109,7 +116,8 @@ struct Central<'a> {
     links: [bool; 2],
     ack: [bool; 2],
     route: ActiveTransport,
-    profile_gen: u32,
+    host_links: [bool; MAX_BT_PROFILES],
+    manual_disconnect: [bool; MAX_BT_PROFILES],
     // In dongle mode the main manager tracks whether ANY split link is up
     // for subrating/sleep. A second manager tracks whether ALL are found so
     // scanning for the other half still backs off independently.
@@ -124,27 +132,118 @@ impl Central<'_> {
             self.route = next;
         }
     }
-    fn profile(&mut self, slot: u8) {
-        self.profile_gen = self.profile_gen.wrapping_add(1);
+    fn active_ble_connected(&self) -> bool {
+        self.host_links[usize::from(self.rpc.status.active_bt_profile)]
+    }
+    fn select_host(&mut self, slot: u8, t: u64) -> bool {
+        let policy = &self.config.power_policy;
+        self.manual_disconnect[usize::from(slot)] = false;
+        if slot == self.rpc.status.active_bt_profile {
+            return apply(self.power.rearm_advertising(t, policy), self.links);
+        }
         self.rpc.status.active_bt_profile = slot;
         BLE_HID.clear();
-        PROFILE.sender().send((slot, self.profile_gen));
+        PROFILE.sender().send(slot);
+        let ble = self.active_ble_connected();
+        let usb = self.power.usb_connected();
+        if apply(
+            self.power.on_host_connected(usb, ble, t, policy),
+            self.links,
+        ) {
+            return true;
+        }
+        let cmds = if ble {
+            self.power.set_adv_suppressed(false, t, policy)
+        } else {
+            self.power.rearm_advertising(t, policy)
+        };
+        if apply(cmds, self.links) {
+            return true;
+        }
+        // If the transport remains BLE, host_hid releases the outgoing
+        // host. Do not replay its held keys into the newly selected host.
+        self.sync_route();
+        false
     }
-    async fn emit(&mut self, out: EngineOutputs) -> bool {
+    fn host_link(&mut self, slot: u8, up: bool, t: u64) -> bool {
+        let i = usize::from(slot);
+        if i >= MAX_BT_PROFILES {
+            return false;
+        }
+        self.host_links[i] = up;
+        if up {
+            self.manual_disconnect[i] = false;
+        }
+        if slot != self.rpc.status.active_bt_profile {
+            return false;
+        }
+        if !up {
+            BLE_HID.clear();
+        }
+        let cmds = self.power.on_host_connected(
+            self.power.usb_connected(),
+            up,
+            t,
+            &self.config.power_policy,
+        );
+        self.sync_route();
+        if apply(cmds, self.links) {
+            return true;
+        }
+        // A trusted reconnection ends the manual disconnect. Lift suppression
+        // only after recording the link as up, so we don't start advertising.
+        up && self.power.adv_suppressed()
+            && apply(
+                self.power
+                    .set_adv_suppressed(false, t, &self.config.power_policy),
+                self.links,
+            )
+    }
+    fn emit(&mut self, out: EngineOutputs, t: u64) -> bool {
         for r in out.reports {
             send_report(self.route, r);
         }
         for e in out.system_events {
             match e {
                 SystemEvent::BtSelect(n) => {
-                    if !cfg!(feature = "dongle") && n != self.rpc.status.active_bt_profile {
-                        self.profile(n)
+                    if !cfg!(feature = "dongle")
+                        && usize::from(n) < MAX_BT_PROFILES
+                        && self.select_host(n, t)
+                    {
+                        return true;
+                    }
+                }
+                SystemEvent::BtDisconnect(n) => {
+                    let i = usize::from(n);
+                    if cfg!(feature = "dongle") || i >= MAX_BT_PROFILES {
+                        continue;
+                    }
+                    send_host_cmd(HostCmd::Disconnect(n));
+                    if n == self.rpc.status.active_bt_profile {
+                        self.manual_disconnect[i] = true;
+                        BLE_HID.clear();
+                        let cmds = self.power.set_adv_suppressed(
+                            self.manual_disconnect[i],
+                            t,
+                            &self.config.power_policy,
+                        );
+                        if apply(cmds, self.links) {
+                            return true;
+                        }
                     }
                 }
                 SystemEvent::BtClear => {
-                    let slot = self.rpc.status.active_bt_profile;
-                    if !cfg!(feature = "dongle") && self.store.lock().await.clear_bond(slot).await {
-                        self.profile(slot);
+                    if !cfg!(feature = "dongle") {
+                        let slot = self.rpc.status.active_bt_profile;
+                        self.manual_disconnect[usize::from(slot)] = false;
+                        BLE_HID.clear();
+                        send_host_cmd(HostCmd::Clear(slot));
+                        if apply(
+                            self.power.rearm_advertising(t, &self.config.power_policy),
+                            self.links,
+                        ) {
+                            return true;
+                        }
                     }
                 }
                 SystemEvent::OutputToggle => {
@@ -155,7 +254,7 @@ impl Central<'_> {
                 }
                 SystemEvent::Bootloader => enter_bootloader(),
                 SystemEvent::SleepNow => {
-                    if apply(self.power.request_sleep_now(now()), self.links) {
+                    if apply(self.power.request_sleep_now(t), self.links) {
                         return true;
                     }
                 }
@@ -163,7 +262,7 @@ impl Central<'_> {
         }
         false
     }
-    async fn key(&mut self, half: SplitHalf, row: u8, col: u8, pressed: bool, t: u64) -> bool {
+    fn key(&mut self, half: SplitHalf, row: u8, col: u8, pressed: bool, t: u64) -> bool {
         let Some(key) = Map::key_index(half, row, col) else {
             return false;
         };
@@ -178,9 +277,9 @@ impl Central<'_> {
             return true;
         }
         let out = self.engine.handle_key_event(key, pressed, t, &self.config);
-        self.emit(out).await
+        self.emit(out, t)
     }
-    async fn split(&mut self, slot: u8, up: bool, t: u64) -> bool {
+    fn split(&mut self, slot: u8, up: bool, t: u64) -> bool {
         let i = usize::from(slot);
         if i >= self.links.len() {
             return false;
@@ -196,7 +295,7 @@ impl Central<'_> {
             for key in 0..Map::KEY_COUNT {
                 if held & (1u64 << key) != 0 {
                     let out = self.engine.handle_key_event(key, false, t, &self.config);
-                    if self.emit(out).await {
+                    if self.emit(out, t) {
                         return true;
                     }
                 }
@@ -301,7 +400,8 @@ pub async fn central(
         links: [false; 2],
         ack: [false; 2],
         route: ActiveTransport::None,
-        profile_gen: 0,
+        host_links: [false; MAX_BT_PROFILES],
+        manual_disconnect: [false; MAX_BT_PROFILES],
     };
     timing(&c.config.power_policy);
     if cfg!(feature = "dongle") {
@@ -351,7 +451,7 @@ pub async fn central(
         let sleep = match event {
             Either4::Fourth(()) => {
                 let out = c.engine.tick(t, &c.config);
-                c.emit(out).await
+                c.emit(out, t)
             }
             Either4::Second(usb) => {
                 if !usb {
@@ -373,31 +473,19 @@ pub async fn central(
             }
             Either4::Third(call) => c.handle_rpc(call).await,
             Either4::First((t, e)) => match e {
-                Event::Local(k) => c.key(SplitHalf::Left, k.row, k.col, k.pressed, t).await,
+                Event::Local(k) => c.key(SplitHalf::Left, k.row, k.col, k.pressed, t),
                 Event::Remote(slot, Remote::KeyEvent { row, col, pressed })
                     if c.links.get(slot as usize) == Some(&true) =>
                 {
-                    c.key(half(slot), row, col, pressed, t).await
+                    c.key(half(slot), row, col, pressed, t)
                 }
                 Event::Remote(_, Remote::BatteryLevel { percent, .. }) => {
                     c.rpc.status.peripheral_battery_pct = percent;
                     false
                 }
                 Event::Remote(slot, Remote::SleepAck) => c.ack_sleep(slot, t),
-                Event::Split(slot, up) => c.split(slot, up, t).await,
-                Event::Host(ble) => {
-                    if !ble {
-                        BLE_HID.clear();
-                    }
-                    let cmds = c.power.on_host_connected(
-                        c.power.usb_connected(),
-                        ble,
-                        t,
-                        &c.config.power_policy,
-                    );
-                    c.sync_route();
-                    apply(cmds, c.links)
-                }
+                Event::Split(slot, up) => c.split(slot, up, t),
+                Event::Host(slot, up) => c.host_link(slot, up, t),
                 Event::Battery(pct, _) => {
                     c.rpc.status.central_battery_pct = pct;
                     BATTERY.sender().send(pct);

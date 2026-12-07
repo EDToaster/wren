@@ -54,10 +54,15 @@ import {
   searchKeycodes,
   toHex,
   wrenUuid,
+  ACTION_VARIANTS,
+  MAX_BT_PROFILES,
+  actionLabel,
+  validateAction,
   type Action,
   type HoldTapProfile,
   type PowerPolicy,
 } from "../index";
+import { convertAction } from "../../components/ActionEditor";
 import { MockWrenTransport, WrenClient, RpcRemoteError, MockFirmware } from "../../transport";
 import {
   ACTION_VECTORS,
@@ -212,6 +217,74 @@ describe("schema golden vectors", () => {
   it.each(SPLIT_COMMAND_VECTORS)("SplitCentralCommand %s", (_name, cmd, expected) => {
     expect(hex(encodeSplitCentralCommand(cmd))).toBe(expected);
     expect(decodeSplitCentralCommand(fromHex(expected))).toEqual(cmd);
+  });
+});
+
+describe("Action::BtDisconnect (discriminant 12)", () => {
+  const LIMITS = { keyCount: 42, layerCount: 8, profileCount: 8, comboCount: 16 };
+
+  it("is appended after SleepNow with postcard discriminant 0x0c", () => {
+    expect(ACTION_VARIANTS.indexOf("BtDisconnect")).toBe(12);
+    expect(ACTION_VARIANTS.at(-1)).toBe("BtDisconnect");
+    expect(ACTION_VARIANTS.indexOf("BtSelect")).toBe(7);
+  });
+
+  it("encodes [12, n] for every host profile 0..3 and round-trips", () => {
+    for (let n = 0; n < MAX_BT_PROFILES; n++) {
+      const a: Action = { kind: "BtDisconnect", profile: n };
+      const bytes = encodeAction(a);
+      expect(Array.from(bytes)).toEqual([12, n]);
+      expect(decodeAction(bytes)).toEqual(a);
+      expect(decodeAction(Uint8Array.from([0x0c, n]))).toEqual(a);
+      expect(validateAction(a, LIMITS)).toBeNull();
+    }
+  });
+
+  it("has the same payload layout as BtSelect", () => {
+    for (let n = 0; n < MAX_BT_PROFILES; n++) {
+      expect(encodeAction({ kind: "BtDisconnect", profile: n }).subarray(1)).toEqual(encodeAction({ kind: "BtSelect", profile: n }).subarray(1));
+    }
+  });
+
+  it("rejects out-of-range profiles exactly like BtSelect", () => {
+    for (const n of [MAX_BT_PROFILES, 7, 255]) {
+      expect(validateAction({ kind: "BtDisconnect", profile: n }, LIMITS)).toBe("InvalidParameter");
+      expect(validateAction({ kind: "BtSelect", profile: n }, LIMITS)).toBe("InvalidParameter");
+    }
+    // The wire is a plain u8 (as in Rust's postcard decode); range checks live in config validation.
+    expect(decodeAction(fromHex("0c 04"))).toEqual({ kind: "BtDisconnect", profile: 4 });
+    expect(() => encodeAction({ kind: "BtDisconnect", profile: 256 })).toThrow(PostcardError);
+    expect(() => decodeAction(fromHex("0c"))).toThrow(/unexpected end/);
+    expect(() => decodeAction(fromHex("0c 00 00"))).toThrow(/trailing/);
+    expect(() => decodeAction(fromHex("0d 00"))).toThrow(/discriminant/);
+  });
+
+  it("frames inside SetKey requests", () => {
+    expect(hex(encodeRpcRequest({ kind: "SetKey", layer: 1, key_index: 4, action: { kind: "BtDisconnect", profile: 2 } }))).toBe("04 01 04 0c 02");
+  });
+
+  it("renders a compact keycap legend and descriptive tooltip", () => {
+    const l = actionLabel({ kind: "BtDisconnect", profile: 1 });
+    expect(l).toMatchObject({ tap: "DIS1", hold: "BT", tone: "bt" });
+    expect(l.tap.length).toBeLessThanOrEqual(4);
+    expect(l.title).toMatch(/Disconnect BLE host profile 1/);
+    expect(l.title).toMatch(/keeps its bond/);
+  });
+
+  it("converts between BT Select and BT Disconnect keeping the profile", () => {
+    expect(convertAction({ kind: "BtSelect", profile: 2 }, "BtDisconnect")).toEqual({ kind: "BtDisconnect", profile: 2 });
+    expect(convertAction({ kind: "BtDisconnect", profile: 3 }, "BtSelect")).toEqual({ kind: "BtSelect", profile: 3 });
+    expect(convertAction({ kind: "NoOp" }, "BtDisconnect")).toEqual({ kind: "BtDisconnect", profile: 0 });
+  });
+
+  it("is accepted by the mock firmware for 0..3 and rejected with InvalidParameter otherwise", async () => {
+    const t = new MockWrenTransport({ simulatePower: false });
+    await t.connect();
+    const c = new WrenClient(t);
+    await c.setKey(1, 4, { kind: "BtDisconnect", profile: 3 });
+    expect((await c.layer(1))[4]).toEqual({ kind: "BtDisconnect", profile: 3 });
+    await expect(c.setKey(1, 4, { kind: "BtDisconnect", profile: 4 })).rejects.toMatchObject({ error: "InvalidParameter" });
+    await t.disconnect();
   });
 });
 

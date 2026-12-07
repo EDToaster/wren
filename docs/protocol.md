@@ -72,11 +72,24 @@ Standard USB HID Usage Page `0x07` keyboard usages (`0x0000..=0x00E7`), plus Con
 4. `ToggleLayer(u8)` — toggles layer on press (`&tog`)
 5. `HoldTap { profile_id: u8, hold_code: KeyCode, hold_mods: Modifiers, tap_code: KeyCode, tap_mods: Modifiers }` — references a dynamic `HoldTapProfile` by `profile_id`
 6. `LayerTap { profile_id: u8, layer: u8, tap_code: KeyCode, tap_mods: Modifiers }` — momentary layer on hold, key on tap
-7. `BtSelect(u8)` — switch active BLE host profile (`0..4`)
-8. `BtClear` — clear bond for currently selected BLE host profile
+7. `BtSelect(u8)` — switch active BLE host profile (`0..4`) without dropping other connected BLE hosts
+8. `BtClear` — disconnect the active BLE host profile and erase its bond
 9. `OutputToggle` — toggle USB vs BLE host output preference
 10. `Bootloader` — reboot into Adafruit UF2 bootloader (GPREGRET = `0x57`)
 11. `SleepNow` — trigger immediate coordinated deep sleep
+12. `BtDisconnect(u8)` — disconnect one BLE host profile slot (`0..4`) without erasing its bond
+
+`BtDisconnect` was appended after the original variants, so discriminants `0..=11` and every config already stored in flash keep their encoding. On the wire, `BtDisconnect(n)` is the two bytes `0x0C, n`. Firmware built before the variant existed rejects discriminant `12` with `RpcError::CodecError`.
+
+#### Bluetooth profile actions
+
+The keyboard can hold up to `MAX_BT_PROFILES` (4) BLE host connections at the same time, one per profile slot. Exactly one slot is active and receives HID reports.
+
+| Action | Slot affected | Connection | Bond |
+| --- | --- | --- | --- |
+| `BtSelect(n)` | Slot `n` becomes active | Other connected hosts stay connected; inactive links are relaxed to low-power connection parameters | Kept |
+| `BtDisconnect(n)` | Slot `n` only | Slot `n` is disconnected; other slots are unaffected | Kept, so the host can reconnect later |
+| `BtClear` | Active slot | Disconnected | Erased |
 
 ### `HoldTapFlavor` (enum)
 0. `HoldPreferred`

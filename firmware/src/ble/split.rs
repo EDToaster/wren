@@ -280,6 +280,14 @@ impl Guard {
         self.locked = true;
     }
 
+    /// Hands the persisted bond to the stack again, after a pairing on
+    /// another link replaced it there.
+    pub(super) fn reassert(&self, stack: &BleStack<'_>) {
+        if let Some(stored) = &self.stored {
+            let _ = stack.add_bond_information(stored.clone());
+        }
+    }
+
     /// Forgets the bond in flash and in the stack. A slot whose flash entry
     /// could not be erased stays locked instead of reopening for pairing.
     pub(super) async fn revoke(&mut self, stack: &BleStack<'_>, store: &SharedStore) {
@@ -291,6 +299,11 @@ impl Guard {
     /// The bond was made on the current link rather than loaded from flash.
     pub(super) fn fresh(&self) -> bool {
         self.fresh
+    }
+
+    /// Identity of the peer this slot is bonded to.
+    pub(super) fn identity(&self) -> Option<Identity> {
+        self.stored.as_ref().map(|bond| bond.identity)
     }
 
     /// No bond is stored, so the next peer to pair is persisted.

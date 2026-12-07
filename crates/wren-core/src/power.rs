@@ -49,6 +49,24 @@
 //!   no BLE host is connected.
 //! - The peripheral advertises while the split link is down. It never scans
 //!   and has no host link.
+//!
+//! # Several BLE hosts
+//!
+//! A central that keeps several BLE host profiles connected reports the
+//! link of the *active* profile as `ble_connected`, so it only advertises
+//! while the active profile is disconnected. Two calls let the firmware
+//! steer that advertising:
+//!
+//! - [`PowerManager::set_adv_suppressed`] keeps advertising off, for a
+//!   profile that was disconnected on purpose
+//!   ([`SystemEvent::BtDisconnect`](crate::SystemEvent::BtDisconnect)).
+//!   While suppressed, neither key activity nor a lost host link starts it.
+//! - [`PowerManager::rearm_advertising`] lifts the suppression and starts a
+//!   fresh `Fast` window, for a profile that was just selected
+//!   ([`SystemEvent::BtSelect`](crate::SystemEvent::BtSelect)).
+//!
+//! Suppression only concerns the central's host advertising. It does not
+//! affect scanning for the peripheral, nor the peripheral's advertising.
 
 use heapless::Vec;
 use wren_protocol::{LiveStatus, OutputMode, PowerPolicy, PowerState};
@@ -365,6 +383,9 @@ pub struct PowerManager {
     output_mode: OutputMode,
     scan: Backoff,
     adv: Backoff,
+    /// The firmware asked for host advertising to stay off; see
+    /// [`PowerManager::set_adv_suppressed`].
+    adv_suppressed: bool,
     /// Subrate last commanded on the current split connection.
     split_subrate: Option<u16>,
     /// TX powers last commanded.
@@ -396,6 +417,7 @@ impl PowerManager {
                 PowerRole::Peripheral => Backoff::stopped(),
             },
             adv: Backoff::armed(now_ms),
+            adv_suppressed: false,
             split_subrate: None,
             split_tx_power_dbm: None,
             host_tx_power_dbm: None,
@@ -422,8 +444,10 @@ impl PowerManager {
     /// Reports a key press or release on either half.
     ///
     /// Returns to [`PowerState::Active`] and restarts scanning and
-    /// advertising that had slowed down or stopped. Ignored once sleep has
-    /// begun.
+    /// advertising that had slowed down or stopped; the central's host
+    /// advertising stays off while it is
+    /// [suppressed](PowerManager::set_adv_suppressed). Ignored once sleep
+    /// has begun.
     pub fn on_activity(&mut self, now_ms: u64, policy: &PowerPolicy) -> PowerCommands {
         let mut out = PowerCommands::new();
         if self.is_awake() {
@@ -471,8 +495,15 @@ impl PowerManager {
     /// Reports the host links: `usb_connected` is `true` while USB is
     /// configured, `ble_connected` while a BLE host is connected.
     ///
-    /// A change of `usb_connected` counts as activity. On the peripheral this
-    /// only records the values.
+    /// On a multi-host central, `ble_connected` reflects whether the
+    /// currently selected (active) BLE host profile is connected; other
+    /// profiles that stay connected in the background do not count.
+    ///
+    /// When `ble_connected` becomes `false` the central starts advertising
+    /// `Fast`, unless advertising is
+    /// [suppressed](PowerManager::set_adv_suppressed). A change of
+    /// `usb_connected` counts as activity. On the peripheral this only
+    /// records the values.
     pub fn on_host_connected(
         &mut self,
         usb_connected: bool,
@@ -490,13 +521,76 @@ impl PowerManager {
                 if ble_connected {
                     self.adv.stop();
                     self.host_tx_power_dbm = None;
-                } else {
+                } else if !self.adv_suppressed {
                     self.adv.arm(now_ms);
                 }
             }
             if usb_changed && self.is_awake() {
                 self.note_activity(now_ms);
             }
+        }
+        self.step(now_ms, policy, &mut out);
+        out
+    }
+
+    /// Keeps the central's host advertising off (`suppressed == true`) or
+    /// allows it again (`false`).
+    ///
+    /// Use it on a multi-host central when the active BLE host profile was
+    /// disconnected on purpose
+    /// ([`SystemEvent::BtDisconnect`](crate::SystemEvent::BtDisconnect)):
+    ///
+    /// - `true` stops advertising at once. While suppressed, neither
+    ///   [`PowerManager::on_activity`] nor a lost host link
+    ///   ([`PowerManager::on_host_connected`]) starts it again.
+    /// - `false` starts a fresh `Fast` window if no BLE host is connected.
+    ///   This happens on every such call, also when advertising was not
+    ///   suppressed before, so only call it when something changed.
+    ///
+    /// The flag is recorded on either half but only acts on the central:
+    /// the peripheral's advertising for the central, and the central's scan
+    /// for the peripheral, are never suppressed. Nothing is recorded once
+    /// [`PowerCommand::EnterSystemOff`] was emitted.
+    pub fn set_adv_suppressed(
+        &mut self,
+        suppressed: bool,
+        now_ms: u64,
+        policy: &PowerPolicy,
+    ) -> PowerCommands {
+        let mut out = PowerCommands::new();
+        if self.phase != Phase::Off {
+            self.adv_suppressed = suppressed;
+        }
+        if self.role == PowerRole::Central && self.is_awake() {
+            if suppressed {
+                self.adv.stop();
+            } else if !self.ble_connected {
+                self.adv.arm(now_ms);
+            }
+        }
+        self.step(now_ms, policy, &mut out);
+        out
+    }
+
+    /// Lifts the [suppression](PowerManager::set_adv_suppressed) and, if no
+    /// BLE host is connected, starts the central's host advertising over
+    /// with a fresh `Fast` window, even if it had slowed down or stopped.
+    ///
+    /// Use it on a multi-host central when another BLE host profile becomes
+    /// the active one ([`SystemEvent::BtSelect`](crate::SystemEvent::BtSelect)),
+    /// after reporting that profile's link with
+    /// [`PowerManager::on_host_connected`]: a profile that is not connected
+    /// then gets the full advertising window, whatever the backoff of the
+    /// previous profile had reached.
+    ///
+    /// On the peripheral it only lifts the (ineffective) suppression flag.
+    pub fn rearm_advertising(&mut self, now_ms: u64, policy: &PowerPolicy) -> PowerCommands {
+        let mut out = PowerCommands::new();
+        if self.phase != Phase::Off {
+            self.adv_suppressed = false;
+        }
+        if self.role == PowerRole::Central && self.is_awake() && !self.ble_connected {
+            self.adv.arm(now_ms);
         }
         self.step(now_ms, policy, &mut out);
         out
@@ -611,7 +705,8 @@ impl PowerManager {
         self.usb_connected
     }
 
-    /// `true` while a BLE host is connected.
+    /// `true` while a BLE host is connected; on a multi-host central, the
+    /// active BLE host profile.
     pub const fn ble_connected(&self) -> bool {
         self.ble_connected
     }
@@ -633,6 +728,12 @@ impl PowerManager {
     /// How this half is advertising.
     pub fn adv_mode(&self) -> AdvMode {
         self.adv.stage.into()
+    }
+
+    /// `true` while the firmware asked for host advertising to stay off
+    /// with [`PowerManager::set_adv_suppressed`].
+    pub const fn adv_suppressed(&self) -> bool {
+        self.adv_suppressed
     }
 
     /// The host output preference.
@@ -684,7 +785,7 @@ impl PowerManager {
     /// `true` while this half is looking for a peer by advertising.
     const fn adv_wanted(&self) -> bool {
         match self.role {
-            PowerRole::Central => !self.ble_connected,
+            PowerRole::Central => !self.ble_connected && !self.adv_suppressed,
             PowerRole::Peripheral => !self.split_connected,
         }
     }

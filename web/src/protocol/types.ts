@@ -31,7 +31,9 @@ export type Action =
   | { kind: "BtClear" }
   | { kind: "OutputToggle" }
   | { kind: "Bootloader" }
-  | { kind: "SleepNow" };
+  | { kind: "SleepNow" }
+  /** Drop the live link to one BLE host profile (`0..MAX_BT_PROFILES`) while keeping its bond. Discriminant 12. */
+  | { kind: "BtDisconnect"; profile: number };
 
 export type ActionKind = Action["kind"];
 
@@ -48,6 +50,7 @@ export const ACTION_VARIANTS = [
   "OutputToggle",
   "Bootloader",
   "SleepNow",
+  "BtDisconnect",
 ] as const satisfies readonly ActionKind[];
 
 export const HOLD_TAP_FLAVORS = ["HoldPreferred", "Balanced", "TapPreferred"] as const;

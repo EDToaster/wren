@@ -408,6 +408,64 @@ fn system_keys_queue_system_events() {
     }
 }
 
+#[test]
+fn bt_disconnect_keys_queue_the_profile_to_disconnect() {
+    let mut rig = Rig::corne();
+    let keys = [Q, W, E, R];
+    for (profile, key) in keys.into_iter().enumerate() {
+        rig.set_key(0, key, Action::BtDisconnect(profile as u8));
+    }
+
+    for (profile, key) in keys.into_iter().enumerate() {
+        let at = 100 + profile as u64 * 100;
+        let out = rig.press(key, at);
+        assert_eq!(
+            out.system_events.as_slice(),
+            [SystemEvent::BtDisconnect(profile as u8)]
+        );
+        assert!(out.reports.is_empty(), "nothing is typed");
+        assert_eq!(rig.deadline(), None);
+
+        // The event fires on press only.
+        let out = rig.release(key, at + 50);
+        assert!(out.is_empty());
+    }
+    assert!(rig.engine.is_idle());
+
+    // It is a different event than selecting or clearing a profile.
+    let _ = rig.press(MO_NAV, 1_000);
+    let out = rig.press(NAV_BT_SEL_0, 1_010);
+    assert_eq!(out.system_events.as_slice(), [SystemEvent::BtSelect(0)]);
+    assert_ne!(SystemEvent::BtDisconnect(0), SystemEvent::BtSelect(0));
+    assert_ne!(SystemEvent::BtDisconnect(0), SystemEvent::BtClear);
+}
+
+#[test]
+fn bt_disconnect_works_from_a_layer_and_under_a_held_key() {
+    let mut rig = Rig::corne();
+    rig.set_key(1, Q, Action::BtDisconnect(2));
+
+    // Not on the base layer: `Q` types q there.
+    assert_eq!(rig.tap(Q, 0).first(), Some(&kb(NONE, &[KeyCode::Q])));
+
+    // On the nav layer, with another key held, it only queues the event
+    // and leaves the report alone.
+    let out = rig.press(W, 100);
+    assert_eq!(out.reports.as_slice(), [kb(NONE, &[KeyCode::W])]);
+    let _ = rig.press(MO_NAV, 110);
+    let out = rig.press(Q, 120);
+    assert_eq!(out.system_events.as_slice(), [SystemEvent::BtDisconnect(2)]);
+    assert!(out.reports.is_empty());
+    assert_eq!(rig.engine.current_report(), kb(NONE, &[KeyCode::W]));
+
+    // Released after the layer went away, it still does nothing.
+    let _ = rig.release(MO_NAV, 130);
+    assert!(rig.release(Q, 140).is_empty());
+    let out = rig.release(W, 150);
+    assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+    assert!(rig.engine.is_idle());
+}
+
 // ---------------------------------------------------------------------
 // Layers
 // ---------------------------------------------------------------------

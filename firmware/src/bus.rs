@@ -17,7 +17,16 @@ pub static HOST_TX: State<i8> = State::new_with(0);
 pub static SPLIT_TX: State<i8> = State::new_with(-4);
 pub static SUBRATE: State<u16> = State::new_with(1);
 pub static BATTERY: State<u8> = State::new_with(255);
-pub static PROFILE: State<(u8, u32)> = State::new_with((0, 0));
+/// Selected HID destination; changing it does not disconnect the other hosts.
+pub static PROFILE: State<u8> = State::new_with(0);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HostCmd {
+    /// Disconnect the host in this slot and revoke its bond and saved CCCDs.
+    Clear(u8),
+    /// Disconnect the host in this slot without erasing its bond.
+    Disconnect(u8),
+}
+pub static HOST_CMD: Queue<HostCmd, 8> = Queue::new();
 pub static DEBOUNCE: State<(u8, u8)> = State::new_with((1, 10));
 pub static SAMPLE: Signal<M, ()> = Signal::new();
 pub static USB_HID: Queue<HidReport, 48> = Queue::new();
@@ -49,7 +58,8 @@ pub static EVENTS: EventQueue = EventQueue(Queue::new());
 pub static USB_STATE: Signal<M, bool> = Signal::new();
 pub enum Event {
     Local(DebounceEvent),
-    Host(bool),
+    /// Host profile slot and whether that link is connected and trusted.
+    Host(u8, bool),
     Split(u8, bool),
     Remote(u8, SplitPeripheralEvent),
     Command(SplitCentralCommand),

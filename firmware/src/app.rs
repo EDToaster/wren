@@ -37,7 +37,7 @@ async fn disconnect(stack: &BleStack<'_>) {
         while count != 0 {
             if matches!(
                 crate::bus::EVENTS.receive().await,
-                crate::bus::Event::Host(false) | crate::bus::Event::Split(_, false)
+                crate::bus::Event::Host(_, false) | crate::bus::Event::Split(_, false)
             ) {
                 count -= 1;
             }

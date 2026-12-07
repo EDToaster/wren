@@ -50,6 +50,19 @@ Wren is a greenfield, battery-first wireless split keyboard firmware written in 
 - When the peripheral half is powered off or out of range, the central scans in bounded bursts (e.g., 20% duty for 30 s, then 5% duty for 5 min, then stops scanning until a local keypress wakes it) rather than scanning continuously at 50% duty.
 - Similarly, unconnected BLE advertising steps down from fast (100 ms) to slow (1,000 ms) and halts before deep sleep.
 
+### Simultaneous multi-host BLE
+
+The ordinary left half reserves one central-role link for the split and four peripheral-role links for BLE hosts (`central_count = 1`, `peripheral_count = 4`): five links in all. Only the selected host receives keyboard and consumer reports. `BtSelect(slot)` sends an empty HID report to the outgoing host to release held keys, relaxes its connection parameters, and requests low-latency parameters for the incoming host. When both hosts are already connected, routing changes without reconnecting or replaying held keys into the new host.
+
+| Host | Requested interval | Peripheral latency | Supervision timeout |
+|---|---:|---:|---:|
+| Active | 7.5–15 ms | 30 | 4 s |
+| Connected in background | 45–60 ms | 30 | 6 s |
+
+Connection parameter updates (with L2CAP signaling when needed) are requests: Apple, Linux, and Windows hosts can negotiate different values. The background request satisfies [Apple’s published interval, latency, and supervision rules](https://developer.apple.com/library/archive/qa/qa1931/_index.html); at latency 30 the half can skip 30 events, giving 1.395–1.86 s between idle wakeups. The design budget is roughly 6–10 µA per idle background host, not a board measurement or a guaranteed result.
+
+Host advertising runs only for a disconnected active profile: 30 s fast, then 5 min slow, then off. Losing a background link does not start advertising or change the active route. `BtDisconnect(slot)` drops only that link and retains its bond; disconnecting the active slot also suppresses advertising through subsequent key activity. Selecting a profile or clearing the active bond removes suppression. Tapping the already-active disconnected profile starts a fresh fast window, even after backoff has ended.
+
 ### Per-Link TX Power
 
 - Split link (30 cm separation): default `-4 dBm` (configurable via `PowerPolicy::split_tx_power_dbm`, ~3.4 mA TX on nRF52840).

@@ -506,7 +506,9 @@ pub fn validate_action(action: &Action) -> Result<(), RpcError> {
             layer_ok(layer)?;
             codes_ok(tap_code.is_valid())
         }
-        Action::BtSelect(profile) => codes_ok((profile as usize) < MAX_BT_PROFILES),
+        Action::BtSelect(profile) | Action::BtDisconnect(profile) => {
+            codes_ok((profile as usize) < MAX_BT_PROFILES)
+        }
     }
 }
 

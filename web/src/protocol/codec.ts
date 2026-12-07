@@ -93,6 +93,7 @@ export function writeAction(w: W, a: Action): void {
       writeModifiers(w, a.tap_mods);
       return;
     case "BtSelect":
+    case "BtDisconnect":
       w.u8(a.profile);
       return;
     default:
@@ -133,6 +134,7 @@ export function readAction(r: R): Action {
         tap_mods: readModifiers(r),
       };
     case "BtSelect":
+    case "BtDisconnect":
       return { kind, profile: r.u8() };
     default:
       return unreachable(kind);

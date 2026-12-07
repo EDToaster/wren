@@ -295,6 +295,48 @@ fn set_key_then_save_config_survives_a_reboot() {
 }
 
 #[test]
+fn bt_disconnect_keys_round_trip_and_are_validated() {
+    for transport in TRANSPORTS {
+        let mut session = Session::new(transport);
+
+        for profile in 0..=3u8 {
+            assert_eq!(
+                session.call(&RpcRequest::SetKey {
+                    layer: 1,
+                    key_index: 36 + profile,
+                    action: Action::BtDisconnect(profile),
+                }),
+                RpcResponse::Ok,
+                "profile {profile} over {transport:?}"
+            );
+        }
+        let nav = session.layer(1);
+        for profile in 0..=3u8 {
+            assert_eq!(
+                nav[usize::from(36 + profile)],
+                Action::BtDisconnect(profile)
+            );
+        }
+
+        // A profile slot that does not exist is rejected.
+        assert_eq!(
+            session.call(&RpcRequest::SetKey {
+                layer: 1,
+                key_index: 40,
+                action: Action::BtDisconnect(4),
+            }),
+            RpcResponse::Error(RpcError::InvalidParameter)
+        );
+        assert_eq!(session.layer(1)[40], Action::Transparent);
+
+        assert_eq!(session.call(&RpcRequest::SaveConfig), RpcResponse::Ok);
+        let reloaded = session.flash.load();
+        assert_eq!(reloaded, session.config);
+        assert_eq!(reloaded.action_at(1, 39), Action::BtDisconnect(3));
+    }
+}
+
+#[test]
 fn save_config_reports_a_failed_flash_write() {
     let mut session = Session::new(Transport::UsbRawHid);
     assert_eq!(

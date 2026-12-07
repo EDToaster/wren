@@ -21,6 +21,7 @@ export const ACTION_KIND_LABELS: Record<ActionKind, string> = {
   ToggleLayer: "Toggle Layer",
   BtSelect: "BT Select",
   BtClear: "BT Clear",
+  BtDisconnect: "BT Disconnect",
   OutputToggle: "Output Toggle",
   Bootloader: "Bootloader",
   SleepNow: "Sleep Now",
@@ -69,6 +70,8 @@ export function actionLabel(a: Action, layerNames: readonly string[] = [], profi
       return { tap: `BT${a.profile}`, hold: "BT", title: `Select BLE host profile ${a.profile}`, tone: "bt" };
     case "BtClear":
       return { tap: "CLR", hold: "BT", title: "Clear bond on current BLE profile", tone: "bt" };
+    case "BtDisconnect":
+      return { tap: `DIS${a.profile}`, hold: "BT", title: `Disconnect BLE host profile ${a.profile} (keeps its bond)`, tone: "bt" };
     case "OutputToggle":
       return { tap: "OUT", hold: "USB/BLE", title: "Toggle USB / BLE output", tone: "system" };
     case "Bootloader":

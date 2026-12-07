@@ -29,7 +29,9 @@ nrf-mpsl = { version = "0.4.0", features = ["nrf52840", "critical-section-impl"]
 nrf-sdc = { version = "0.4.0", features = ["nrf52840", "central", "peripheral", "multirole"] }
 # nrf-sdc does not implement the optional raw remote-parameter-request reply
 # commands; leave that event mask disabled and use normal LL/L2CAP updates.
-trouble-host = { version = "0.8.0", default-features = false, features = ["default", "central", "peripheral", "scan", "gatt", "derive", "security", "security-p256-cortex-m4", "serde", "subrating", "default-packet-pool-mtu-251", "default-packet-pool-size-16", "gatt-client-notification-queue-size-16"] }
+# The packet pool is sized for the central half's five links (four hosts and
+# the other half) reconnecting or pairing at the same time.
+trouble-host = { version = "0.8.0", default-features = false, features = ["default", "central", "peripheral", "scan", "gatt", "derive", "security", "security-p256-cortex-m4", "serde", "subrating", "default-packet-pool-mtu-251", "default-packet-pool-size-32", "gatt-client-notification-queue-size-16"] }
 bt-hci = "0.10"
 sequential-storage = { version = "8.0.2", default-features = false, features = ["postcard", "heapless-09"] }
 embedded-storage-async = "0.4.1"

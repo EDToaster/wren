@@ -29,6 +29,7 @@ export function validateAction(a: Action, lim: DeviceLimits): RpcError | null {
       if (a.profile_id >= lim.profileCount) return "InvalidProfileId";
       return a.layer < lim.layerCount ? null : "InvalidLayer";
     case "BtSelect":
+    case "BtDisconnect":
       return a.profile < MAX_BT_PROFILES ? null : "InvalidParameter";
     default:
       return null;

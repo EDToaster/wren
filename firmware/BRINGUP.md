@@ -50,11 +50,19 @@ not erase the config or bond partition. Do not drag a raw ELF to the drive.
    run a cross-half combo, then remove power from the right while holding
    a right-side modifier. Confirm the host releases the modifier. Reconnect
    without re-pairing.
-4. Pair a BLE host, unplug USB and verify both keyboard and consumer reports.
-   Switch host profiles; confirm the previous host no longer receives input.
-   Read the config over BLE, including a complete layer that needs multiple
-   ATT chunks. Compare the returned layer with the USB result. Reconnect a
-   previously bonded host after a full reboot of both halves.
+4. Unplug USB and pair host A in slot 0, then select slot 1 and pair host B.
+   Confirm both hosts stay connected. With a modifier held on B, select slot
+   0: B should receive an all-keys-up report and A should receive the next
+   keystroke without reconnecting. Repeat in reverse and test a consumer key.
+   Disconnect the background slot with `BtDisconnect(slot)`: only that host
+   should drop, and typing on the active host must continue. Select the
+   disconnected slot and verify it reconnects without pairing. Disconnect it
+   again while active: ordinary typing must not restart advertising. Tap that
+   same profile to reconnect using its existing bond. With a BLE trace, check
+   the negotiated intervals for active and background links rather than
+   assuming the host accepted the requests. Read a complete layer over BLE
+   (multiple ATT chunks), compare it with the USB result from step 2, and
+   check bond persistence after rebooting both halves.
 5. Shorten idle thresholds temporarily and monitor status while testing
    subrate changes. The controller/peer can reject a PHY or subrate request;
    verify negotiated state on the real link rather than inferring it from

@@ -1,17 +1,39 @@
-//! BLE host link: a HID over GATT keyboard, the battery level and the Wren
-//! configuration service, served to the host of the active profile.
+//! BLE host links: a HID over GATT keyboard, the battery level and the Wren
+//! configuration service, served to the hosts of all profiles at once.
+//!
+//! # Profiles
+//!
+//! Every profile has its own slot: a bond, the notifications its host
+//! enabled, and at most one link. Hosts of several profiles can be connected
+//! at the same time. Only the host of the *active* profile, the one
+//! [`bus::PROFILE`] names, is sent key reports, and its link is kept fast. The
+//! others see every key released, are asked for slow link parameters, and
+//! still get the battery level and the configuration service. Switching
+//! profiles therefore does not reconnect anything.
+//!
+//! The keyboard advertises only while the active profile has no link. A
+//! host in the background can therefore reconnect only then: along with the
+//! active one, or once its own profile is selected.
 //!
 //! # Trust
 //!
 //! Reports, battery level and configuration are only exchanged over a link
-//! that was encrypted with the bond stored for the active profile; see
-//! [`Guard`]. Only that one bond is known to the stack. A profile without a
-//! bond is *open*: it advertises as discoverable and persists the first host
-//! that pairs. A profile with a bond accepts that host only, so pairing a
-//! different host needs the profile to be cleared first.
+//! that was encrypted with the bond stored for that link's slot; see
+//! [`Guard`]. The bonds of all profiles are known to the stack. A profile
+//! without a bond is *open*: while it is the active one the keyboard
+//! advertises as discoverable, and the first host that pairs is persisted. A
+//! profile with a bond accepts that host only, so pairing a different host
+//! needs the profile to be cleared first.
 //!
-//! Every profile uses the same device address. A host bonded to another
-//! profile can therefore still connect; it is dropped at once.
+//! Every profile uses the same device address, and the stack tells bonds
+//! apart by the host's identity address. One host can therefore be bonded to
+//! one profile only: it is always taken for the profile it is bonded to,
+//! whichever one is active. If it pairs again from an address that hides
+//! who it is, that shows when pairing ends, and the pairing is discarded.
+//!
+//! The values of the report characteristics stay all zeros. They are shared
+//! by all links, so reports are only ever notified, never stored where a
+//! host in the background could read them.
 //!
 //! # Subscriptions
 //!
@@ -23,32 +45,41 @@
 //! # Power
 //!
 //! Nothing here polls. Advertising follows [`bus::ADV`], and every other wait
-//! is a stack event, a bus update or a one-shot deadline on a link that is
-//! connected but not yet usable.
+//! is a stack event, a bus update or a one-shot deadline: on a link that is
+//! connected but not yet usable, or before something that failed is tried
+//! again.
 
 use core::cell::Cell;
 use core::future::pending;
+use core::pin::pin;
 
-use embassy_futures::join::join;
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::join::join4;
+use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::channel::Channel;
+use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use trouble_host::prelude::*;
 use wren_core::{AdvMode, HidReport};
 use wren_protocol::framing::{self, BLE_MAX_CHUNK_SIZE, FrameReassembler};
-use wren_protocol::{MAX_RPC_PAYLOAD, RpcError, RpcResponse, USB_PID, USB_VID, uuid};
+use wren_protocol::{
+    MAX_BT_PROFILES, MAX_RPC_PAYLOAD, RpcError, RpcResponse, USB_PID, USB_VID, uuid,
+};
 
 use super::split::{
     Conn, Guard, RETRY_BACKOFF, StateRx, Trust, UNTRUSTED_TIMEOUT, close, tx_completed, tx_flushed,
 };
 use crate::ble::{BleStack, set_tx_power};
 use crate::board::corne::enter_bootloader;
-use crate::bus::{self, Bytes, Event, RpcReply, Transport};
+use crate::bus::{self, Bytes, Event, HostCmd, RpcReply, Transport};
 use crate::storage::SharedStore;
 use crate::usb::{CONSUMER_REPORT_ID, HID_REPORT_MAP, KEYBOARD_REPORT_ID, MANUFACTURER, PRODUCT};
+
+/// Host profiles. Each has a bond slot of the same number, and may have a
+/// link of its own.
+const HOST_SLOTS: usize = MAX_BT_PROFILES;
+const _: () = assert!(HOST_SLOTS == 4 && HOST_SLOTS == crate::storage::HOST_SLOTS as usize);
 
 const CONFIG_SERVICE: [u8; 16] = uuid::CONFIG_SERVICE_UUID.to_le_bytes();
 const CONFIG_RX: [u8; 16] = uuid::CONFIG_RPC_RX_UUID.to_le_bytes();
@@ -103,15 +134,18 @@ const RECHECK_AFTER: [Duration; 2] = [Duration::from_secs(1), Duration::from_sec
 /// in the middle of pairing: `SETTLE_STEPS` one-shot waits of `SETTLE_STEP`.
 const SETTLE_STEP: Duration = Duration::from_millis(25);
 const SETTLE_STEPS: u8 = 40;
-/// Pause after dropping a host that belongs to another profile.
+/// Pause after turning a peer away at the door.
 const WRONG_HOST_BACKOFF: Duration = Duration::from_millis(500);
-/// Lets service discovery finish before the link is slowed down.
+/// Lets service discovery finish before the link is slowed down, and an
+/// update of the link parameters finish before the next is asked for.
 const TUNE_DELAY: Duration = Duration::from_secs(1);
-/// How long the last response may take to leave the radio before a reset
-/// into the bootloader, and a margin for the host to act on it.
+/// How often link parameters are asked for before giving up.
+const TUNE_ATTEMPTS: u8 = 3;
 /// Room for an encoded `RpcResponse::Error`, small enough for one chunk at
 /// the default MTU.
 const ERROR_RESPONSE_LEN: usize = 8;
+/// How long the last response may take to leave the radio before a reset
+/// into the bootloader, and a margin for the host to act on it.
 const BOOTLOADER_FLUSH: Duration = Duration::from_secs(1);
 const BOOTLOADER_GRACE: Duration = Duration::from_millis(100);
 
@@ -150,6 +184,8 @@ mod server {
         pub(super) control_point: u8,
         #[characteristic(uuid = "2a4e", read, write_without_response, value = REPORT_PROTOCOL, permissions(encrypted))]
         pub(super) protocol_mode: u8,
+        // The two input reports are notified, never stored: a read returns
+        // the initial all-zero value on every link.
         #[descriptor(uuid = "2908", read = encrypted, value = [KEYBOARD_REPORT_ID, INPUT_REPORT])]
         #[characteristic(uuid = "2a4d", read, notify, permissions(encrypted))]
         pub(super) keyboard: [u8; HidReport::KEYBOARD_REPORT_LEN],
@@ -176,8 +212,9 @@ mod server {
     }
 
     /// The attribute permissions make the stack demand encryption; [`Guard`]
-    /// decides on top of that whether the peer is the bonded host.
-    #[gatt_server(connections_max = 1)]
+    /// decides on top of that whether the peer is the bonded host. One table
+    /// of subscriptions per host profile.
+    #[gatt_server(connections_max = 4)]
     pub(super) struct HostServer {
         pub(super) device: DeviceInformation,
         pub(super) battery: Battery,
@@ -188,10 +225,42 @@ mod server {
 use server::HostServer;
 
 // ---------------------------------------------------------------------------
+// Link parameters.
+// ---------------------------------------------------------------------------
+
+/// Asked of the active profile's host once it is trusted: a short interval
+/// for latency, and enough peripheral latency to idle cheaply.
+fn active_params() -> RequestedConnParams {
+    RequestedConnParams {
+        min_connection_interval: Duration::from_micros(7_500),
+        // Leaves hosts that do not go below 15 ms something to accept.
+        max_connection_interval: Duration::from_millis(15),
+        max_latency: 30,
+        min_event_length: Duration::from_micros(0),
+        max_event_length: Duration::from_micros(0),
+        supervision_timeout: Duration::from_secs(4),
+    }
+}
+
+/// Asked of a host whose profile is in the background. It is sent no keys,
+/// so its link only has to stay alive, leaving the radio to the active one.
+fn inactive_params() -> RequestedConnParams {
+    RequestedConnParams {
+        min_connection_interval: Duration::from_millis(45),
+        max_connection_interval: Duration::from_millis(60),
+        max_latency: 30,
+        min_event_length: Duration::from_micros(0),
+        max_event_length: Duration::from_micros(0),
+        supervision_timeout: Duration::from_secs(6),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Configuration RPC plumbing.
 // ---------------------------------------------------------------------------
 
 struct Request {
+    slot: u8,
     link: u32,
     msg_id: u8,
     payload: Bytes,
@@ -203,22 +272,23 @@ struct Response {
     reply: RpcReply,
 }
 
-/// Carries configuration requests from a link to the coordinator and the
-/// replies back. It outlives the links, so a reset into the bootloader that
-/// the coordinator granted still happens if the host hangs up first.
+/// Carries configuration requests from the links to the coordinator and the
+/// replies back. The coordinator takes one request at a time, so the links
+/// share one queue. It outlives the links, so a reset into the bootloader
+/// that the coordinator granted still happens if the host hangs up first.
 struct Rpc {
     requests: Channel<NoopRawMutex, Request, 2>,
-    responses: Channel<NoopRawMutex, Response, 2>,
-    /// Link that may receive responses; 0 while there is none.
-    live: Cell<u32>,
+    responses: [Channel<NoopRawMutex, Response, 1>; HOST_SLOTS],
+    /// Per slot, the link that may receive responses; 0 while there is none.
+    live: [Cell<u32>; HOST_SLOTS],
 }
 
 impl Rpc {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             requests: Channel::new(),
-            responses: Channel::new(),
-            live: Cell::new(0),
+            responses: core::array::from_fn(|_| Channel::new()),
+            live: core::array::from_fn(|_| Cell::new(0)),
         }
     }
 
@@ -226,18 +296,24 @@ impl Rpc {
     async fn work(&self) {
         loop {
             let request = self.requests.receive().await;
+            let slot = usize::from(request.slot);
+            if self.live[slot].get() != request.link {
+                // Asked over a link that has ended since.
+                continue;
+            }
             let reply = bus::rpc(Transport::Ble, &request.payload).await;
             let response = Response {
                 link: request.link,
                 msg_id: request.msg_id,
                 reply,
             };
-            let undelivered = if self.live.get() == response.link {
+            let undelivered = if self.live[slot].get() == response.link {
                 // Never blocks: a host that outruns its own responses loses
                 // the surplus.
-                self.responses.try_send(response).err().map(|e| match e {
-                    embassy_sync::channel::TrySendError::Full(response) => response,
-                })
+                self.responses[slot]
+                    .try_send(response)
+                    .err()
+                    .map(|TrySendError::Full(response)| response)
             } else {
                 Some(response)
             };
@@ -247,11 +323,11 @@ impl Rpc {
         }
     }
 
-    /// Stops delivery to the link that just ended and discards its backlog.
-    fn retire(&self) {
-        self.live.set(0);
-        while self.requests.try_receive().is_ok() {}
-        while let Ok(response) = self.responses.try_receive() {
+    /// Stops delivery to the link of `slot` that just ended and discards
+    /// its backlog. Requests it still has queued are skipped by `work`.
+    fn retire(&self, slot: usize) {
+        self.live[slot].set(0);
+        while let Ok(response) = self.responses[slot].try_receive() {
             if response.reply.bootloader {
                 enter_bootloader();
             }
@@ -260,39 +336,216 @@ impl Rpc {
 }
 
 // ---------------------------------------------------------------------------
-// Advertising and profiles.
+// State shared by the profiles.
 // ---------------------------------------------------------------------------
 
-/// Bus inputs of the host link. Each receiver is taken once.
-struct Inputs {
-    adv: StateRx<AdvMode>,
-    profile: StateRx<(u8, u32)>,
-    tx_power: StateRx<i8>,
-    battery: StateRx<u8>,
+type Wake = Signal<NoopRawMutex, ()>;
+
+/// What a slot is told to do with its link and its bond.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotCmd {
+    /// Drop the link, keep the bond.
+    Disconnect,
+    /// Drop the link and forget the bond.
+    Clear,
 }
 
-/// The active profile's host.
-struct Host<'a> {
-    /// Profile slot, which is also its bond slot.
-    slot: u8,
-    guard: &'a mut Guard,
-    /// `SUB_*` bits the host has enabled. Authoritative while powered; the
-    /// copy in flash carries it over a reset.
-    subscriptions: u8,
+/// One profile, as seen by everything but the task that owns its bond.
+struct HostSlot<'a> {
+    /// A link is being served, or the slot is not ready for one.
+    busy: Cell<bool>,
+    /// Mirrors of the slot's [`Guard`], for the advertiser.
+    open: Cell<bool>,
+    locked: Cell<bool>,
+    identity: Cell<Option<Identity>>,
+    /// This is the profile that gets the keys.
+    active: Cell<bool>,
+    /// The link is trusted, so reports may be queued for it.
+    up: Cell<bool>,
+    /// A new link, handed over by the advertiser.
+    link: Signal<NoopRawMutex, Conn<'a>>,
+    /// The latest command, with `Clear` outliving `Disconnect`.
+    cmd: Signal<NoopRawMutex, SlotCmd>,
+    /// Reports for the host, while the profile is active and its link up.
+    hid: Channel<NoopRawMutex, HidReport, 16>,
+    /// A pairing on another link replaced this slot's bond in the stack.
+    mend: Wake,
+    // One per waiter, so that a change wakes each of them. Every waiter
+    // reads the state it waits for, so a wake-up without a change is fine.
+    /// `active` changed, for whoever decides to drop the link.
+    stop_wake: Wake,
+    /// `active` changed, for the reports.
+    reports_wake: Wake,
+    /// `active` changed, for the link parameters.
+    tune_wake: Wake,
+    /// The transmit power changed.
+    power_wake: Wake,
+    /// The battery level changed.
+    battery_wake: Wake,
 }
 
-/// Why a link ended.
-enum End {
-    /// The link is gone; `usable` tells whether it ever carried reports.
-    Dropped { usable: bool },
-    /// The peer cannot be the host of this profile.
-    WrongHost,
-    /// The active profile, or its bond, changed.
-    Profile((u8, u32)),
+impl HostSlot<'_> {
+    fn new() -> Self {
+        Self {
+            // Until the slot's task has taken stock.
+            busy: Cell::new(true),
+            open: Cell::new(false),
+            locked: Cell::new(true),
+            identity: Cell::new(None),
+            active: Cell::new(false),
+            up: Cell::new(false),
+            link: Signal::new(),
+            cmd: Signal::new(),
+            hid: Channel::new(),
+            mend: Signal::new(),
+            stop_wake: Signal::new(),
+            reports_wake: Signal::new(),
+            tune_wake: Signal::new(),
+            power_wake: Signal::new(),
+            battery_wake: Signal::new(),
+        }
+    }
+
+    /// Publishes what `guard` currently allows.
+    fn sync(&self, guard: &Guard) {
+        self.open.set(guard.open());
+        self.locked.set(guard.locked());
+        self.identity.set(guard.identity());
+    }
+
+    /// The slot is bonded to `peer`.
+    fn bonded_to(&self, peer: &Identity) -> bool {
+        self.identity
+            .get()
+            .is_some_and(|identity| identity.match_identity(peer))
+    }
+
+    /// Makes this the profile that gets the keys, or takes that away.
+    fn activate(&self, active: bool) {
+        self.active.set(active);
+        // Reports are meant for whoever was active when they were made.
+        self.hid.clear();
+        self.stop_wake.signal(());
+        self.reports_wake.signal(());
+        self.tune_wake.signal(());
+    }
+
+    fn command(&self, cmd: SlotCmd) {
+        // A `Clear` that was not acted on yet must not get lost.
+        let pending = self.cmd.try_take();
+        let clear = cmd == SlotCmd::Clear || pending == Some(SlotCmd::Clear);
+        self.cmd.signal(if clear {
+            SlotCmd::Clear
+        } else {
+            SlotCmd::Disconnect
+        });
+    }
 }
 
-/// Runs the BLE host link of the central half. Never returns unless the GATT
-/// table cannot be built.
+struct Hosts<'a> {
+    slots: [HostSlot<'a>; HOST_SLOTS],
+    /// The active profile; its slot has `active` set.
+    active: Cell<u8>,
+    /// Transmit power of every host link.
+    tx_dbm: Cell<i8>,
+    /// Last valid battery level, if there was one.
+    battery: Cell<Option<u8>>,
+    /// Something the advertiser decides on has changed.
+    adv_wake: Wake,
+    /// Number of the latest link. Never 0 once there was one.
+    links: Cell<u32>,
+    rpc: Rpc,
+}
+
+impl<'a> Hosts<'a> {
+    fn new(active: u8, tx_dbm: i8) -> Self {
+        let hosts = Self {
+            slots: core::array::from_fn(|_| HostSlot::new()),
+            active: Cell::new(active),
+            tx_dbm: Cell::new(tx_dbm),
+            battery: Cell::new(None),
+            adv_wake: Signal::new(),
+            links: Cell::new(0),
+            rpc: Rpc::new(),
+        };
+        hosts.active_slot().active.set(true);
+        hosts
+    }
+
+    fn active_slot(&self) -> &HostSlot<'a> {
+        &self.slots[usize::from(self.active.get())]
+    }
+
+    /// Switches to profile `next`. Nothing is disconnected: the hosts only
+    /// trade places.
+    fn select(&self, next: u8) {
+        let current = self.active.get();
+        if usize::from(next) >= HOST_SLOTS || next == current {
+            return;
+        }
+        // The outgoing host is told that every key was released.
+        self.slots[usize::from(current)].activate(false);
+        self.active.set(next);
+        self.slots[usize::from(next)].activate(true);
+        self.adv_wake.signal(());
+    }
+
+    /// Queues `report` for the active profile's host.
+    fn route(&self, report: HidReport) {
+        let slot = self.active_slot();
+        if !slot.up.get() {
+            return;
+        }
+        if let Err(TrySendError::Full(report)) = slot.hid.try_send(report) {
+            // The link does not keep up. A report holds the whole state, so
+            // the latest one alone leaves no key stuck.
+            slot.hid.clear();
+            let _ = slot.hid.try_send(report);
+        }
+    }
+
+    fn command(&self, slot: u8, cmd: SlotCmd) {
+        if let Some(slot) = self.slots.get(usize::from(slot)) {
+            slot.command(cmd);
+        }
+    }
+
+    fn set_tx_power(&self, dbm: i8) {
+        self.tx_dbm.set(dbm);
+        for slot in &self.slots {
+            slot.power_wake.signal(());
+        }
+    }
+
+    /// Unknown levels are skipped; the last valid one stays readable.
+    fn set_battery(&self, server: &HostServer<'_>, level: u8) {
+        if level > BATTERY_FULL {
+            return;
+        }
+        let _ = server.battery.level.set(&server.server, &level);
+        self.battery.set(Some(level));
+        for slot in &self.slots {
+            slot.battery_wake.signal(());
+        }
+    }
+
+    fn next_link(&self) -> u32 {
+        let id = self.links.get().wrapping_add(1).max(1);
+        self.links.set(id);
+        id
+    }
+}
+
+/// What every future of the host links works on.
+struct Ctx<'a, 's, 'h> {
+    stack: &'a BleStack<'s>,
+    store: &'h SharedStore,
+    server: &'h HostServer<'s>,
+    hosts: &'h Hosts<'a>,
+}
+
+/// Runs the BLE host links of the central half. Never returns unless the
+/// GATT table cannot be built.
 pub async fn run(stack: &BleStack<'_>, store: &SharedStore) {
     let Ok(server) = HostServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: PRODUCT,
@@ -300,7 +553,7 @@ pub async fn run(stack: &BleStack<'_>, store: &SharedStore) {
     })) else {
         return;
     };
-    let (Some(adv), Some(profile), Some(tx_power), Some(battery)) = (
+    let (Some(adv), Some(mut profile), Some(mut tx_power), Some(mut battery)) = (
         bus::ADV.receiver(),
         bus::PROFILE.receiver(),
         bus::HOST_TX.receiver(),
@@ -308,87 +561,202 @@ pub async fn run(stack: &BleStack<'_>, store: &SharedStore) {
     ) else {
         return;
     };
-    let mut inputs = Inputs {
-        adv,
+    // Every profile's bond is known to the stack, and every profile's
+    // subscriptions are at hand, before any host can connect. A bond only
+    // leaves the stack again when its profile is cleared.
+    let guards = [
+        Guard::load(stack, store, 0).await,
+        Guard::load(stack, store, 1).await,
+        Guard::load(stack, store, 2).await,
+        Guard::load(stack, store, 3).await,
+    ];
+    let masks = [
+        stored_subscriptions(store, 0).await,
+        stored_subscriptions(store, 1).await,
+        stored_subscriptions(store, 2).await,
+        stored_subscriptions(store, 3).await,
+    ];
+    let active = profile
+        .try_get()
+        .filter(|slot| usize::from(*slot) < HOST_SLOTS)
+        .unwrap_or(0);
+    let hosts = Hosts::new(active, tx_power.try_get().unwrap_or(0));
+    if let Some(level) = battery.try_get() {
+        hosts.set_battery(&server, level);
+    }
+    let ctx = Ctx {
+        stack,
+        store,
+        server: &server,
+        hosts: &hosts,
+    };
+    let inputs = Inputs {
         profile,
         tx_power,
         battery,
     };
-    let rpc = Rpc::new();
-    join(rpc.work(), serve(stack, store, &server, &mut inputs, &rpc)).await;
+    let [guard0, guard1, guard2, guard3] = guards;
+    let slots = join4(
+        slot_task(&ctx, 0, guard0, masks[0]),
+        slot_task(&ctx, 1, guard1, masks[1]),
+        slot_task(&ctx, 2, guard2, masks[2]),
+        slot_task(&ctx, 3, guard3, masks[3]),
+    );
+    join4(
+        hosts.rpc.work(),
+        router(&ctx, inputs),
+        advertiser(&ctx, adv),
+        slots,
+    )
+    .await;
 }
 
-/// Serves one profile after the other.
-async fn serve(
-    stack: &BleStack<'_>,
-    store: &SharedStore,
-    server: &HostServer<'_>,
-    inputs: &mut Inputs,
-    rpc: &Rpc,
-) {
-    let mut radio = stack.peripheral();
-    let mut links = 0u32;
-    let mut profile = inputs.profile.get().await;
+/// What the host bonded to `slot` subscribed to. Unreadable means nothing.
+async fn stored_subscriptions(store: &SharedStore, slot: u8) -> u8 {
+    let stored = store.lock().await.try_load_host_cccd(slot).await;
+    stored.ok().flatten().unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Routing.
+// ---------------------------------------------------------------------------
+
+/// Bus inputs that concern more than one link. Each receiver is taken once.
+struct Inputs {
+    profile: StateRx<u8>,
+    tx_power: StateRx<i8>,
+    battery: StateRx<u8>,
+}
+
+/// Passes what arrives on the bus on to the slots it is meant for. Nothing
+/// else reads these inputs. Never returns.
+async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
+    let hosts = ctx.hosts;
     loop {
-        // Only the active profile's bond is known to the stack.
-        let mut guard = Guard::load(stack, store, profile.0).await;
-        // What the bonded host subscribed to. Unreadable means nothing.
-        let stored = store.lock().await.try_load_host_cccd(profile.0).await;
-        let mut host = Host {
-            slot: profile.0,
-            guard: &mut guard,
-            subscriptions: stored.ok().flatten().unwrap_or(0),
-        };
-        profile = loop {
-            let mode = inputs.adv.get().await;
-            let Some(interval) = advertising_interval(mode, host.guard) else {
-                match select(inputs.adv.changed(), inputs.profile.changed()).await {
-                    Either::First(_) => continue,
-                    Either::Second(next) => break next,
-                }
-            };
-            let advertised = select3(
-                advertise(&mut radio, interval, host.guard.open()),
-                inputs.adv.changed(),
-                inputs.profile.changed(),
-            )
-            .await;
-            let backoff = match advertised {
-                Either3::First(Some(conn)) => {
-                    links = links.wrapping_add(1).max(1);
-                    let end = link(stack, store, server, &mut host, inputs, rpc, links, conn);
-                    match end.await {
-                        End::Profile(next) => break next,
-                        End::Dropped { usable: true } => continue,
-                        End::Dropped { usable: false } => RETRY_BACKOFF,
-                        End::WrongHost => WRONG_HOST_BACKOFF,
-                    }
-                }
-                // The controller refused to advertise.
-                Either3::First(None) => RETRY_BACKOFF,
-                Either3::Second(_) => continue,
-                Either3::Third(next) => break next,
-            };
-            // A peer that keeps failing must not keep the radio busy.
-            let paused = select3(
-                Timer::after(backoff),
-                inputs.adv.changed(),
-                inputs.profile.changed(),
-            );
-            if let Either3::Third(next) = paused.await {
-                break next;
+        let levels = select(inputs.tx_power.changed(), inputs.battery.changed());
+        // A profile switch comes first: the reports queued behind it are
+        // meant for the new profile.
+        let input = select4(
+            inputs.profile.changed(),
+            bus::HOST_CMD.receive(),
+            bus::BLE_HID.receive(),
+            levels,
+        );
+        match input.await {
+            Either4::First(next) => hosts.select(next),
+            Either4::Second(HostCmd::Clear(slot)) => hosts.command(slot, SlotCmd::Clear),
+            Either4::Second(HostCmd::Disconnect(slot)) => {
+                hosts.command(slot, SlotCmd::Disconnect);
             }
-        };
-        guard.unload(stack);
+            Either4::Third(report) => hosts.route(report),
+            Either4::Fourth(Either::First(dbm)) => hosts.set_tx_power(dbm),
+            Either4::Fourth(Either::Second(level)) => hosts.set_battery(ctx.server, level),
+        }
     }
 }
 
-fn advertising_interval(mode: AdvMode, guard: &Guard) -> Option<Duration> {
-    if guard.locked() {
+// ---------------------------------------------------------------------------
+// Advertising.
+// ---------------------------------------------------------------------------
+
+/// How to advertise.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Plan {
+    interval: Duration,
+    /// Discoverable, because the active profile can be paired.
+    open: bool,
+}
+
+/// Advertising is for the active profile: only while that has no link, and
+/// can have one.
+fn plan(hosts: &Hosts<'_>, mode: AdvMode) -> Option<Plan> {
+    let slot = hosts.active_slot();
+    if slot.busy.get() || slot.locked.get() {
         return None;
     }
-    mode.interval_ms()
-        .map(|ms| Duration::from_millis(u64::from(ms)))
+    let interval = Duration::from_millis(u64::from(mode.interval_ms()?));
+    Some(Plan {
+        interval,
+        open: slot.open.get(),
+    })
+}
+
+/// Advertises as [`plan`] says and hands each new link to the slot it
+/// belongs to. Never returns.
+async fn advertiser<'a>(ctx: &Ctx<'a, '_, '_>, mut adv: StateRx<AdvMode>) {
+    let hosts = ctx.hosts;
+    let mut radio = ctx.stack.peripheral();
+    let mut mode = adv.get().await;
+    loop {
+        let Some(current) = plan(hosts, mode) else {
+            if let Either::First(next) = select(adv.changed(), hosts.adv_wake.wait()).await {
+                mode = next;
+            }
+            continue;
+        };
+        let connected = {
+            let mut advertising = pin!(advertise(&mut radio, current.interval, current.open));
+            loop {
+                let woken = select3(&mut advertising, adv.changed(), hosts.adv_wake.wait());
+                match woken.await {
+                    Either3::First(connected) => break Some(connected),
+                    Either3::Second(next) => mode = next,
+                    Either3::Third(()) => {}
+                }
+                // Most changes leave the advertising as it is.
+                if plan(hosts, mode) != Some(current) {
+                    break None;
+                }
+            }
+        };
+        let backoff = match connected {
+            None => continue,
+            // The controller refused to advertise.
+            Some(None) => RETRY_BACKOFF,
+            Some(Some(conn)) => {
+                if admit(ctx, conn).await {
+                    continue;
+                }
+                WRONG_HOST_BACKOFF
+            }
+        };
+        // A peer that keeps being turned away must not keep the radio busy.
+        let paused = select3(Timer::after(backoff), adv.changed(), hosts.adv_wake.wait());
+        if let Either3::Second(next) = paused.await {
+            mode = next;
+        }
+    }
+}
+
+/// Hands a new link to the slot it belongs to. `false` if the peer was
+/// turned away instead.
+async fn admit<'a>(ctx: &Ctx<'a, '_, '_>, conn: Conn<'a>) -> bool {
+    let hosts = ctx.hosts;
+    let peer = conn.peer_identity();
+    let slot = if let Some(slot) = hosts.slots.iter().find(|slot| slot.bonded_to(&peer)) {
+        // A bonded host belongs to its own profile, active or not.
+        Some(slot)
+    } else if ctx
+        .stack
+        .with_bond_information(|bonds| bonds.iter().any(|bond| bond.identity.match_identity(&peer)))
+    {
+        // Bonded, but not as the host of a profile.
+        None
+    } else {
+        // A stranger can only pair, and only into the active profile.
+        Some(hosts.active_slot()).filter(|slot| slot.open.get())
+    };
+    match slot {
+        Some(slot) if !slot.busy.get() && !slot.locked.get() => {
+            slot.busy.set(true);
+            slot.link.signal(conn);
+            true
+        }
+        _ => {
+            close(&conn).await;
+            false
+        }
+    }
 }
 
 /// Advertises until a host connects. `None` if the controller refused.
@@ -443,24 +811,6 @@ async fn advertise<'a>(
     advertiser.accept().await.ok()
 }
 
-// ---------------------------------------------------------------------------
-// One host link.
-// ---------------------------------------------------------------------------
-
-/// Link parameters asked of the host once it is trusted: a short interval
-/// for latency, and enough peripheral latency to idle cheaply.
-fn preferred_params() -> RequestedConnParams {
-    RequestedConnParams {
-        min_connection_interval: Duration::from_micros(7_500),
-        // Leaves hosts that do not go below 15 ms something to accept.
-        max_connection_interval: Duration::from_millis(15),
-        max_latency: 30,
-        min_event_length: Duration::from_micros(0),
-        max_event_length: Duration::from_micros(0),
-        supervision_timeout: Duration::from_secs(4),
-    }
-}
-
 type Gatt<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
 
 /// Handles of the subscription descriptors, with their `SUB_*` bits.
@@ -505,45 +855,125 @@ fn restore_subscriptions(server: &HostServer<'_>, gatt: &Gatt<'_, '_>, mask: u8)
         .set_client_att_table(gatt.raw(), &table.view());
 }
 
-/// Like [`Guard::check`], but gives a pairing that is still distributing
-/// keys a bounded moment to finish.
+/// [`Guard::check`], unless the peer is `taken`: known by now to be the host
+/// of another profile, which this link must not be trusted as.
+async fn check(
+    guard: &mut Guard,
+    stack: &BleStack<'_>,
+    store: &SharedStore,
+    conn: &Conn<'_>,
+    taken: &impl Fn() -> bool,
+) -> Trust {
+    if taken() {
+        return Trust::Failed;
+    }
+    guard.check(stack, store, conn).await
+}
+
+/// Like [`check`], but gives a pairing that is still distributing keys a
+/// bounded moment to finish.
 async fn settle(
     guard: &mut Guard,
     stack: &BleStack<'_>,
     store: &SharedStore,
     conn: &Conn<'_>,
+    taken: &impl Fn() -> bool,
 ) -> Trust {
     for _ in 0..SETTLE_STEPS {
-        let trust = guard.check(stack, store, conn).await;
+        let trust = check(guard, stack, store, conn, taken).await;
         if trust != Trust::Pending || !conn.is_connected() {
             return trust;
         }
         Timer::after(SETTLE_STEP).await;
     }
-    guard.check(stack, store, conn).await
+    check(guard, stack, store, conn, taken).await
 }
 
-/// Serves one host until the link or the profile goes away.
-#[allow(clippy::too_many_arguments)]
-async fn link(
-    stack: &BleStack<'_>,
-    store: &SharedStore,
-    server: &HostServer<'_>,
-    host: &mut Host<'_>,
-    inputs: &mut Inputs,
-    rpc: &Rpc,
-    id: u32,
-    conn: Conn<'_>,
+// ---------------------------------------------------------------------------
+// One profile and its link.
+// ---------------------------------------------------------------------------
+
+/// Why a link ended.
+enum End {
+    /// The link is gone; `usable` tells whether it ever carried reports.
+    Dropped { usable: bool },
+    /// It was dropped on purpose.
+    Stopped,
+}
+
+/// Owns the bond of profile `index` and serves one link after the other to
+/// its host. Never returns.
+async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut subscribed: u8) {
+    let Ctx {
+        stack,
+        store,
+        hosts,
+        ..
+    } = *ctx;
+    let slot = &hosts.slots[usize::from(index)];
+    loop {
+        slot.sync(&guard);
+        slot.busy.set(false);
+        hosts.adv_wake.signal(());
+        let conn = loop {
+            match select3(slot.mend.wait(), slot.link.wait(), slot.cmd.wait()).await {
+                Either3::First(()) => guard.reassert(stack),
+                Either3::Second(conn) => break Some(conn),
+                Either3::Third(SlotCmd::Clear) => break None,
+                // There is no link to drop.
+                Either3::Third(SlotCmd::Disconnect) => {}
+            }
+        };
+        let Some(conn) = conn else {
+            // Nobody gets in while the bond is on its way out.
+            slot.busy.set(true);
+            hosts.adv_wake.signal(());
+            guard.revoke(stack, store).await;
+            subscribed = 0;
+            continue;
+        };
+        let end = serve(ctx, index, &mut guard, &mut subscribed, conn).await;
+        slot.sync(&guard);
+        if let End::Dropped { usable: false } = end {
+            // A peer that keeps failing must not keep the radio busy. The
+            // slot stays taken meanwhile, unless it is needed.
+            slot.stop_wake.reset();
+            let paused = select3(
+                Timer::after(RETRY_BACKOFF),
+                slot.cmd.wait(),
+                slot.stop_wake.wait(),
+            );
+            if let Either3::Second(SlotCmd::Clear) = paused.await {
+                guard.revoke(stack, store).await;
+                subscribed = 0;
+            }
+        }
+    }
+}
+
+/// Serves one host until its link goes away or is dropped on command.
+/// `subscribed` holds the `SUB_*` bits the bonded host has enabled; it is
+/// authoritative while powered, the copy in flash carries it over a reset.
+async fn serve<'a>(
+    ctx: &Ctx<'a, '_, '_>,
+    index: u8,
+    guard: &mut Guard,
+    subscribed: &mut u8,
+    conn: Conn<'a>,
 ) -> End {
-    let Host {
-        slot,
-        guard,
-        subscriptions: subscribed,
-    } = host;
+    let Ctx {
+        stack,
+        store,
+        server,
+        hosts,
+    } = *ctx;
+    let slot = &hosts.slots[usize::from(index)];
     if !guard.begin(&conn) {
         close(&conn).await;
-        return End::WrongHost;
+        return End::Dropped { usable: false };
     }
+    // Only the active profile takes in a new host.
+    let pairing = guard.open();
     let handle = conn.handle().raw();
     let Ok(gatt) = conn.with_attribute_server(&server.server) else {
         return End::Dropped { usable: false };
@@ -552,30 +982,22 @@ async fn link(
     let protected = server.battery.handle_range().start;
     let rx = &server.config.rx;
     let tx = &server.config.tx;
-    let limit = if guard.open() {
+    let limit = if pairing {
         PAIRING_TIMEOUT
     } else {
         UNTRUSTED_TIMEOUT
     };
-    if let Some(level) = inputs.battery.try_get()
-        && level <= BATTERY_FULL
-    {
-        let _ = server.battery.level.set(&server.server, &level);
-    }
-    let Inputs {
-        profile: profile_rx,
-        tx_power: tx_rx,
-        battery: battery_rx,
-        ..
-    } = inputs;
-
-    let up = Cell::new(false);
-    let went_up = Signal::<NoopRawMutex, ()>::new();
+    let up = &slot.up;
+    let went_up = Wake::new();
     // The host changed what it is subscribed to.
-    let resync = Signal::<NoopRawMutex, ()>::new();
+    let resync = Wake::new();
     // A reset into the bootloader was granted and must not be lost.
     let reboot = Cell::new(false);
-    rpc.live.set(id);
+    let id = hosts.next_link();
+    hosts.rpc.live[usize::from(index)].set(id);
+    // Pairing can reveal the peer to be a host that another profile is
+    // bonded to. That bond stands; this pairing does not.
+    let taken = || pairing && !up.get() && claimed(hosts, index, &gatt.raw().peer_identity());
 
     let events = async {
         let started = Instant::now();
@@ -597,7 +1019,7 @@ async fn link(
                     None
                 }
             };
-            let mut trust = guard.check(stack, store, gatt.raw()).await;
+            let mut trust = check(guard, stack, store, gatt.raw(), &taken).await;
             let gated = match &event {
                 Some(GattConnectionEvent::Gatt {
                     event: GattEvent::Read(read),
@@ -610,7 +1032,7 @@ async fn link(
             if gated && trust == Trust::Pending {
                 // The stack only passes these on once the link is
                 // encrypted, so pairing is about to complete.
-                trust = settle(guard, stack, store, gatt.raw()).await;
+                trust = settle(guard, stack, store, gatt.raw(), &taken).await;
             }
             if trust == Trust::Failed {
                 break;
@@ -622,11 +1044,14 @@ async fn link(
                     *subscribed = 0;
                 }
                 restore_subscriptions(server, &gatt, *subscribed);
+                // A profile that just got its host is no longer open.
+                slot.sync(guard);
+                hosts.adv_wake.signal(());
                 // The coordinator sends its current report once it sees
                 // the link; anything older is stale.
-                bus::BLE_HID.clear();
+                slot.hid.clear();
                 up.set(true);
-                bus::EVENTS.send(Event::Host(true)).await;
+                bus::EVENTS.send(Event::Host(index, true)).await;
                 went_up.signal(());
             }
             match event {
@@ -656,7 +1081,8 @@ async fn link(
                     if let Some((msg_id, payload)) = request {
                         // A host that does not wait for responses loses
                         // the requests the queue cannot hold.
-                        let _ = rpc.requests.try_send(Request {
+                        let _ = hosts.rpc.requests.try_send(Request {
+                            slot: index,
                             link: id,
                             msg_id,
                             payload,
@@ -683,7 +1109,7 @@ async fn link(
                         *subscribed = now;
                         // If this fails, the host has to subscribe again
                         // after the next reset.
-                        let _ = store.lock().await.save_host_cccd(*slot, now).await;
+                        let _ = store.lock().await.save_host_cccd(index, now).await;
                         resync.signal(());
                     }
                 }
@@ -699,18 +1125,24 @@ async fn link(
     let reports = async {
         let keyboard = &server.hid.keyboard;
         let consumer = &server.hid.consumer;
-        // What the coordinator wants the host to see, and what the host was
-        // last told. A host starts every link with nothing pressed.
+        // What the host is meant to see, and what it was last told. A host
+        // starts every link with nothing pressed.
         let mut wanted = HidReport::EMPTY;
         let mut keyboard_told = wanted.keyboard_bytes();
         let mut consumer_told = wanted.consumer_bytes();
         loop {
             // A host that subscribes late still gets the current state.
-            if let Either::First(report) = select(bus::BLE_HID.receive(), resync.wait()).await {
+            let woken = select3(slot.hid.receive(), resync.wait(), slot.reports_wake.wait());
+            if let Either3::First(report) = woken.await {
                 wanted = report;
             }
+            if !slot.active.get() {
+                // In the background every key is released, at once.
+                slot.hid.clear();
+                wanted = HidReport::EMPTY;
+            }
+            // Never stored in the table, which the other links can read.
             let next = wanted.keyboard_bytes();
-            let _ = keyboard.set(&server.server, &next);
             if next != keyboard_told && keyboard.should_notify(&gatt) {
                 if keyboard.notify(&gatt, &next, false).await.is_err() {
                     break;
@@ -718,7 +1150,6 @@ async fn link(
                 keyboard_told = next;
             }
             let next = wanted.consumer_bytes();
-            let _ = consumer.set(&server.server, &next);
             if next != consumer_told && consumer.should_notify(&gatt) {
                 if consumer.notify(&gatt, &next, false).await.is_err() {
                     break;
@@ -729,32 +1160,51 @@ async fn link(
     };
 
     let battery = async {
-        let mut level = battery_rx.get().await;
+        let level = &server.battery.level;
+        let mut told = None;
         loop {
-            // Unknown levels are skipped; the last valid one stays readable.
-            if level <= BATTERY_FULL
-                && server
-                    .battery
-                    .level
-                    .notify(&gatt, &level, true)
-                    .await
-                    .is_err()
+            let now = hosts.battery.get();
+            if let Some(percent) = now
+                && now != told
             {
-                break;
+                // The table already holds it, for every link.
+                if level.notify(&gatt, &percent, false).await.is_err() {
+                    break;
+                }
+                told = now;
             }
-            level = battery_rx.changed().await;
+            slot.battery_wake.wait().await;
         }
     };
 
     let tune = async {
         Timer::after(TUNE_DELAY).await;
-        // Both are requests the host may turn down.
+        // These are requests the host may turn down.
         let _ = gatt.raw().set_phy(stack, PhyKind::Le2M).await;
-        let _ = gatt
-            .raw()
-            .update_connection_params(stack, &preferred_params())
-            .await;
-        pending::<()>().await;
+        loop {
+            let active = slot.active.get();
+            let params = if active {
+                active_params()
+            } else {
+                inactive_params()
+            };
+            for _ in 0..TUNE_ATTEMPTS {
+                if slot.active.get() != active
+                    || gatt
+                        .raw()
+                        .update_connection_params(stack, &params)
+                        .await
+                        .is_ok()
+                {
+                    break;
+                }
+                // The controller is still busy with an earlier update.
+                Timer::after(TUNE_DELAY).await;
+            }
+            while slot.active.get() == active {
+                slot.tune_wake.wait().await;
+            }
+        }
     };
 
     // Runs only on a trusted link.
@@ -765,7 +1215,7 @@ async fn link(
 
     let responses = async {
         loop {
-            let response = rpc.responses.receive().await;
+            let response = hosts.rpc.responses[usize::from(index)].receive().await;
             if response.reply.bootloader {
                 // Remembered outside this future, which may be dropped
                 // while the response is on its way out.
@@ -810,30 +1260,62 @@ async fn link(
     };
 
     let tx_power = async {
-        let mut dbm = tx_rx.get().await;
         loop {
+            let dbm = hosts.tx_dbm.get();
             set_tx_power(stack, handle, dbm).await;
-            dbm = tx_rx.changed().await;
+            while hosts.tx_dbm.get() == dbm {
+                slot.power_wake.wait().await;
+            }
         }
     };
 
-    let ended = select3(
-        select(events, profile_rx.changed()),
-        select(session, responses),
-        tx_power,
-    )
-    .await;
+    // `Some` is a command, `None` a pairing whose profile was deselected.
+    let stop = async {
+        loop {
+            if pairing && !up.get() && !slot.active.get() {
+                break None;
+            }
+            if let Either::First(cmd) = select(slot.cmd.wait(), slot.stop_wake.wait()).await {
+                break Some(cmd);
+            }
+        }
+    };
 
-    rpc.retire();
+    let ended = select4(events, select(session, responses), tx_power, stop).await;
+    hosts.rpc.retire(usize::from(index));
     if reboot.get() {
         enter_bootloader();
     }
+    let usable = up.replace(false);
+    slot.hid.clear();
     close(gatt.raw()).await;
-    if up.get() {
-        bus::EVENTS.send(Event::Host(false)).await;
+    if usable {
+        bus::EVENTS.send(Event::Host(index, false)).await;
     }
     match ended {
-        Either3::First(Either::Second(profile)) => End::Profile(profile),
-        _ => End::Dropped { usable: up.get() },
+        Either4::Fourth(cmd) => {
+            if cmd == Some(SlotCmd::Clear) {
+                // While the link still holds its subscriptions, so that the
+                // stack forgets them along with the bond.
+                guard.revoke(stack, store).await;
+                *subscribed = 0;
+            }
+            End::Stopped
+        }
+        _ => End::Dropped { usable },
     }
+}
+
+/// `peer` is the host another profile than `index` is bonded to. That
+/// profile is told to put its bond back in the stack, where a pairing with
+/// `peer` has just replaced it.
+fn claimed(hosts: &Hosts<'_>, index: u8, peer: &Identity) -> bool {
+    let mut claimed = false;
+    for (other, slot) in hosts.slots.iter().enumerate() {
+        if other != usize::from(index) && slot.bonded_to(peer) {
+            slot.mend.signal(());
+            claimed = true;
+        }
+    }
+    claimed
 }

@@ -14,7 +14,7 @@ import { cx } from "./ui";
 const GROUPS: { label: string; kinds: ActionKind[] }[] = [
   { label: "Keys", kinds: ["Key", "HoldTap", "LayerTap"] },
   { label: "Layers", kinds: ["MomentaryLayer", "ToggleLayer"] },
-  { label: "Wireless", kinds: ["BtSelect", "BtClear", "OutputToggle"] },
+  { label: "Wireless", kinds: ["BtSelect", "BtDisconnect", "BtClear", "OutputToggle"] },
   { label: "System", kinds: ["Bootloader", "SleepNow"] },
   { label: "Pass", kinds: ["Transparent", "NoOp"] },
 ];
@@ -49,7 +49,8 @@ export function convertAction(from: Action, kind: ActionKind): Action {
     case "ToggleLayer":
       return { kind, layer };
     case "BtSelect":
-      return { kind, profile: from.kind === "BtSelect" ? from.profile : 0 };
+    case "BtDisconnect":
+      return { kind, profile: from.kind === "BtSelect" || from.kind === "BtDisconnect" ? from.profile : 0 };
     default:
       return { kind } as Action;
   }
@@ -204,7 +205,7 @@ export function ActionEditor({
         </div>
       )}
 
-      {action.kind === "BtSelect" && (
+      {(action.kind === "BtSelect" || action.kind === "BtDisconnect") && (
         <div className="action-fields">
           <div className="field-row">
             <span className="field-label">Host profile</span>
@@ -216,6 +217,11 @@ export function ActionEditor({
               ))}
             </div>
           </div>
+          {action.kind === "BtDisconnect" && (
+            <p className="muted small action-note">
+              Drops only this host's live connection; its bond is kept, so it reconnects without re-pairing. Other connected hosts stay up.
+            </p>
+          )}
         </div>
       )}
 

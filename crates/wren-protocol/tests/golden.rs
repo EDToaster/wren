@@ -15,10 +15,11 @@ use serde::de::DeserializeOwned;
 use wren_protocol::codec::{self, CodecError};
 use wren_protocol::{
     Action, ComboDef, ComboKeys, DeviceInfo, HoldTapFlavor, HoldTapProfile, KeyCode, LayerKeys,
-    LiveStatus, MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers, OutputMode, PROTOCOL_VERSION, PowerPolicy,
-    PowerState, RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
-    decode_rpc_request, decode_rpc_response, decode_split_command, decode_split_event,
-    encode_rpc_request, encode_rpc_response, encode_split_command, encode_split_event,
+    LiveStatus, MAX_BT_PROFILES, MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers, OutputMode,
+    PROTOCOL_VERSION, PowerPolicy, PowerState, RpcError, RpcRequest, RpcResponse,
+    SplitCentralCommand, SplitPeripheralEvent, decode_rpc_request, decode_rpc_response,
+    decode_split_command, decode_split_event, encode_rpc_request, encode_rpc_response,
+    encode_split_command, encode_split_event,
 };
 
 /// Parses `"00 2a"` into bytes.
@@ -109,7 +110,7 @@ fn idle_ble_status() -> LiveStatus {
 }
 
 /// One of every `Action` variant, in discriminant order.
-fn every_action() -> [Action; 12] {
+fn every_action() -> [Action; 13] {
     [
         Action::NoOp,
         Action::Transparent,
@@ -123,6 +124,7 @@ fn every_action() -> [Action; 12] {
         Action::OutputToggle,
         Action::Bootloader,
         Action::SleepNow,
+        Action::BtDisconnect(2),
     ]
 }
 
@@ -283,6 +285,75 @@ fn rpc_response_status() {
     );
 }
 
+/// The discriminants that existed before `BtDisconnect` was appended. Configs
+/// stored in flash depend on these never changing.
+#[test]
+fn action_discriminants_0_to_11_are_unchanged() {
+    assert_golden("Action::NoOp", &Action::NoOp, "00");
+    assert_golden("Action::Transparent", &Action::Transparent, "01");
+    assert_golden(
+        "Action::Key (LS(N9))",
+        &Action::key_with_mods(KeyCode::N9, Modifiers::LSHIFT),
+        "02 26 02",
+    );
+    assert_golden(
+        "Action::MomentaryLayer(1)",
+        &Action::MomentaryLayer(1),
+        "03 01",
+    );
+    assert_golden("Action::ToggleLayer(2)", &Action::ToggleLayer(2), "04 02");
+    assert_golden(
+        "Action::HoldTap",
+        &Action::hold_tap(1, KeyCode::RGUI, KeyCode::SEMI),
+        "05 01 e7 01 00 33 00",
+    );
+    assert_golden(
+        "Action::LayerTap",
+        &Action::layer_tap(0, 2, KeyCode::SPACE),
+        "06 00 02 2c 00",
+    );
+    assert_golden("Action::BtSelect(3)", &Action::BtSelect(3), "07 03");
+    assert_golden("Action::BtClear", &Action::BtClear, "08");
+    assert_golden("Action::OutputToggle", &Action::OutputToggle, "09");
+    assert_golden("Action::Bootloader", &Action::Bootloader, "0a");
+    assert_golden("Action::SleepNow", &Action::SleepNow, "0b");
+}
+
+#[test]
+fn action_bt_disconnect_is_discriminant_12() {
+    assert_golden("Action::BtDisconnect(0)", &Action::BtDisconnect(0), "0c 00");
+    assert_golden("Action::BtDisconnect(1)", &Action::BtDisconnect(1), "0c 01");
+    assert_golden("Action::BtDisconnect(2)", &Action::BtDisconnect(2), "0c 02");
+    assert_golden("Action::BtDisconnect(3)", &Action::BtDisconnect(3), "0c 03");
+
+    // The exact wire bytes are [12, n] for every profile slot.
+    let mut buf = [0u8; Action::MAX_ENCODED_LEN];
+    for slot in 0..MAX_BT_PROFILES as u8 {
+        let action = Action::BtDisconnect(slot);
+        let encoded = codec::encode(&action, &mut buf).unwrap();
+        assert_eq!(encoded, [12, slot]);
+        assert_eq!(codec::decode::<Action>(&[12, slot]), Ok(action));
+    }
+
+    // Carried inside the RPC that assigns it to a key.
+    assert_golden(
+        "RpcRequest::SetKey (BtDisconnect(3))",
+        &RpcRequest::SetKey {
+            layer: 2,
+            key_index: 5,
+            action: Action::BtDisconnect(3),
+        },
+        "04 02 05 0c 03",
+    );
+
+    // The slot byte is required, and 13 is still not an Action.
+    assert_eq!(
+        codec::decode::<Action>(&[12]),
+        Err(CodecError::UnexpectedEnd)
+    );
+    assert_eq!(codec::decode::<Action>(&[13]), Err(CodecError::Malformed));
+}
+
 #[test]
 fn rpc_response_layer_covers_every_action_variant() {
     assert_golden(
@@ -291,7 +362,7 @@ fn rpc_response_layer_covers_every_action_variant() {
             layer: 1,
             keys: LayerKeys::from_slice(&every_action()).unwrap(),
         },
-        "04 01 0c 00 01 02 04 00 03 01 04 02 05 01 e7 01 00 33 00 06 00 02 2c 00 07 03 08 09 0a 0b",
+        "04 01 0d 00 01 02 04 00 03 01 04 02 05 01 e7 01 00 33 00 06 00 02 2c 00 07 03 08 09 0a 0b 0c 02",
     );
 }
 
@@ -542,9 +613,9 @@ fn decode_rejects_malformed_input() {
     );
     assert_eq!(decode_split_event(&hex("04")), Err(CodecError::Malformed));
     assert_eq!(decode_split_command(&hex("05")), Err(CodecError::Malformed));
-    // SetKey with Action discriminant 12.
+    // SetKey with Action discriminant 13.
     assert_eq!(
-        decode_rpc_request(&hex("04 00 00 0c")),
+        decode_rpc_request(&hex("04 00 00 0d")),
         Err(CodecError::Malformed)
     );
     // SetOutputMode with OutputMode discriminant 3.

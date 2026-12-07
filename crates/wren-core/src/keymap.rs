@@ -584,6 +584,9 @@ impl KeymapEngine {
                 self.press_hold_tap(event, profile, hold, tap_code, tap_mods, out);
             }
             Action::BtSelect(profile) => out.push_system_event(SystemEvent::BtSelect(profile)),
+            Action::BtDisconnect(profile) => {
+                out.push_system_event(SystemEvent::BtDisconnect(profile));
+            }
             Action::BtClear => out.push_system_event(SystemEvent::BtClear),
             Action::OutputToggle => out.push_system_event(SystemEvent::OutputToggle),
             Action::Bootloader => out.push_system_event(SystemEvent::Bootloader),

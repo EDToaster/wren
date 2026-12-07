@@ -332,6 +332,8 @@ fn set_key_validates_layer_key_and_action() {
         ),
         (Action::key(KeyCode(0x00E8)), RpcError::InvalidParameter),
         (Action::BtSelect(4), RpcError::InvalidParameter),
+        (Action::BtDisconnect(4), RpcError::InvalidParameter),
+        (Action::BtDisconnect(255), RpcError::InvalidParameter),
     ];
     for (action, error) in bad_actions {
         assert_eq!(validate_action(&action), Err(error), "{action:?}");
@@ -352,6 +354,7 @@ fn set_key_validates_layer_key_and_action() {
         Action::hold_tap(7, KeyCode::LCTRL, KeyCode::A),
         Action::layer_tap(7, 7, KeyCode::SPACE),
         Action::BtSelect(3),
+        Action::BtDisconnect(3),
         Action::BtClear,
         Action::OutputToggle,
         Action::Bootloader,
@@ -363,6 +366,69 @@ fn set_key_validates_layer_key_and_action() {
         assert_eq!(config.action_at(layer, key), action);
     }
     assert_eq!(config.validate(), Ok(()));
+}
+
+#[test]
+fn bt_disconnect_takes_a_profile_slot_like_bt_select() {
+    let mut config = DynamicConfig::corne_default();
+
+    // Every BLE host profile slot is accepted, on a key and in a combo.
+    for profile in 0..=3u8 {
+        let action = Action::BtDisconnect(profile);
+        assert_eq!(validate_action(&action), Ok(()));
+        assert_eq!(config.validate_set_key(1, profile, &action), Ok(()));
+        assert_eq!(config.set_key(1, profile, action), Ok(()));
+        assert_eq!(config.action_at(1, profile), action);
+    }
+    assert_eq!(
+        config.set_combo(ComboDef {
+            action: Action::BtDisconnect(0),
+            ..combo(0, true, &[1, 2])
+        }),
+        Ok(())
+    );
+    assert_eq!(config.validate(), Ok(()));
+
+    // Such a config survives flash, one byte per action more than a
+    // parameterless one.
+    let bytes = encode(&config);
+    assert_eq!(DynamicConfig::decode(&bytes), Ok(config.clone()));
+
+    // Slots that do not exist are rejected and change nothing.
+    let before = config.clone();
+    for profile in [4, 5, 64, 255] {
+        let action = Action::BtDisconnect(profile);
+        assert_eq!(
+            validate_action(&action),
+            Err(RpcError::InvalidParameter),
+            "profile {profile}"
+        );
+        assert_eq!(
+            config.validate_set_key(0, 0, &action),
+            Err(RpcError::InvalidParameter)
+        );
+        assert_eq!(
+            config.set_key(0, 0, action),
+            Err(RpcError::InvalidParameter)
+        );
+        assert_eq!(
+            config.set_combo(ComboDef {
+                action,
+                ..combo(1, true, &[3, 4])
+            }),
+            Err(RpcError::InvalidParameter)
+        );
+    }
+    assert_eq!(config, before);
+
+    // The whole-config check and a blob read from flash agree.
+    let mut stored = config.clone();
+    stored.layers[2][7] = Action::BtDisconnect(4);
+    assert_eq!(stored.validate(), Err(RpcError::InvalidParameter));
+    assert_eq!(
+        DynamicConfig::decode(&encode(&stored)),
+        Err(ConfigError::Invalid(RpcError::InvalidParameter))
+    );
 }
 
 #[test]

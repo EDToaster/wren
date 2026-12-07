@@ -22,6 +22,10 @@
 //! or variant is a breaking change that must bump [`PROTOCOL_VERSION`] and
 //! update `docs/protocol.md` and `web/src/protocol` in the same change. The
 //! golden byte-vector tests in `tests/golden.rs` pin the encoding.
+//!
+//! Appending a variant after the last one of an enum keeps every existing
+//! encoding valid, so stored configs still decode. Decoders built before the
+//! variant existed reject its discriminant.
 
 #![no_std]
 #![forbid(unsafe_code)]
