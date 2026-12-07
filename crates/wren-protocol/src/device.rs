@@ -51,9 +51,10 @@ pub struct LiveStatus {
     pub split_connected: bool,
     /// Bit `L` set: layer `L` is active.
     pub active_layer_mask: u8,
-    /// Central half battery, `0..=100`, or [`BATTERY_UNKNOWN`].
+    /// Left (central) half battery, `0..=100`, or [`BATTERY_UNKNOWN`]. On a
+    /// dongle this is the left satellite's level.
     pub central_battery_pct: u8,
-    /// Peripheral half battery, `0..=100`, or [`BATTERY_UNKNOWN`].
+    /// Right (peripheral) half battery, `0..=100`, or [`BATTERY_UNKNOWN`].
     pub peripheral_battery_pct: u8,
     /// Currently active BLE subrate factor on the split link.
     pub split_subrate_factor: u16,

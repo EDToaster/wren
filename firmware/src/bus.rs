@@ -17,6 +17,9 @@ pub static HOST_TX: State<i8> = State::new_with(0);
 pub static SPLIT_TX: State<i8> = State::new_with(-4);
 pub static SUBRATE: State<u16> = State::new_with(1);
 pub static BATTERY: State<u8> = State::new_with(255);
+/// Right (split peripheral) half's battery percentage; 255 while unknown.
+/// A BLE host is told 0 once that half disconnects, as ZMK does.
+pub static PERIPHERAL_BATTERY: State<u8> = State::new_with(255);
 /// Selected HID destination; changing it does not disconnect the other hosts.
 pub static PROFILE: State<u8> = State::new_with(0);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

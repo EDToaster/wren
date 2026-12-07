@@ -12,6 +12,7 @@ use embassy_futures::{
     join::{join, join3},
     select::select,
 };
+use embassy_nrf::{Peri, peripherals};
 
 async fn radio(stack: &BleStack<'_>) -> ! {
     // A fatal controller transport failure cannot be recovered by re-entering
@@ -77,6 +78,17 @@ async fn central_matrix(_: &mut MatrixPins) -> ! {
     core::future::pending().await
 }
 
+/// A USB-powered dongle has no battery: leave the SAADC off so it neither
+/// draws current nor reports a level of its own.
+#[cfg(not(feature = "dongle"))]
+async fn central_battery(adc: Peri<'_, peripherals::SAADC>) -> ! {
+    corne::battery(adc).await
+}
+#[cfg(feature = "dongle")]
+async fn central_battery(_: Peri<'_, peripherals::SAADC>) -> ! {
+    core::future::pending().await
+}
+
 pub async fn central(spawner: Spawner) -> ! {
     let mut b = corne::init::<true>(spawner);
     let cfg = b.store.lock().await.load_config().await;
@@ -92,7 +104,7 @@ pub async fn central(spawner: Spawner) -> ! {
                 ble::prepare_multirole(&b.stack).await;
                 join(host, ble::split::central(&b.stack, b.store)).await;
             }),
-            join(central_matrix(&mut b.pins), corne::battery(b.adc)),
+            join(central_matrix(&mut b.pins), central_battery(b.adc)),
             usb::run(b.usbd, b.mpsl),
         );
         select(

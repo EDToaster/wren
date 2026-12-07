@@ -63,6 +63,23 @@ Connection parameter updates (with L2CAP signaling when needed) are requests: Ap
 
 Host advertising runs only for a disconnected active profile: 30 s fast, then 5 min slow, then off. Losing a background link does not start advertising or change the active route. `BtDisconnect(slot)` drops only that link and retains its bond; disconnecting the active slot also suppresses advertising through subsequent key activity. Selecting a profile or clearing the active bond removes suppression. Tapping the already-active disconnected profile starts a fresh fast window, even after backoff has ended.
 
+### Battery reporting
+
+Each half samples its battery through SAADC `VDDH/5` at `battery_report_interval_s` (default 300 s), once at boot, and again on the central whenever USB is plugged in or removed. A reading taken while VBUS is present is charging, not a state of charge, and is reported as unknown (255). The peripheral sends `SplitPeripheralEvent::BatteryLevel` when the split link comes up and after every sample.
+
+The ordinary left half serves BLE hosts two Battery Services (`0x180F`), following Bluetooth SIG BAS v1.1 and ZMK's `central_bas_proxy.c`, so split battery monitors (`zmk-battery-bar`, `zmk-battery-applet`, `zmk-battery-center`, BlueZ D-Bus scripts) find both halves without configuration:
+
+| Service | Battery Level (`0x2A19`) | Presentation Format (`0x2904`) | User Description (`0x2901`) |
+|---|---|---|---|
+| Main (left half) | read, notify, encrypted | `04 00 AD 27 01 06 01`: `uint8`, percent, SIG description `0x0106` "main" | none, like Zephyr `CONFIG_BT_BAS` |
+| Auxiliary (right half) | read, notify, encrypted | `04 00 AD 27 01 08 01`: SIG description `0x0108` "auxiliary" | `"Peripheral 0"` |
+
+Unknown levels (255, including while charging) are never written; the last valid level stays readable. When the right half disconnects or sleeps the auxiliary level drops to 0, as with ZMK. Notifications are sent only to a host that has enabled them; enabling one immediately sends the current level. Both subscriptions are persisted per profile with the other CCCDs.
+
+Adding the auxiliary service and the presentation format descriptors moved the handles of the services that follow, and the stack has no Service Changed characteristic. A host bonded to an older image keeps its cached attribute table, so forget and re-pair it to discover the second battery and refresh the HID handles.
+
+On a dongle, the dongle has no battery and does not run SAADC. Its status reports the left satellite (split slot 1) as the left/central level and the right satellite (slot 0) as the peripheral level; each reads unknown while its satellite is disconnected. A dongle serves USB only, so it has no BLE Battery Service.
+
 ### Per-Link TX Power
 
 - Split link (30 cm separation): default `-4 dBm` (configurable via `PowerPolicy::split_tx_power_dbm`, ~3.4 mA TX on nRF52840).
@@ -84,5 +101,5 @@ Host advertising runs only for a disconnected active profile: 30 s fast, then 5 
 - **Rows (both halves, input pull-down, active-high):** Row 0 = `P0.22` (D4), Row 1 = `P0.24` (D5), Row 2 = `P1.00` (D6), Row 3 = `P0.11` (D7).
 - **Left columns (`0..5`, push-pull output, active-high):** `P0.31` (D21), `P0.29` (D20), `P0.02` (D19), `P1.15` (D18), `P1.13` (D15), `P1.11` (D14).
 - **Right columns (`0..5` -> logical `6..11`, mirrored order):** `P1.11` (D14), `P1.13` (D15), `P1.15` (D18), `P0.02` (D19), `P0.29` (D20), `P0.31` (D21).
-- **Power & housekeeping pins:** `P0.13` (`EXT_POWER`) driven LOW (no OLED/nice!view/RGB on Corne); `P0.15` blue LED kept OFF by default; battery voltage sampled via internal SAADC `VDDH/5` channel at `battery_report_interval_s` (default 300 s).
+- **Power & housekeeping pins:** `P0.13` (`EXT_POWER`) driven LOW (no OLED/nice!view/RGB on Corne); `P0.15` blue LED kept OFF by default; battery voltage sampled via internal SAADC `VDDH/5` channel at `battery_report_interval_s` (default 300 s); see [Battery reporting](#battery-reporting).
 - **Clock source:** Default build uses external 32.768 kHz XTAL (`±20 ppm`). Enabling `--features rc-clock` switches both `embassy-nrf` and `nrf-mpsl` to the internal LFRC (`rc_ctiv: 16`, `rc_temp_ctiv: 2`, `±500 ppm`) for nice!nano clones with faulty external crystals.

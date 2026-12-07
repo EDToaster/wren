@@ -63,6 +63,15 @@ not erase the config or bond partition. Do not drag a raw ELF to the drive.
    assuming the host accepted the requests. Read a complete layer over BLE
    (multiple ATT chunks), compare it with the USB result from step 2, and
    check bond persistence after rebooting both halves.
+   On a host that was bonded to an earlier image, forget and re-pair the
+   keyboard first: the GATT table gained a second Battery Service, and the
+   host's cached handles are stale. A split battery monitor (or `bluetoothctl`
+   / BlueZ D-Bus) should then show two `0x180F` services: the main one for the
+   left half and an auxiliary one described as `"Peripheral 0"` for the right.
+   Unplug USB from the left half and confirm its level appears without
+   waiting for the 300 s sample (it reads unknown while charging). Power off
+   the right half and confirm its level drops to 0, then returns once it
+   reconnects.
 5. Shorten idle thresholds temporarily and monitor status while testing
    subrate changes. The controller/peer can reject a PHY or subrate request;
    verify negotiated state on the real link rather than inferring it from
@@ -80,7 +89,9 @@ not erase the config or bond partition. Do not drag a raw ELF to the drive.
 For the optional dongle topology, start with fresh split bonds: it is a
 different central identity than the ordinary left board. Verify both
 satellites reconnect to their original slots even in reverse power-up
-order. After discovery has timed out with both peers absent, reconnect USB
+order. The status should report the left satellite's battery as the left
+level and the right satellite's as the right level, each unknown while that
+satellite is disconnected; the dongle itself reports no battery. After discovery has timed out with both peers absent, reconnect USB
 to restart the dongle's scan window; press a key on each sleeping satellite.
 A bond mismatch is not a signal to silently accept a replacement
 peer; replacing boards with stale split bonds needs deliberate re-provisioning.

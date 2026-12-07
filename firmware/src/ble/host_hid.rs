@@ -1,5 +1,6 @@
-//! BLE host links: a HID over GATT keyboard, the battery level and the Wren
-//! configuration service, served to the hosts of all profiles at once.
+//! BLE host links: a HID over GATT keyboard, the battery levels of both
+//! halves and the Wren configuration service, served to the hosts of all
+//! profiles at once.
 //!
 //! # Profiles
 //!
@@ -8,7 +9,7 @@
 //! at the same time. Only the host of the *active* profile, the one
 //! [`bus::PROFILE`] names, is sent key reports, and its link is kept fast. The
 //! others see every key released, are asked for slow link parameters, and
-//! still get the battery level and the configuration service. Switching
+//! still get the battery levels and the configuration service. Switching
 //! profiles therefore does not reconnect anything.
 //!
 //! The keyboard advertises only while the active profile has no link. A
@@ -17,7 +18,7 @@
 //!
 //! # Trust
 //!
-//! Reports, battery level and configuration are only exchanged over a link
+//! Reports, battery levels and configuration are only exchanged over a link
 //! that was encrypted with the bond stored for that link's slot; see
 //! [`Guard`]. The bonds of all profiles are known to the stack. A profile
 //! without a bond is *open*: while it is the active one the keyboard
@@ -120,10 +121,39 @@ const SUB_KEYBOARD: u8 = 1 << 0;
 const SUB_CONSUMER: u8 = 1 << 1;
 const SUB_BATTERY: u8 = 1 << 2;
 const SUB_CONFIG: u8 = 1 << 3;
+const SUB_PERIPHERAL_BATTERY: u8 = 1 << 4;
+/// Subscriptions that want the current battery levels as soon as they are
+/// enabled.
+const SUB_BATTERIES: u8 = SUB_BATTERY | SUB_PERIPHERAL_BATTERY;
 
 /// Highest valid Battery Level. [`bus::BATTERY`] holds 255 while the level is
 /// unknown, which the Battery Service cannot express.
 const BATTERY_FULL: u8 = 100;
+
+/// Characteristic Presentation Format of a Battery Level: `uint8`, exponent
+/// 0, unit percentage (0x27AD), Bluetooth SIG namespace, then the namespace
+/// description. These are the values of Zephyr's BAS and of ZMK's split
+/// battery proxy, which split battery monitors on the host look for.
+const fn battery_format(description: u16) -> [u8; 7] {
+    let [lo, hi] = description.to_le_bytes();
+    [0x04, 0x00, 0xAD, 0x27, 0x01, lo, hi]
+}
+/// Namespace description "main": this half's own battery.
+const MAIN_BATTERY_FORMAT: [u8; 7] = battery_format(0x0106);
+/// Namespace description "auxiliary": the other half's battery.
+const AUX_BATTERY_FORMAT: [u8; 7] = battery_format(0x0108);
+// Byte for byte what Zephyr's BAS and ZMK's `aux_level_cpf` serve.
+const _: () = assert!(matches!(
+    MAIN_BATTERY_FORMAT,
+    [0x04, 0x00, 0xAD, 0x27, 0x01, 0x06, 0x01]
+));
+const _: () = assert!(matches!(
+    AUX_BATTERY_FORMAT,
+    [0x04, 0x00, 0xAD, 0x27, 0x01, 0x08, 0x01]
+));
+/// User Description of the other half's Battery Level, as ZMK names its
+/// first split peripheral.
+const PERIPHERAL_BATTERY_NAME: &str = "Peripheral 0";
 
 /// A host pairing for the first time may have to confirm a dialog.
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -166,9 +196,22 @@ mod server {
         pnp_id: [u8; 7],
     }
 
+    /// This half's battery. No User Description, like Zephyr's BAS, so
+    /// hosts take it for the main battery.
     #[gatt_service(uuid = "180f")]
     pub(super) struct Battery {
+        #[descriptor(uuid = "2904", read = encrypted, value = MAIN_BATTERY_FORMAT)]
         #[characteristic(uuid = "2a19", read, notify, value = BATTERY_FULL, permissions(encrypted))]
+        pub(super) level: u8,
+    }
+
+    /// The other half's battery, in a second Battery Service as ZMK's
+    /// split battery proxy serves it.
+    #[gatt_service(uuid = "180f")]
+    pub(super) struct PeripheralBattery {
+        #[descriptor(uuid = "2904", read = encrypted, value = AUX_BATTERY_FORMAT)]
+        #[descriptor(uuid = "2901", read = encrypted, value = PERIPHERAL_BATTERY_NAME)]
+        #[characteristic(uuid = "2a19", read, notify, value = 0, permissions(encrypted))]
         pub(super) level: u8,
     }
 
@@ -218,6 +261,7 @@ mod server {
     pub(super) struct HostServer {
         pub(super) device: DeviceInformation,
         pub(super) battery: Battery,
+        pub(super) peripheral_battery: PeripheralBattery,
         pub(super) hid: Hid,
         pub(super) config: Config,
     }
@@ -380,7 +424,7 @@ struct HostSlot<'a> {
     tune_wake: Wake,
     /// The transmit power changed.
     power_wake: Wake,
-    /// The battery level changed.
+    /// A battery level changed.
     battery_wake: Wake,
 }
 
@@ -450,6 +494,8 @@ struct Hosts<'a> {
     tx_dbm: Cell<i8>,
     /// Last valid battery level, if there was one.
     battery: Cell<Option<u8>>,
+    /// Last valid battery level of the other half, if there was one.
+    peripheral_battery: Cell<Option<u8>>,
     /// Something the advertiser decides on has changed.
     adv_wake: Wake,
     /// Number of the latest link. Never 0 once there was one.
@@ -464,6 +510,7 @@ impl<'a> Hosts<'a> {
             active: Cell::new(active),
             tx_dbm: Cell::new(tx_dbm),
             battery: Cell::new(None),
+            peripheral_battery: Cell::new(None),
             adv_wake: Signal::new(),
             links: Cell::new(0),
             rpc: Rpc::new(),
@@ -529,6 +576,19 @@ impl<'a> Hosts<'a> {
         }
     }
 
+    /// As [`Hosts::set_battery`], for the other half. It reports 0 once
+    /// that half is gone.
+    fn set_peripheral_battery(&self, server: &HostServer<'_>, level: u8) {
+        if level > BATTERY_FULL {
+            return;
+        }
+        let _ = server.peripheral_battery.level.set(&server.server, &level);
+        self.peripheral_battery.set(Some(level));
+        for slot in &self.slots {
+            slot.battery_wake.signal(());
+        }
+    }
+
     fn next_link(&self) -> u32 {
         let id = self.links.get().wrapping_add(1).max(1);
         self.links.set(id);
@@ -553,12 +613,20 @@ pub async fn run(stack: &BleStack<'_>, store: &SharedStore) {
     })) else {
         return;
     };
-    let (Some(adv), Some(mut profile), Some(mut tx_power), Some(mut battery)) = (
+    let (
+        Some(adv),
+        Some(mut profile),
+        Some(mut tx_power),
+        Some(mut battery),
+        Some(mut peripheral_battery),
+    ) = (
         bus::ADV.receiver(),
         bus::PROFILE.receiver(),
         bus::HOST_TX.receiver(),
         bus::BATTERY.receiver(),
-    ) else {
+        bus::PERIPHERAL_BATTERY.receiver(),
+    )
+    else {
         return;
     };
     // Every profile's bond is known to the stack, and every profile's
@@ -584,6 +652,9 @@ pub async fn run(stack: &BleStack<'_>, store: &SharedStore) {
     if let Some(level) = battery.try_get() {
         hosts.set_battery(&server, level);
     }
+    if let Some(level) = peripheral_battery.try_get() {
+        hosts.set_peripheral_battery(&server, level);
+    }
     let ctx = Ctx {
         stack,
         store,
@@ -594,6 +665,7 @@ pub async fn run(stack: &BleStack<'_>, store: &SharedStore) {
         profile,
         tx_power,
         battery,
+        peripheral_battery,
     };
     let [guard0, guard1, guard2, guard3] = guards;
     let slots = join4(
@@ -626,6 +698,7 @@ struct Inputs {
     profile: StateRx<u8>,
     tx_power: StateRx<i8>,
     battery: StateRx<u8>,
+    peripheral_battery: StateRx<u8>,
 }
 
 /// Passes what arrives on the bus on to the slots it is meant for. Nothing
@@ -633,7 +706,11 @@ struct Inputs {
 async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
     let hosts = ctx.hosts;
     loop {
-        let levels = select(inputs.tx_power.changed(), inputs.battery.changed());
+        let levels = select3(
+            inputs.tx_power.changed(),
+            inputs.battery.changed(),
+            inputs.peripheral_battery.changed(),
+        );
         // A profile switch comes first: the reports queued behind it are
         // meant for the new profile.
         let input = select4(
@@ -649,8 +726,11 @@ async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
                 hosts.command(slot, SlotCmd::Disconnect);
             }
             Either4::Third(report) => hosts.route(report),
-            Either4::Fourth(Either::First(dbm)) => hosts.set_tx_power(dbm),
-            Either4::Fourth(Either::Second(level)) => hosts.set_battery(ctx.server, level),
+            Either4::Fourth(Either3::First(dbm)) => hosts.set_tx_power(dbm),
+            Either4::Fourth(Either3::Second(level)) => hosts.set_battery(ctx.server, level),
+            Either4::Fourth(Either3::Third(level)) => {
+                hosts.set_peripheral_battery(ctx.server, level);
+            }
         }
     }
 }
@@ -814,12 +894,16 @@ async fn advertise<'a>(
 type Gatt<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
 
 /// Handles of the subscription descriptors, with their `SUB_*` bits.
-fn subscription_handles(server: &HostServer<'_>) -> [(u8, Option<u16>); 4] {
+fn subscription_handles(server: &HostServer<'_>) -> [(u8, Option<u16>); 5] {
     [
         (SUB_KEYBOARD, server.hid.keyboard.cccd_handle),
         (SUB_CONSUMER, server.hid.consumer.cccd_handle),
         (SUB_BATTERY, server.battery.level.cccd_handle),
         (SUB_CONFIG, server.config.tx.cccd_handle),
+        (
+            SUB_PERIPHERAL_BATTERY,
+            server.peripheral_battery.level.cccd_handle,
+        ),
     ]
 }
 
@@ -830,6 +914,10 @@ fn subscriptions(server: &HostServer<'_>, gatt: &Gatt<'_, '_>) -> u8 {
         (SUB_CONSUMER, server.hid.consumer.should_notify(gatt)),
         (SUB_BATTERY, server.battery.level.should_notify(gatt)),
         (SUB_CONFIG, server.config.tx.should_notify(gatt)),
+        (
+            SUB_PERIPHERAL_BATTERY,
+            server.peripheral_battery.level.should_notify(gatt),
+        ),
     ];
     enabled
         .into_iter()
@@ -1106,11 +1194,17 @@ async fn serve<'a>(
                     }
                     let now = subscriptions(server, &gatt);
                     if trusted && now != *subscribed {
+                        let batteries = (now ^ *subscribed) & SUB_BATTERIES != 0;
                         *subscribed = now;
                         // If this fails, the host has to subscribe again
                         // after the next reset.
                         let _ = store.lock().await.save_host_cccd(index, now).await;
                         resync.signal(());
+                        if batteries {
+                            // A host that subscribes right after connecting
+                            // gets the levels now, not at the next sample.
+                            slot.battery_wake.signal(());
+                        }
                     }
                 }
                 _ => {}
@@ -1160,18 +1254,33 @@ async fn serve<'a>(
     };
 
     let battery = async {
-        let level = &server.battery.level;
-        let mut told = None;
+        let central = &server.battery.level;
+        let peripheral = &server.peripheral_battery.level;
+        // What this link's host was last notified of, per half. A host that
+        // has not subscribed yet is told once it does.
+        let mut central_told = None;
+        let mut peripheral_told = None;
         loop {
+            // The table already holds both levels, for every link.
             let now = hosts.battery.get();
             if let Some(percent) = now
-                && now != told
+                && now != central_told
+                && central.should_notify(&gatt)
             {
-                // The table already holds it, for every link.
-                if level.notify(&gatt, &percent, false).await.is_err() {
+                if central.notify(&gatt, &percent, false).await.is_err() {
                     break;
                 }
-                told = now;
+                central_told = now;
+            }
+            let now = hosts.peripheral_battery.get();
+            if let Some(percent) = now
+                && now != peripheral_told
+                && peripheral.should_notify(&gatt)
+            {
+                if peripheral.notify(&gatt, &percent, false).await.is_err() {
+                    break;
+                }
+                peripheral_told = now;
             }
             slot.battery_wake.wait().await;
         }
