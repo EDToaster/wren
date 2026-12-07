@@ -1,0 +1,480 @@
+//! Persistent storage: dynamic config, BLE bonds and split peer addresses.
+//!
+//! Everything lives in one `sequential-storage` map inside the dedicated
+//! 32 KB partition `_storage_start.._storage_end` (`0x000EC000..0x000F4000`,
+//! 8 x 4 KB pages, see `memory.x`). All flash access goes through
+//! [`nrf_mpsl::Flash`], which schedules every write and (partial) erase inside
+//! an MPSL timeslot so it never collides with radio events of the active BLE
+//! links.
+//!
+//! # Layout
+//!
+//! | Key byte | Item |
+//! | --- | --- |
+//! | `0x01` | Config manifest: active bank, blob length and CRC-32 |
+//! | `0x10 \| bank << 3 \| index` | Config blob fragment `index` of bank `0..=1` |
+//! | `0x20 + slot` | `trouble_host::BondInformation`, slots `0..=5` |
+//! | `0x30 + slot` | Split peer `trouble_host::Address`, slots `0..=1` |
+//! | `0x40 + slot` | HOGP CCCD subscription mask (`u8`) of host slot `0..=3` |
+//!
+//! Bond slots `0..=3` belong to the BLE host profiles and slots `4..=5` to the
+//! split links (`4 + split slot`).
+//!
+//! # Atomic config updates
+//!
+//! A [`DynamicConfig`] blob can grow beyond one flash page (up to
+//! [`DynamicConfig::MAX_ENCODED_LEN`] bytes for a full 64-key board), and
+//! `sequential-storage` items must fit in a page. The blob is therefore split
+//! into [`CONFIG_FRAGMENT_LEN`]-byte fragments written to the inactive one of
+//! two banks. Only after every fragment is on flash is the manifest switched
+//! to the new bank. A reset or power loss at any point leaves either the old
+//! or the new config readable, never a mix; the CRC-32 in the manifest
+//! rejects anything that does not match byte for byte.
+
+use embassy_sync::{blocking_mutex::raw::ThreadModeRawMutex, mutex::Mutex};
+use nrf_mpsl::{Flash, FlashError};
+use sequential_storage::{
+    cache::{
+        Cache, key_pointers::ArrayKeyPointers, page_pointers::ArrayPagePointers,
+        page_states::ArrayPageStates,
+    },
+    map::{Key, MapConfig, MapStorage, SerializationError},
+};
+use serde::{Serialize, de::DeserializeOwned};
+use trouble_host::{Address, BondInformation};
+use wren_core::DynamicConfig;
+
+/// The store shared between the tasks that persist config and bonds.
+pub type SharedStore = Mutex<ThreadModeRawMutex, Store>;
+
+/// First byte of the storage partition (`_storage_start` in `memory.x`).
+pub const STORAGE_START: u32 = 0x000E_C000;
+/// One past the last byte of the storage partition (`_storage_end`).
+pub const STORAGE_END: u32 = 0x000F_4000;
+/// nRF52840 flash page (erase unit) size.
+const PAGE_SIZE: u32 = 4096;
+/// Pages in the storage partition.
+const PAGE_COUNT: usize = ((STORAGE_END - STORAGE_START) / PAGE_SIZE) as usize;
+
+/// Bond slots: `0..=3` BLE host profiles, `4..=5` split links.
+pub const BOND_SLOTS: u8 = 6;
+/// First bond slot used by the split links (`SPLIT_BOND_BASE + split slot`).
+pub const SPLIT_BOND_BASE: u8 = 4;
+/// Split peer address slots.
+pub const PEER_SLOTS: u8 = 2;
+/// Host bond slots (`0..=3`) that carry a persisted HOGP CCCD mask.
+pub const HOST_SLOTS: u8 = SPLIT_BOND_BASE;
+
+/// Size of one config blob fragment.
+pub const CONFIG_FRAGMENT_LEN: usize = 1024;
+/// Most fragments one config blob needs.
+const CONFIG_FRAGMENTS: usize = DynamicConfig::MAX_ENCODED_LEN.div_ceil(CONFIG_FRAGMENT_LEN);
+/// Largest serialized key + value, rounded up to the 4-byte flash word, with
+/// one spare word. Bonds, peers and the manifest are far smaller.
+const DATA_BUFFER_LEN: usize = (1 + CONFIG_FRAGMENT_LEN).next_multiple_of(4) + 4;
+/// Keys the cache tracks: manifest, both banks of fragments, bonds, peers.
+const CACHED_KEYS: usize =
+    1 + 2 * CONFIG_FRAGMENTS + BOND_SLOTS as usize + PEER_SLOTS as usize + HOST_SLOTS as usize;
+
+const _: () = {
+    // The fragment index lives in the low three bits of its key byte.
+    assert!(CONFIG_FRAGMENTS <= 8);
+    // The manifest records the blob length as `u16`.
+    assert!(DynamicConfig::MAX_ENCODED_LEN <= u16::MAX as usize);
+    assert!(STORAGE_START.is_multiple_of(PAGE_SIZE) && STORAGE_END.is_multiple_of(PAGE_SIZE));
+    // `sequential-storage` keeps one page free for garbage collection; the
+    // live data (two config banks plus bonds) must fit in the rest with room
+    // to spare so a save never runs out of space.
+    assert!(
+        2 * CONFIG_FRAGMENTS * (CONFIG_FRAGMENT_LEN + 16) < (PAGE_COUNT - 2) * PAGE_SIZE as usize
+    );
+};
+
+/// A `sequential-storage` map key: one byte, see the module docs for the
+/// layout. Unknown key bytes (written by other firmware versions) still
+/// decode so they never break lookups or garbage collection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StorageKey(u8);
+
+impl StorageKey {
+    /// The config manifest.
+    pub const CONFIG_MANIFEST: Self = Self(0x01);
+
+    /// Fragment `index` of config bank `bank`.
+    pub const fn config_fragment(bank: u8, index: u8) -> Self {
+        Self(0x10 | (bank & 1) << 3 | (index & 0x07))
+    }
+
+    /// Bond slot `slot` (`0..=5`).
+    pub const fn bond(slot: u8) -> Self {
+        Self(0x20 + slot)
+    }
+
+    /// Split peer address slot `slot` (`0..=1`).
+    pub const fn peer(slot: u8) -> Self {
+        Self(0x30 + slot)
+    }
+
+    /// HOGP CCCD subscription mask of host slot `slot` (`0..=3`).
+    pub const fn host_cccd(slot: u8) -> Self {
+        Self(0x40 + slot)
+    }
+}
+
+impl Key for StorageKey {
+    fn serialize_into(&self, buffer: &mut [u8]) -> Result<usize, SerializationError> {
+        *buffer
+            .first_mut()
+            .ok_or(SerializationError::BufferTooSmall)? = self.0;
+        Ok(1)
+    }
+
+    fn deserialize_from(buffer: &[u8]) -> Result<(Self, usize), SerializationError> {
+        let byte = *buffer.first().ok_or(SerializationError::BufferTooSmall)?;
+        Ok((Self(byte), 1))
+    }
+
+    fn get_len(_buffer: &[u8]) -> Result<usize, SerializationError> {
+        Ok(1)
+    }
+}
+
+/// Points at the active config bank.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+struct Manifest {
+    /// Bank holding the current blob, `0` or `1`.
+    bank: u8,
+    /// Blob length in bytes.
+    len: u16,
+    /// CRC-32 (IEEE) of the blob.
+    crc: u32,
+}
+
+/// Why a storage operation failed.
+#[derive(Debug)]
+pub enum StorageError {
+    /// Flash access or map bookkeeping failed.
+    Flash(sequential_storage::Error<FlashError>),
+    /// A value did not fit its buffer or could not be (de)serialized.
+    Codec,
+    /// The slot number is out of range.
+    InvalidSlot,
+}
+
+impl From<sequential_storage::Error<FlashError>> for StorageError {
+    fn from(error: sequential_storage::Error<FlashError>) -> Self {
+        Self::Flash(error)
+    }
+}
+
+type StoreCache = Cache<
+    ArrayPageStates<PAGE_COUNT>,
+    ArrayPagePointers<PAGE_COUNT>,
+    ArrayKeyPointers<StorageKey, CACHED_KEYS>,
+    StorageKey,
+>;
+
+/// Word-aligned scratch buffer: `nrf_mpsl::Flash::write` reads its source as
+/// `u32` words.
+#[repr(C, align(4))]
+struct Aligned<const N: usize>([u8; N]);
+
+/// Persistent key-value store over the MPSL-coordinated flash.
+pub struct Store {
+    map: MapStorage<StorageKey, Flash<'static>, StoreCache>,
+    /// `sequential-storage` scratch for one serialized key + value.
+    data: Aligned<DATA_BUFFER_LEN>,
+    /// Encoded small values (bonds, peers, manifest).
+    value: [u8; 128],
+    /// Encoded config blob.
+    blob: [u8; DynamicConfig::MAX_ENCODED_LEN],
+}
+
+impl Store {
+    /// Wraps the MPSL flash driver. Nothing is read until the first call.
+    ///
+    /// # Panics
+    ///
+    /// If [`STORAGE_START`]`..`[`STORAGE_END`] disagrees with the
+    /// `_storage_start` / `_storage_end` symbols of `memory.x`, so a linker
+    /// script change can never make the store erase the wrong pages.
+    pub fn new(flash: Flash<'static>) -> Self {
+        #[cfg(target_os = "none")]
+        {
+            unsafe extern "C" {
+                static _storage_start: u8;
+                static _storage_end: u8;
+            }
+            let start = &raw const _storage_start as usize as u32;
+            let end = &raw const _storage_end as usize as u32;
+            assert!(
+                start == STORAGE_START && end == STORAGE_END,
+                "storage partition drifted from memory.x"
+            );
+        }
+        let cache = Cache::new(
+            ArrayPageStates::new(),
+            ArrayPagePointers::new(),
+            ArrayKeyPointers::new(),
+        );
+        Self {
+            map: MapStorage::new(
+                flash,
+                const { MapConfig::new(STORAGE_START..STORAGE_END) },
+                cache,
+            ),
+            data: Aligned([0; DATA_BUFFER_LEN]),
+            value: [0; 128],
+            blob: [0; DynamicConfig::MAX_ENCODED_LEN],
+        }
+    }
+
+    // ----- Dynamic config -------------------------------------------------
+
+    /// The saved config, or the factory default if none is stored or the
+    /// stored one is unreadable or from another schema version.
+    pub async fn load_config(&mut self) -> DynamicConfig {
+        self.stored_config().await.unwrap_or_default()
+    }
+
+    /// The saved config, if a valid one is stored.
+    pub async fn stored_config(&mut self) -> Option<DynamicConfig> {
+        let manifest = self.manifest().await.ok()??;
+        let len = manifest.len as usize;
+        if len > self.blob.len() {
+            return None;
+        }
+        for (index, start) in (0..len).step_by(CONFIG_FRAGMENT_LEN).enumerate() {
+            let end = len.min(start + CONFIG_FRAGMENT_LEN);
+            let key = StorageKey::config_fragment(manifest.bank, index as u8);
+            let fragment = self
+                .map
+                .fetch_item::<&[u8]>(&mut self.data.0, &key)
+                .await
+                .ok()??;
+            if fragment.len() != end - start {
+                return None;
+            }
+            self.blob[start..end].copy_from_slice(fragment);
+        }
+        let blob = &self.blob[..len];
+        if crc32(blob) != manifest.crc {
+            return None;
+        }
+        DynamicConfig::decode(blob).ok()
+    }
+
+    /// Persists `cfg` atomically. Returns `false` on failure, in which case
+    /// the previously saved config is still intact.
+    pub async fn save_config(&mut self, cfg: &DynamicConfig) -> bool {
+        self.try_save_config(cfg).await.is_ok()
+    }
+
+    /// [`Store::save_config`] with the failure reason.
+    pub async fn try_save_config(&mut self, cfg: &DynamicConfig) -> Result<(), StorageError> {
+        let len = cfg
+            .encode(&mut self.blob)
+            .map_err(|_| StorageError::Codec)?
+            .len();
+        let crc = crc32(&self.blob[..len]);
+        let current = self.manifest().await?;
+        if let Some(current) = current
+            && current.len as usize == len
+            && current.crc == crc
+        {
+            // Byte-identical to what is already stored: spare the flash.
+            return Ok(());
+        }
+        let bank = current.map_or(0, |m| m.bank ^ 1);
+        for (index, start) in (0..len).step_by(CONFIG_FRAGMENT_LEN).enumerate() {
+            let end = len.min(start + CONFIG_FRAGMENT_LEN);
+            let key = StorageKey::config_fragment(bank, index as u8);
+            let fragment: &[u8] = &self.blob[start..end];
+            self.map
+                .store_item(&mut self.data.0, &key, &fragment)
+                .await?;
+        }
+        let manifest = Manifest {
+            bank,
+            len: len as u16,
+            crc,
+        };
+        self.put(StorageKey::CONFIG_MANIFEST, &manifest).await
+    }
+
+    /// Forgets the saved config so the next boot uses the factory default.
+    pub async fn clear_config(&mut self) -> bool {
+        self.try_clear_config().await.is_ok()
+    }
+
+    /// [`Store::clear_config`] with the failure reason.
+    pub async fn try_clear_config(&mut self) -> Result<(), StorageError> {
+        // The manifest goes first: once it is gone no fragment is reachable.
+        self.map
+            .remove_item(&mut self.data.0, &StorageKey::CONFIG_MANIFEST)
+            .await?;
+        for bank in 0..2 {
+            for index in 0..CONFIG_FRAGMENTS as u8 {
+                let key = StorageKey::config_fragment(bank, index);
+                self.map.remove_item(&mut self.data.0, &key).await?;
+            }
+        }
+        Ok(())
+    }
+
+    // ----- BLE bonds ------------------------------------------------------
+
+    /// The bond stored in `slot` (`0..=3` host profiles, `4..=5` split).
+    /// Read or decode failures also yield `None`; use
+    /// [`Store::try_load_bond`] to tell them apart from an empty slot.
+    pub async fn load_bond(&mut self, slot: u8) -> Option<BondInformation> {
+        self.try_load_bond(slot).await.ok().flatten()
+    }
+
+    /// Strict [`Store::load_bond`]: `Ok(None)` only for an empty slot. Flash
+    /// or decode failures are `Err`, so callers can fail closed instead of
+    /// treating unreadable credentials as a free slot.
+    pub async fn try_load_bond(
+        &mut self,
+        slot: u8,
+    ) -> Result<Option<BondInformation>, StorageError> {
+        if slot >= BOND_SLOTS {
+            return Err(StorageError::InvalidSlot);
+        }
+        self.get(StorageKey::bond(slot)).await
+    }
+
+    /// Stores `bond` in `slot`, replacing any previous bond there.
+    pub async fn save_bond(&mut self, slot: u8, bond: &BondInformation) -> bool {
+        if slot >= BOND_SLOTS {
+            return false;
+        }
+        self.put(StorageKey::bond(slot), bond).await.is_ok()
+    }
+
+    /// Deletes the bond in `slot`. Clearing an empty slot succeeds.
+    ///
+    /// For host slots the CCCD mask is deleted first, and the bond is kept if
+    /// that fails: a power cut can then leave a bond without subscriptions
+    /// (restored on the next write by the host), but never a newer pairing
+    /// in this slot inheriting the old host's subscriptions.
+    pub async fn clear_bond(&mut self, slot: u8) -> bool {
+        if slot >= BOND_SLOTS {
+            return false;
+        }
+        if slot < HOST_SLOTS && self.remove(StorageKey::host_cccd(slot)).await.is_err() {
+            return false;
+        }
+        self.remove(StorageKey::bond(slot)).await.is_ok()
+    }
+
+    // ----- HOGP CCCD subscriptions ----------------------------------------
+
+    /// The persisted CCCD subscription mask of host slot `slot` (`0..=3`).
+    /// `Ok(None)` only if none is stored; flash or decode failures are `Err`.
+    pub async fn try_load_host_cccd(&mut self, slot: u8) -> Result<Option<u8>, StorageError> {
+        if slot >= HOST_SLOTS {
+            return Err(StorageError::InvalidSlot);
+        }
+        self.get(StorageKey::host_cccd(slot)).await
+    }
+
+    /// Persists the CCCD subscription mask of host slot `slot` (`0..=3`).
+    /// An unchanged mask is not rewritten, sparing the flash.
+    pub async fn save_host_cccd(&mut self, slot: u8, mask: u8) -> bool {
+        if slot >= HOST_SLOTS {
+            return false;
+        }
+        let key = StorageKey::host_cccd(slot);
+        if let Ok(Some(stored)) = self.get::<u8>(key).await
+            && stored == mask
+        {
+            return true;
+        }
+        self.put(key, &mask).await.is_ok()
+    }
+
+    // ----- Split peers ----------------------------------------------------
+
+    /// The split peer address stored in `slot` (`0..=1`).
+    /// Read or decode failures also yield `None`; use
+    /// [`Store::try_load_peer`] to tell them apart from an empty slot.
+    pub async fn load_peer(&mut self, slot: u8) -> Option<Address> {
+        self.try_load_peer(slot).await.ok().flatten()
+    }
+
+    /// Strict [`Store::load_peer`]: `Ok(None)` only for an empty slot; flash
+    /// or decode failures are `Err`.
+    pub async fn try_load_peer(&mut self, slot: u8) -> Result<Option<Address>, StorageError> {
+        if slot >= PEER_SLOTS {
+            return Err(StorageError::InvalidSlot);
+        }
+        self.get(StorageKey::peer(slot)).await
+    }
+
+    /// Stores the split peer address for `slot`.
+    pub async fn save_peer(&mut self, slot: u8, addr: Address) -> bool {
+        if slot >= PEER_SLOTS {
+            return false;
+        }
+        self.put(StorageKey::peer(slot), &addr).await.is_ok()
+    }
+
+    /// Deletes the split peer address in `slot`.
+    pub async fn clear_peer(&mut self, slot: u8) -> bool {
+        if slot >= PEER_SLOTS {
+            return false;
+        }
+        self.remove(StorageKey::peer(slot)).await.is_ok()
+    }
+
+    // ----- Helpers --------------------------------------------------------
+
+    async fn manifest(&mut self) -> Result<Option<Manifest>, StorageError> {
+        match self
+            .map
+            .fetch_item::<&[u8]>(&mut self.data.0, &StorageKey::CONFIG_MANIFEST)
+            .await?
+        {
+            Some(bytes) => Ok(postcard::from_bytes(bytes).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// `Ok(None)` only if `key` is absent; flash and decode errors are `Err`.
+    async fn get<T: DeserializeOwned>(
+        &mut self,
+        key: StorageKey,
+    ) -> Result<Option<T>, StorageError> {
+        match self.map.fetch_item::<&[u8]>(&mut self.data.0, &key).await? {
+            Some(bytes) => postcard::from_bytes(bytes)
+                .map(Some)
+                .map_err(|_| StorageError::Codec),
+            None => Ok(None),
+        }
+    }
+
+    async fn put<T: Serialize>(&mut self, key: StorageKey, value: &T) -> Result<(), StorageError> {
+        let bytes: &[u8] =
+            postcard::to_slice(value, &mut self.value).map_err(|_| StorageError::Codec)?;
+        self.map.store_item(&mut self.data.0, &key, &bytes).await?;
+        Ok(())
+    }
+
+    async fn remove(&mut self, key: StorageKey) -> Result<(), StorageError> {
+        self.map.remove_item(&mut self.data.0, &key).await?;
+        Ok(())
+    }
+}
+
+/// CRC-32 (IEEE 802.3, reflected, init and xorout `0xFFFFFFFF`).
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}

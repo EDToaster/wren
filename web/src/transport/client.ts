@@ -1,0 +1,91 @@
+/** Typed convenience wrapper over any `WrenTransport`. */
+import type {
+  Action,
+  ComboDef,
+  DeviceInfo,
+  HoldTapProfile,
+  LiveStatus,
+  OutputMode,
+  PowerPolicy,
+  RpcError,
+  RpcRequest,
+  RpcResponse,
+  RpcResponseKind,
+} from "../protocol";
+import type { WrenTransport } from "./types";
+
+export class RpcRemoteError extends Error {
+  constructor(
+    readonly error: RpcError,
+    readonly request: RpcRequest["kind"],
+  ) {
+    super(`${request} failed: ${error}`);
+    this.name = "RpcRemoteError";
+  }
+}
+
+export class UnexpectedResponseError extends Error {
+  constructor(expected: string, got: string) {
+    super(`expected ${expected} response, got ${got}`);
+    this.name = "UnexpectedResponseError";
+  }
+}
+
+type ResponseOf<K extends RpcResponseKind> = Extract<RpcResponse, { kind: K }>;
+
+export class WrenClient {
+  constructor(readonly transport: WrenTransport) {}
+
+  async call<K extends RpcResponseKind>(req: RpcRequest, expect: K): Promise<ResponseOf<K>> {
+    const res = await this.transport.request(req);
+    if (res.kind === "Error") throw new RpcRemoteError(res.error, req.kind);
+    if (res.kind !== expect) throw new UnexpectedResponseError(expect, res.kind);
+    return res as ResponseOf<K>;
+  }
+
+  async ping(value: number): Promise<number> {
+    return (await this.call({ kind: "Ping", value }, "Pong")).value;
+  }
+  async deviceInfo(): Promise<DeviceInfo> {
+    return (await this.call({ kind: "GetDeviceInfo" }, "DeviceInfo")).info;
+  }
+  async status(): Promise<LiveStatus> {
+    return (await this.call({ kind: "GetStatus" }, "Status")).status;
+  }
+  async layer(layer: number): Promise<Action[]> {
+    return (await this.call({ kind: "GetLayer", layer }, "Layer")).keys;
+  }
+  async setKey(layer: number, key_index: number, action: Action): Promise<void> {
+    await this.call({ kind: "SetKey", layer, key_index, action }, "Ok");
+  }
+  async holdTapProfile(id: number): Promise<HoldTapProfile> {
+    return (await this.call({ kind: "GetHoldTapProfile", id }, "HoldTapProfile")).profile;
+  }
+  async setHoldTapProfile(profile: HoldTapProfile): Promise<void> {
+    await this.call({ kind: "SetHoldTapProfile", profile }, "Ok");
+  }
+  async combo(id: number): Promise<ComboDef> {
+    return (await this.call({ kind: "GetCombo", id }, "Combo")).combo;
+  }
+  async setCombo(combo: ComboDef): Promise<void> {
+    await this.call({ kind: "SetCombo", combo }, "Ok");
+  }
+  async powerPolicy(): Promise<PowerPolicy> {
+    return (await this.call({ kind: "GetPowerPolicy" }, "PowerPolicy")).policy;
+  }
+  async setPowerPolicy(policy: PowerPolicy): Promise<void> {
+    await this.call({ kind: "SetPowerPolicy", policy }, "Ok");
+  }
+  async saveConfig(): Promise<void> {
+    await this.call({ kind: "SaveConfig" }, "Ok");
+  }
+  async resetDefaults(): Promise<void> {
+    await this.call({ kind: "ResetDefaults" }, "Ok");
+  }
+  async setOutputMode(mode: OutputMode): Promise<void> {
+    await this.call({ kind: "SetOutputMode", mode }, "Ok");
+  }
+  async enterBootloader(): Promise<void> {
+    await this.call({ kind: "EnterBootloader" }, "Ok");
+  }
+}

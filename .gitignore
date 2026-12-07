@@ -1,0 +1,11 @@
+/target/
+/firmware/target/
+**/*.rs.bk
+*.uf2
+*.hex
+*.bin
+dist/
+web/dist/
+web/node_modules/
+.DS_Store
+*.log

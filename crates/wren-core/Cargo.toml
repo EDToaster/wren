@@ -1,0 +1,19 @@
+[package]
+name = "wren-core"
+description = "no_std, allocation-free keyboard engine for the Wren firmware: dynamic config, bilateral hold-tap / layer / combo resolver, debouncer and tiered power state machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Derives `defmt::Format` on the engine's event and command types for firmware logging.
+defmt = ["dep:defmt", "heapless/defmt", "wren-protocol/defmt"]
+
+[dependencies]
+defmt = { version = "1.0.1", optional = true }
+heapless.workspace = true
+postcard.workspace = true
+serde.workspace = true
+wren-protocol.workspace = true

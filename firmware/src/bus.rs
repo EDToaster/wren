@@ -1,0 +1,102 @@
+//! Bounded transport queues. All producers run on the thread-mode executor.
+use core::sync::atomic::{AtomicU32, Ordering};
+use embassy_sync::{
+    blocking_mutex::raw::ThreadModeRawMutex as M, channel::Channel, signal::Signal, watch::Watch,
+};
+use wren_core::{AdvMode, DebounceEvent, HidReport, ScanMode};
+use wren_protocol::{
+    MAX_RPC_PAYLOAD, RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
+};
+
+pub type State<T> = Watch<M, T, 4>;
+pub type Queue<T, const N: usize> = Channel<M, T, N>;
+pub type Bytes = heapless::Vec<u8, MAX_RPC_PAYLOAD>;
+pub static ADV: State<AdvMode> = State::new_with(AdvMode::Fast);
+pub static SCAN: State<ScanMode> = State::new_with(ScanMode::Fast);
+pub static HOST_TX: State<i8> = State::new_with(0);
+pub static SPLIT_TX: State<i8> = State::new_with(-4);
+pub static SUBRATE: State<u16> = State::new_with(1);
+pub static BATTERY: State<u8> = State::new_with(255);
+pub static PROFILE: State<(u8, u32)> = State::new_with((0, 0));
+pub static DEBOUNCE: State<(u8, u8)> = State::new_with((1, 10));
+pub static SAMPLE: Signal<M, ()> = Signal::new();
+pub static USB_HID: Queue<HidReport, 48> = Queue::new();
+pub static BLE_HID: Queue<HidReport, 48> = Queue::new();
+pub static SPLIT_CMD: [Queue<SplitCentralCommand, 8>; 2] = [const { Queue::new() }; 2];
+pub static SPLIT_OUT: Queue<SplitPeripheralEvent, 48> = Queue::new();
+/// Capture timestamps at the matrix or radio boundary. A flash save may
+/// suspend the coordinator without changing the order/timing of queued taps.
+pub struct EventQueue(Queue<(u64, Event), 32>);
+impl EventQueue {
+    pub async fn send(&self, event: Event) {
+        self.0
+            .send((embassy_time::Instant::now().as_millis(), event))
+            .await;
+    }
+    pub async fn receive(&self) -> Event {
+        self.receive_timed().await.1
+    }
+    pub async fn receive_timed(&self) -> (u64, Event) {
+        self.0.receive().await
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+pub static EVENTS: EventQueue = EventQueue(Queue::new());
+// USB device callbacks are synchronous: keep the latest configured state even if the
+// event FIFO is full. No per-frame polling and no lost disconnect.
+pub static USB_STATE: Signal<M, bool> = Signal::new();
+pub enum Event {
+    Local(DebounceEvent),
+    Host(bool),
+    Split(u8, bool),
+    Remote(u8, SplitPeripheralEvent),
+    Command(SplitCentralCommand),
+    SleepAckSent,
+    Battery(u8, u16),
+}
+#[derive(Clone, Copy)]
+pub enum Transport {
+    Usb,
+    Ble,
+}
+pub struct RpcCall {
+    pub transport: Transport,
+    pub token: u32,
+    pub request: Result<RpcRequest, RpcError>,
+}
+pub struct RpcReply {
+    pub payload: Bytes,
+    pub bootloader: bool,
+}
+pub static RPC: Queue<RpcCall, 2> = Queue::new();
+static REPLIES: [Signal<M, (u32, RpcReply)>; 2] = [const { Signal::new() }; 2];
+static TOKEN: AtomicU32 = AtomicU32::new(0);
+pub async fn rpc(transport: Transport, payload: &[u8]) -> RpcReply {
+    let token = TOKEN.fetch_add(1, Ordering::Relaxed);
+    RPC.send(RpcCall {
+        transport,
+        token,
+        request: wren_protocol::decode_rpc_request(payload).map_err(|_| RpcError::CodecError),
+    })
+    .await;
+    loop {
+        let (id, reply) = REPLIES[transport as usize].wait().await;
+        if id == token {
+            return reply;
+        }
+    }
+}
+pub fn reply(transport: Transport, token: u32, response: &RpcResponse, bootloader: bool) {
+    let mut buf = [0; MAX_RPC_PAYLOAD];
+    let payload =
+        Bytes::from_slice(wren_core::encode_response_or_error(response, &mut buf)).unwrap();
+    REPLIES[transport as usize].signal((
+        token,
+        RpcReply {
+            payload,
+            bootloader,
+        },
+    ));
+}

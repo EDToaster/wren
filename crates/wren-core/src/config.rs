@@ -1,0 +1,643 @@
+//! [`DynamicConfig`]: everything the configurator can change at runtime.
+//!
+//! The config lives in RAM, is edited through the validating `set_*` methods
+//! (used by [`rpc_handler`](crate::rpc_handler)) and is persisted to flash as
+//! one `postcard` blob with [`DynamicConfig::encode`] and
+//! [`DynamicConfig::decode`].
+//!
+//! # Flash encoding
+//!
+//! Fields are encoded in declaration order. `layers` is the only field with a
+//! custom encoding: each of the [`MAX_LAYERS`] layers is written as a
+//! length-prefixed list with its trailing [`Action::NoOp`] entries trimmed,
+//! so a 42-key board stores 42 actions per layer rather than
+//! [`MAX_KEYS`]. The factory Corne config encodes to
+//! [`DynamicConfig::CORNE_DEFAULT_ENCODED_LEN`] bytes, and no valid 42-key
+//! config exceeds [`DynamicConfig::max_encoded_len`]`(42)` = 3,912 bytes, so
+//! it always fits in one 4 KB page of the 32 KB storage partition.
+//!
+//! This blob is private to the firmware. It is not part of the wire protocol
+//! in `docs/protocol.md`; [`DynamicConfig::version`] guards it against schema
+//! changes instead.
+
+use core::fmt;
+
+use serde::{Deserialize, Serialize};
+use wren_protocol::{
+    Action, CodecError, ComboDef, ComboKeys, HoldTapProfile, LayerKeys, MAX_BT_PROFILES,
+    MAX_COMBO_KEYS, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_KEYS, MAX_LAYERS, PROTOCOL_VERSION,
+    PowerPolicy, RpcError,
+};
+
+use crate::corne::{
+    self, BASE_LAYER, HML_PROFILE, HMR_PROFILE, NAV_LAYER, NUM_LAYER, TRANSPARENT_LAYER,
+};
+
+pub use crate::corne::{CorneMatrixMap, SplitHalf};
+
+/// The actions of every layer, indexed `[layer][key position]`.
+pub type Layers = [[Action; MAX_KEYS]; MAX_LAYERS];
+
+/// TX power levels the nRF52840 radio supports, in dBm.
+pub const ALLOWED_TX_POWER_DBM: [i8; 14] = [-40, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5, 6, 7, 8];
+
+/// Smallest BLE subrate factor a [`PowerPolicy`] may request.
+pub const MIN_SUBRATE: u16 = 1;
+
+/// Largest BLE subrate factor a [`PowerPolicy`] may request.
+pub const MAX_SUBRATE: u16 = 500;
+
+/// Longest accepted [`PowerPolicy::debounce_press_ms`].
+pub const MAX_DEBOUNCE_PRESS_MS: u8 = 50;
+
+/// Longest accepted [`PowerPolicy::debounce_release_ms`].
+pub const MAX_DEBOUNCE_RELEASE_MS: u8 = 100;
+
+/// Shortest accepted [`PowerPolicy::battery_report_interval_s`].
+pub const MIN_BATTERY_REPORT_INTERVAL_S: u16 = 10;
+
+/// [`ComboDef::timeout_ms`] of the factory (disabled) combo slots.
+pub const DEFAULT_COMBO_TIMEOUT_MS: u16 = 50;
+
+/// Why a stored config blob was rejected by [`DynamicConfig::decode`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ConfigError {
+    /// The bytes are not a complete, well-formed config.
+    Codec(CodecError),
+    /// The blob was written with a different [`PROTOCOL_VERSION`].
+    VersionMismatch {
+        /// Version found in the blob.
+        found: u16,
+    },
+    /// The blob decoded but holds a value the `set_*` methods would reject.
+    Invalid(RpcError),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Codec(error) => write!(f, "stored config is malformed: {error}"),
+            Self::VersionMismatch { found } => write!(
+                f,
+                "stored config has version {found}, expected {PROTOCOL_VERSION}"
+            ),
+            Self::Invalid(error) => write!(f, "stored config is invalid: {error}"),
+        }
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
+/// The runtime-editable keyboard configuration.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DynamicConfig {
+    /// Schema version of this config; always [`PROTOCOL_VERSION`].
+    pub version: u16,
+    /// Key positions the board has (42 for Corne). Positions at or above
+    /// `key_count` always hold [`Action::NoOp`].
+    pub key_count: u8,
+    /// Actions of every layer, indexed `[layer][key position]`.
+    #[serde(with = "layers_serde")]
+    pub layers: Layers,
+    /// Hold-tap profiles; slot `i` always has `id == i`.
+    pub hold_tap_profiles: [HoldTapProfile; MAX_HOLD_TAP_PROFILES],
+    /// Combos; slot `i` always has `id == i`.
+    pub combos: [ComboDef; MAX_COMBOS],
+    /// Power management and debounce parameters.
+    pub power_policy: PowerPolicy,
+}
+
+impl Default for DynamicConfig {
+    /// The factory Corne config, [`DynamicConfig::corne_default`].
+    fn default() -> Self {
+        Self::corne_default()
+    }
+}
+
+impl DynamicConfig {
+    /// Upper bound on [`DynamicConfig::encode`] output for any config,
+    /// including a full [`MAX_KEYS`]-key board with worst-case actions.
+    pub const MAX_ENCODED_LEN: usize = Self::max_encoded_len(MAX_KEYS as u8);
+
+    /// Exact [`DynamicConfig::encode`] output size of
+    /// [`DynamicConfig::corne_default`], in bytes.
+    pub const CORNE_DEFAULT_ENCODED_LEN: usize = 707;
+
+    /// Upper bound on [`DynamicConfig::encode`] output for a board with
+    /// `key_count` keys, in bytes.
+    pub const fn max_encoded_len(key_count: u8) -> usize {
+        // Worst-case postcard sizes: `u16` varint 3, `u32` varint 5, `u64`
+        // varint 10, `u8` / `i8` / `bool` / small enum discriminant 1.
+        const VERSION: usize = 3;
+        const KEY_COUNT: usize = 1;
+        const LAYER_LEN_PREFIX: usize = 1;
+        const PROFILE: usize = 1 + 1 + 3 + 3 + 3 + 1 + 10;
+        const COMBO: usize = 1 + 1 + 1 + 3 + (1 + MAX_COMBO_KEYS) + Action::MAX_ENCODED_LEN;
+        const POLICY: usize = 5 + 5 + 5 + 3 + 3 + 1 + 1 + 3 + 1 + 1;
+
+        let keys = if key_count as usize > MAX_KEYS {
+            MAX_KEYS
+        } else {
+            key_count as usize
+        };
+        VERSION
+            + KEY_COUNT
+            + MAX_LAYERS * (LAYER_LEN_PREFIX + keys * Action::MAX_ENCODED_LEN)
+            + MAX_HOLD_TAP_PROFILES * PROFILE
+            + MAX_COMBOS * COMBO
+            + POLICY
+    }
+
+    /// The factory Corne config, mirroring `config/corne.keymap` of
+    /// `EDToaster/edtoaster-zmk-keymaps`:
+    ///
+    /// - Layer 0 (base), layer 1 (nav) and layer 2 (num); layers 3 to 7 are
+    ///   transparent.
+    /// - Profile 0 is `hml` and profile 1 is `hmr`, the bilateral home-row
+    ///   mods on `F` (position 16) and `J` (position 19).
+    /// - Every combo slot is disabled.
+    /// - [`PowerPolicy::DEFAULT`].
+    pub fn corne_default() -> Self {
+        let mut layers = [corne::widen_layer(&TRANSPARENT_LAYER); MAX_LAYERS];
+        layers[corne::LAYER_BASE as usize] = corne::widen_layer(&BASE_LAYER);
+        layers[corne::LAYER_NAV as usize] = corne::widen_layer(&NAV_LAYER);
+        layers[corne::LAYER_NUM as usize] = corne::widen_layer(&NUM_LAYER);
+
+        let hold_tap_profiles = core::array::from_fn(|slot| match slot as u8 {
+            corne::HML_PROFILE_ID => HML_PROFILE,
+            corne::HMR_PROFILE_ID => HMR_PROFILE,
+            id => corne::unused_hold_tap_profile(id),
+        });
+
+        let combos = core::array::from_fn(|slot| ComboDef {
+            id: slot as u8,
+            enabled: false,
+            layer_mask: ComboDef::ALL_LAYERS,
+            timeout_ms: DEFAULT_COMBO_TIMEOUT_MS,
+            keys: ComboKeys::new(),
+            action: Action::NoOp,
+        });
+
+        Self {
+            version: PROTOCOL_VERSION,
+            key_count: CorneMatrixMap::KEY_COUNT,
+            layers,
+            hold_tap_profiles,
+            combos,
+            power_policy: PowerPolicy::DEFAULT,
+        }
+    }
+
+    /// The action stored at `key_index` on `layer`, or [`Action::NoOp`] if
+    /// either index is out of range.
+    pub fn action_at(&self, layer: u8, key_index: u8) -> Action {
+        if key_index >= self.key_count {
+            return Action::NoOp;
+        }
+        self.layers
+            .get(layer as usize)
+            .and_then(|keys| keys.get(key_index as usize))
+            .copied()
+            .unwrap_or(Action::NoOp)
+    }
+
+    /// The first `key_count` actions of `layer`, as carried by
+    /// [`RpcResponse::Layer`](wren_protocol::RpcResponse::Layer).
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError::InvalidLayer`] if `layer` is not below [`MAX_LAYERS`].
+    pub fn layer_keys(&self, layer: u8) -> Result<LayerKeys, RpcError> {
+        let keys = self
+            .layers
+            .get(layer as usize)
+            .ok_or(RpcError::InvalidLayer)?;
+        let count = (self.key_count as usize).min(MAX_KEYS);
+        // `count` never exceeds the capacity of `LayerKeys`, `MAX_KEYS`.
+        LayerKeys::from_slice(&keys[..count]).map_err(|_| RpcError::InvalidParameter)
+    }
+
+    /// The hold-tap profile in slot `id`.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError::InvalidProfileId`] if `id` is not below
+    /// [`MAX_HOLD_TAP_PROFILES`].
+    pub fn hold_tap_profile(&self, id: u8) -> Result<HoldTapProfile, RpcError> {
+        self.hold_tap_profiles
+            .get(id as usize)
+            .copied()
+            .ok_or(RpcError::InvalidProfileId)
+    }
+
+    /// The combo in slot `id`.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError::InvalidComboId`] if `id` is not below [`MAX_COMBOS`].
+    pub fn combo(&self, id: u8) -> Result<&ComboDef, RpcError> {
+        self.combos.get(id as usize).ok_or(RpcError::InvalidComboId)
+    }
+
+    /// Checks a `SetKey` request without applying it.
+    ///
+    /// # Errors
+    ///
+    /// - [`RpcError::InvalidLayer`] if `layer` is not below [`MAX_LAYERS`].
+    /// - [`RpcError::InvalidKeyIndex`] if `key_index` is not below
+    ///   `key_count`.
+    /// - Any error of [`validate_action`].
+    pub fn validate_set_key(
+        &self,
+        layer: u8,
+        key_index: u8,
+        action: &Action,
+    ) -> Result<(), RpcError> {
+        if layer as usize >= MAX_LAYERS {
+            return Err(RpcError::InvalidLayer);
+        }
+        if key_index >= self.key_count || key_index as usize >= MAX_KEYS {
+            return Err(RpcError::InvalidKeyIndex);
+        }
+        validate_action(action)
+    }
+
+    /// Stores `action` at `key_index` on `layer`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`DynamicConfig::validate_set_key`]; the config is unchanged
+    /// on error.
+    pub fn set_key(&mut self, layer: u8, key_index: u8, action: Action) -> Result<(), RpcError> {
+        self.validate_set_key(layer, key_index, &action)?;
+        self.layers[layer as usize][key_index as usize] = action;
+        Ok(())
+    }
+
+    /// Checks a `SetHoldTapProfile` request without applying it.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError::InvalidProfileId`] if `profile.id` is not below
+    /// [`MAX_HOLD_TAP_PROFILES`].
+    pub fn validate_hold_tap_profile(&self, profile: &HoldTapProfile) -> Result<(), RpcError> {
+        if profile.id as usize >= MAX_HOLD_TAP_PROFILES {
+            return Err(RpcError::InvalidProfileId);
+        }
+        Ok(())
+    }
+
+    /// Replaces the hold-tap profile in slot `profile.id`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`DynamicConfig::validate_hold_tap_profile`]; the config is
+    /// unchanged on error.
+    pub fn set_hold_tap_profile(&mut self, profile: HoldTapProfile) -> Result<(), RpcError> {
+        self.validate_hold_tap_profile(&profile)?;
+        self.hold_tap_profiles[profile.id as usize] = profile;
+        Ok(())
+    }
+
+    /// Checks a `SetCombo` request without applying it.
+    ///
+    /// # Errors
+    ///
+    /// - [`RpcError::InvalidComboId`] if `combo.id` is not below
+    ///   [`MAX_COMBOS`].
+    /// - [`RpcError::InvalidKeyIndex`] if a trigger key is not below
+    ///   `key_count`.
+    /// - [`RpcError::InvalidParameter`] if a trigger key is listed twice, or
+    ///   if the combo is enabled with fewer than [`ComboDef::MIN_KEYS`]
+    ///   trigger keys.
+    /// - Any error of [`validate_action`] for the combo's action.
+    pub fn validate_combo(&self, combo: &ComboDef) -> Result<(), RpcError> {
+        if combo.id as usize >= MAX_COMBOS {
+            return Err(RpcError::InvalidComboId);
+        }
+        for (i, key) in combo.keys.iter().enumerate() {
+            if *key >= self.key_count || *key as usize >= MAX_KEYS {
+                return Err(RpcError::InvalidKeyIndex);
+            }
+            if combo.keys[..i].contains(key) {
+                return Err(RpcError::InvalidParameter);
+            }
+        }
+        if combo.enabled && combo.keys.len() < ComboDef::MIN_KEYS {
+            return Err(RpcError::InvalidParameter);
+        }
+        validate_action(&combo.action)
+    }
+
+    /// Replaces the combo in slot `combo.id`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`DynamicConfig::validate_combo`]; the config is unchanged on
+    /// error.
+    pub fn set_combo(&mut self, combo: ComboDef) -> Result<(), RpcError> {
+        self.validate_combo(&combo)?;
+        let slot = combo.id as usize;
+        self.combos[slot] = combo;
+        Ok(())
+    }
+
+    /// Checks a `SetPowerPolicy` request without applying it. Same as the
+    /// free function [`validate_power_policy`].
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError::InvalidParameter`]; see [`validate_power_policy`].
+    pub fn validate_power_policy(&self, policy: &PowerPolicy) -> Result<(), RpcError> {
+        validate_power_policy(policy)
+    }
+
+    /// Replaces the power policy.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`validate_power_policy`]; the config is unchanged on error.
+    pub fn set_power_policy(&mut self, policy: PowerPolicy) -> Result<(), RpcError> {
+        validate_power_policy(&policy)?;
+        self.power_policy = policy;
+        Ok(())
+    }
+
+    /// Checks the whole config, as [`DynamicConfig::decode`] does for a blob
+    /// read from flash.
+    ///
+    /// # Errors
+    ///
+    /// The first failure found, using the same [`RpcError`] the matching
+    /// `set_*` method would return. A `key_count` of 0 or above [`MAX_KEYS`],
+    /// a slot whose `id` differs from its index, and a non-[`Action::NoOp`]
+    /// action at or above `key_count` are [`RpcError::InvalidParameter`].
+    pub fn validate(&self) -> Result<(), RpcError> {
+        if self.version != PROTOCOL_VERSION
+            || self.key_count == 0
+            || self.key_count as usize > MAX_KEYS
+        {
+            return Err(RpcError::InvalidParameter);
+        }
+        let key_count = self.key_count as usize;
+        for layer in &self.layers {
+            let (used, unused) = layer.split_at(key_count);
+            used.iter().try_for_each(validate_action)?;
+            if unused.iter().any(|action| *action != Action::NoOp) {
+                return Err(RpcError::InvalidParameter);
+            }
+        }
+        for (slot, profile) in self.hold_tap_profiles.iter().enumerate() {
+            if profile.id as usize != slot {
+                return Err(RpcError::InvalidParameter);
+            }
+            self.validate_hold_tap_profile(profile)?;
+        }
+        for (slot, combo) in self.combos.iter().enumerate() {
+            if combo.id as usize != slot {
+                return Err(RpcError::InvalidParameter);
+            }
+            self.validate_combo(combo)?;
+        }
+        validate_power_policy(&self.power_policy)
+    }
+
+    /// Encodes the config for flash storage and returns the used prefix of
+    /// `buf`. A buffer of [`DynamicConfig::MAX_ENCODED_LEN`] bytes always
+    /// fits.
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::BufferTooSmall`] if `buf` is too short.
+    pub fn encode<'a>(&self, buf: &'a mut [u8]) -> Result<&'a mut [u8], CodecError> {
+        Ok(postcard::to_slice(self, buf)?)
+    }
+
+    /// Decodes and validates a config written by [`DynamicConfig::encode`].
+    /// `bytes` must hold exactly one config.
+    ///
+    /// On any error the firmware should fall back to
+    /// [`DynamicConfig::corne_default`].
+    ///
+    /// # Errors
+    ///
+    /// - [`ConfigError::VersionMismatch`] if the blob was written with
+    ///   another [`PROTOCOL_VERSION`].
+    /// - [`ConfigError::Codec`] if the blob is truncated, malformed or has
+    ///   trailing bytes.
+    /// - [`ConfigError::Invalid`] if [`DynamicConfig::validate`] fails.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ConfigError> {
+        // The version is the first field, so it can be checked before the
+        // rest of a possibly incompatible schema is parsed.
+        let (found, _) = postcard::take_from_bytes::<u16>(bytes)
+            .map_err(|error| ConfigError::Codec(error.into()))?;
+        if found != PROTOCOL_VERSION {
+            return Err(ConfigError::VersionMismatch { found });
+        }
+        let (config, rest) = postcard::take_from_bytes::<Self>(bytes)
+            .map_err(|error| ConfigError::Codec(error.into()))?;
+        if !rest.is_empty() {
+            return Err(ConfigError::Codec(CodecError::TrailingBytes));
+        }
+        config.validate().map_err(ConfigError::Invalid)?;
+        Ok(config)
+    }
+}
+
+/// Checks that an [`Action`] only references things that exist.
+///
+/// # Errors
+///
+/// - [`RpcError::InvalidLayer`] if a layer index is not below [`MAX_LAYERS`].
+/// - [`RpcError::InvalidProfileId`] if a hold-tap profile id is not below
+///   [`MAX_HOLD_TAP_PROFILES`].
+/// - [`RpcError::InvalidParameter`] if a key code is in the reserved range
+///   (see [`KeyCode::is_valid`](wren_protocol::KeyCode::is_valid)) or a BLE
+///   profile is not below [`MAX_BT_PROFILES`].
+pub fn validate_action(action: &Action) -> Result<(), RpcError> {
+    let layer_ok = |layer: u8| {
+        if (layer as usize) < MAX_LAYERS {
+            Ok(())
+        } else {
+            Err(RpcError::InvalidLayer)
+        }
+    };
+    let profile_ok = |id: u8| {
+        if (id as usize) < MAX_HOLD_TAP_PROFILES {
+            Ok(())
+        } else {
+            Err(RpcError::InvalidProfileId)
+        }
+    };
+    let codes_ok = |valid: bool| {
+        if valid {
+            Ok(())
+        } else {
+            Err(RpcError::InvalidParameter)
+        }
+    };
+
+    match *action {
+        Action::NoOp
+        | Action::Transparent
+        | Action::BtClear
+        | Action::OutputToggle
+        | Action::Bootloader
+        | Action::SleepNow => Ok(()),
+        Action::Key { code, .. } => codes_ok(code.is_valid()),
+        Action::MomentaryLayer(layer) | Action::ToggleLayer(layer) => layer_ok(layer),
+        Action::HoldTap {
+            profile_id,
+            hold_code,
+            tap_code,
+            ..
+        } => {
+            profile_ok(profile_id)?;
+            codes_ok(hold_code.is_valid() && tap_code.is_valid())
+        }
+        Action::LayerTap {
+            profile_id,
+            layer,
+            tap_code,
+            ..
+        } => {
+            profile_ok(profile_id)?;
+            layer_ok(layer)?;
+            codes_ok(tap_code.is_valid())
+        }
+        Action::BtSelect(profile) => codes_ok((profile as usize) < MAX_BT_PROFILES),
+    }
+}
+
+/// Checks a [`PowerPolicy`] against what the nRF52840 radio and the power
+/// state machine can honor:
+///
+/// - `split_tx_power_dbm` and `host_tx_power_dbm` are in
+///   [`ALLOWED_TX_POWER_DBM`].
+/// - `short_idle_subrate` and `deep_idle_subrate` are within
+///   [`MIN_SUBRATE`]`..=`[`MAX_SUBRATE`].
+/// - `short_idle_ms < deep_idle_ms`, and `deep_idle_ms < sleep_timeout_ms`
+///   unless `sleep_timeout_ms` is 0 (sleep disabled).
+/// - `debounce_press_ms <= `[`MAX_DEBOUNCE_PRESS_MS`] and
+///   `debounce_release_ms <= `[`MAX_DEBOUNCE_RELEASE_MS`].
+/// - `battery_report_interval_s >= `[`MIN_BATTERY_REPORT_INTERVAL_S`].
+///
+/// # Errors
+///
+/// [`RpcError::InvalidParameter`] if any rule is violated.
+pub fn validate_power_policy(policy: &PowerPolicy) -> Result<(), RpcError> {
+    let tx_power_ok = |dbm: i8| ALLOWED_TX_POWER_DBM.contains(&dbm);
+    let subrate_ok = |factor: u16| (MIN_SUBRATE..=MAX_SUBRATE).contains(&factor);
+
+    let valid = tx_power_ok(policy.split_tx_power_dbm)
+        && tx_power_ok(policy.host_tx_power_dbm)
+        && subrate_ok(policy.short_idle_subrate)
+        && subrate_ok(policy.deep_idle_subrate)
+        && policy.short_idle_ms < policy.deep_idle_ms
+        && (!policy.sleep_enabled() || policy.deep_idle_ms < policy.sleep_timeout_ms)
+        && policy.debounce_press_ms <= MAX_DEBOUNCE_PRESS_MS
+        && policy.debounce_release_ms <= MAX_DEBOUNCE_RELEASE_MS
+        && policy.battery_report_interval_s >= MIN_BATTERY_REPORT_INTERVAL_S;
+
+    if valid {
+        Ok(())
+    } else {
+        Err(RpcError::InvalidParameter)
+    }
+}
+
+/// `serde` support for [`Layers`]: a tuple of [`MAX_LAYERS`] length-prefixed
+/// action lists, each with its trailing [`Action::NoOp`] entries trimmed.
+///
+/// `serde` only implements its traits for arrays of up to 32 elements, and a
+/// plain 64-element tuple would store 22 unused positions per layer on a
+/// 42-key board.
+mod layers_serde {
+    use core::fmt;
+
+    use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
+    use serde::ser::{Serialize, SerializeTuple, Serializer};
+    use wren_protocol::{Action, MAX_KEYS, MAX_LAYERS};
+
+    use super::Layers;
+
+    /// One layer without its trailing `NoOp` entries.
+    struct Trimmed<'a>(&'a [Action; MAX_KEYS]);
+
+    impl Serialize for Trimmed<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let len = self
+                .0
+                .iter()
+                .rposition(|action| *action != Action::NoOp)
+                .map_or(0, |last| last + 1);
+            serializer.collect_seq(&self.0[..len])
+        }
+    }
+
+    pub fn serialize<S: Serializer>(layers: &Layers, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(MAX_LAYERS)?;
+        for layer in layers {
+            tuple.serialize_element(&Trimmed(layer))?;
+        }
+        tuple.end()
+    }
+
+    /// Fills one layer in place from a list of at most `MAX_KEYS` actions.
+    struct LayerSeed<'a>(&'a mut [Action; MAX_KEYS]);
+
+    impl<'de> DeserializeSeed<'de> for LayerSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_seq(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for LayerSeed<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "at most {MAX_KEYS} actions")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let mut len = 0;
+            while let Some(action) = seq.next_element::<Action>()? {
+                let Some(slot) = self.0.get_mut(len) else {
+                    return Err(de::Error::invalid_length(len + 1, &self));
+                };
+                *slot = action;
+                len += 1;
+            }
+            Ok(())
+        }
+    }
+
+    struct LayersVisitor;
+
+    impl<'de> Visitor<'de> for LayersVisitor {
+        type Value = Layers;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{MAX_LAYERS} layers")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Layers, A::Error> {
+            let mut layers = [[Action::NoOp; MAX_KEYS]; MAX_LAYERS];
+            for (index, layer) in layers.iter_mut().enumerate() {
+                seq.next_element_seed(LayerSeed(layer))?
+                    .ok_or_else(|| de::Error::invalid_length(index, &self))?;
+            }
+            Ok(layers)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Layers, D::Error> {
+        deserializer.deserialize_tuple(MAX_LAYERS, LayersVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests;

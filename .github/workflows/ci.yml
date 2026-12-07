@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-host:
+    name: Host tests & lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: thumbv7em-none-eabihf
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo check --workspace --target thumbv7em-none-eabihf
+
+  firmware-nrf52840:
+    name: Firmware build & UF2 (Corne nice!nano v2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: thumbv7em-none-eabihf
+      - name: Install ARM bare-metal & bindgen toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware -> target
+      - name: Format & clippy check
+        working-directory: firmware
+        run: |
+          cargo fmt -- --check
+          cargo clippy --bins -- -D warnings
+          cargo clippy --bins --features rc-clock -- -D warnings
+          cargo clippy --bin corne_left --features dongle -- -D warnings
+          cargo clippy --bin corne_right --features left-satellite -- -D warnings
+          cargo clippy --all-features --bins -- -D warnings
+      - name: Build XTAL, RC-clock, dongle & recovery release binaries
+        working-directory: firmware
+        run: |
+          cargo build --release --bins
+          python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_left ../dist/corne_left.uf2
+          python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_right ../dist/corne_right.uf2
+          cargo build --release --features rc-clock --bins
+          python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_left ../dist/corne_left_rc.uf2
+          python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_right ../dist/corne_right_rc.uf2
+          cargo build --release --features dongle --bin corne_left
+          python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_left ../dist/corne_dongle.uf2
+          cargo build --release --features left-satellite --bin corne_right
+          python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_right ../dist/corne_left_satellite.uf2
+          cargo build --release --features split-recovery --bin forget_split_bonds
+          python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/forget_split_bonds ../dist/forget_split_bonds.uf2
+      - name: Upload UF2 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wren-corne-uf2
+          path: dist/*.uf2
+
+  web-configurator:
+    name: WebHID/WebBLE Configurator
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build

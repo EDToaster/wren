@@ -1,0 +1,702 @@
+//! Golden byte vectors pinning the `postcard` wire format of every message.
+//!
+//! The expected bytes were derived from `docs/protocol.md` with an independent
+//! encoder, not copied from this crate's output, and `web/src/protocol` must
+//! produce the same bytes. A failure here means the wire format changed: bump
+//! `PROTOCOL_VERSION` and update the doc and the TypeScript codec together.
+//!
+//! Run `cargo test -p wren-protocol --test golden -- --nocapture` to print the
+//! vectors.
+
+use core::fmt::Debug;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use wren_protocol::codec::{self, CodecError};
+use wren_protocol::{
+    Action, ComboDef, ComboKeys, DeviceInfo, HoldTapFlavor, HoldTapProfile, KeyCode, LayerKeys,
+    LiveStatus, MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers, OutputMode, PROTOCOL_VERSION, PowerPolicy,
+    PowerState, RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
+    decode_rpc_request, decode_rpc_response, decode_split_command, decode_split_event,
+    encode_rpc_request, encode_rpc_response, encode_split_command, encode_split_event,
+};
+
+/// Parses `"00 2a"` into bytes.
+fn hex(text: &str) -> Vec<u8> {
+    text.split_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).expect("golden vectors are hex bytes"))
+        .collect()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Asserts that `value` encodes to exactly `golden` and that `golden` decodes
+/// back to `value`.
+#[track_caller]
+fn assert_golden<T>(name: &str, value: &T, golden: &str)
+where
+    T: Serialize + DeserializeOwned + PartialEq + Debug,
+{
+    let mut buf = [0u8; MAX_RPC_PAYLOAD];
+    let encoded = codec::encode(value, &mut buf).expect("golden message fits in MAX_RPC_PAYLOAD");
+    println!("{name:<44} {}", to_hex(encoded));
+    assert_eq!(to_hex(encoded), golden, "encoding of {name}");
+    let decoded: T = codec::decode(&hex(golden)).expect("golden vector decodes");
+    assert_eq!(&decoded, value, "decoding of {name}");
+}
+
+/// Corne right-half key positions: columns 6..12 of rows 0..3, plus all six
+/// thumb keys (36..42).
+const RIGHT_HAND_MASK: u64 = 0x3ff_c0fc_0fc0;
+
+fn home_row_mod_profile() -> HoldTapProfile {
+    HoldTapProfile {
+        id: 0,
+        flavor: HoldTapFlavor::Balanced,
+        tapping_term_ms: 280,
+        quick_tap_ms: 175,
+        require_prior_idle_ms: 150,
+        hold_trigger_on_release: true,
+        hold_trigger_mask: RIGHT_HAND_MASK,
+    }
+}
+
+fn escape_combo() -> ComboDef {
+    ComboDef {
+        id: 3,
+        enabled: true,
+        layer_mask: ComboDef::ALL_LAYERS,
+        timeout_ms: 50,
+        keys: ComboKeys::from_slice(&[0, 1]).unwrap(),
+        action: Action::key(KeyCode::ESC),
+    }
+}
+
+fn corne_device_info() -> DeviceInfo {
+    DeviceInfo {
+        protocol_version: PROTOCOL_VERSION,
+        firmware_major: 0,
+        firmware_minor: 1,
+        firmware_patch: 0,
+        key_count: 42,
+        layer_count: 8,
+        hold_tap_profile_count: 8,
+        combo_count: 16,
+        has_rc_clock: false,
+    }
+}
+
+fn idle_ble_status() -> LiveStatus {
+    LiveStatus {
+        power_state: PowerState::ShortIdle,
+        output_mode: OutputMode::Ble,
+        usb_connected: false,
+        ble_connected: true,
+        active_bt_profile: 1,
+        split_connected: true,
+        active_layer_mask: 0b0000_0011,
+        central_battery_pct: 87,
+        peripheral_battery_pct: wren_protocol::BATTERY_UNKNOWN,
+        split_subrate_factor: 4,
+        config_dirty: true,
+    }
+}
+
+/// One of every `Action` variant, in discriminant order.
+fn every_action() -> [Action; 12] {
+    [
+        Action::NoOp,
+        Action::Transparent,
+        Action::key(KeyCode::A),
+        Action::MomentaryLayer(1),
+        Action::ToggleLayer(2),
+        Action::hold_tap(1, KeyCode::RGUI, KeyCode::SEMI),
+        Action::layer_tap(0, 2, KeyCode::SPACE),
+        Action::BtSelect(3),
+        Action::BtClear,
+        Action::OutputToggle,
+        Action::Bootloader,
+        Action::SleepNow,
+    ]
+}
+
+#[test]
+fn rpc_request_ping() {
+    assert_golden("RpcRequest::Ping(42)", &RpcRequest::Ping(42), "00 2a");
+    assert_golden(
+        "RpcRequest::Ping(u32::MAX)",
+        &RpcRequest::Ping(u32::MAX),
+        "00 ff ff ff ff 0f",
+    );
+}
+
+#[test]
+fn rpc_request_set_key() {
+    assert_golden(
+        "RpcRequest::SetKey (LS(A))",
+        &RpcRequest::SetKey {
+            layer: 1,
+            key_index: 13,
+            action: Action::key_with_mods(KeyCode::A, Modifiers::LSHIFT),
+        },
+        "04 01 0d 02 04 02",
+    );
+    assert_golden(
+        "RpcRequest::SetKey (HoldTap LCTRL/A)",
+        &RpcRequest::SetKey {
+            layer: 0,
+            key_index: 13,
+            action: Action::hold_tap(0, KeyCode::LCTRL, KeyCode::A),
+        },
+        "04 00 0d 05 00 e0 01 00 04 00",
+    );
+    assert_golden(
+        "RpcRequest::SetKey (consumer C_VOL_UP)",
+        &RpcRequest::SetKey {
+            layer: 2,
+            key_index: 41,
+            action: Action::key(KeyCode::C_VOL_UP),
+        },
+        "04 02 29 02 e9 81 02 00",
+    );
+}
+
+#[test]
+fn rpc_request_set_hold_tap_profile() {
+    assert_golden(
+        "RpcRequest::SetHoldTapProfile",
+        &RpcRequest::SetHoldTapProfile(home_row_mod_profile()),
+        "06 00 01 98 02 af 01 96 01 01 c0 9f f0 87 fc 7f",
+    );
+    assert_golden(
+        "RpcRequest::SetHoldTapProfile (max values)",
+        &RpcRequest::SetHoldTapProfile(HoldTapProfile {
+            id: 7,
+            flavor: HoldTapFlavor::TapPreferred,
+            tapping_term_ms: u16::MAX,
+            quick_tap_ms: 0,
+            require_prior_idle_ms: 0,
+            hold_trigger_on_release: false,
+            hold_trigger_mask: u64::MAX,
+        }),
+        "06 07 02 ff ff 03 00 00 00 ff ff ff ff ff ff ff ff ff 01",
+    );
+}
+
+#[test]
+fn rpc_request_set_power_policy() {
+    assert_golden(
+        "RpcRequest::SetPowerPolicy(default)",
+        &RpcRequest::SetPowerPolicy(PowerPolicy::default()),
+        "0a 88 27 e0 d4 03 80 dd db 01 04 10 fc 00 ac 02 01 0a",
+    );
+    assert_golden(
+        "RpcRequest::SetPowerPolicy(custom)",
+        &RpcRequest::SetPowerPolicy(PowerPolicy {
+            short_idle_ms: 1_000,
+            deep_idle_ms: 30_000,
+            sleep_timeout_ms: 0,
+            short_idle_subrate: 2,
+            deep_idle_subrate: 32,
+            split_tx_power_dbm: -20,
+            host_tx_power_dbm: 8,
+            battery_report_interval_s: 60,
+            debounce_press_ms: 5,
+            debounce_release_ms: 5,
+        }),
+        "0a e8 07 b0 ea 01 00 02 20 ec 08 3c 05 05",
+    );
+}
+
+#[test]
+fn rpc_request_remaining_variants() {
+    assert_golden(
+        "RpcRequest::GetDeviceInfo",
+        &RpcRequest::GetDeviceInfo,
+        "01",
+    );
+    assert_golden("RpcRequest::GetStatus", &RpcRequest::GetStatus, "02");
+    assert_golden(
+        "RpcRequest::GetLayer",
+        &RpcRequest::GetLayer { layer: 2 },
+        "03 02",
+    );
+    assert_golden(
+        "RpcRequest::GetHoldTapProfile",
+        &RpcRequest::GetHoldTapProfile { id: 1 },
+        "05 01",
+    );
+    assert_golden(
+        "RpcRequest::GetCombo",
+        &RpcRequest::GetCombo { id: 3 },
+        "07 03",
+    );
+    assert_golden(
+        "RpcRequest::SetCombo",
+        &RpcRequest::SetCombo(escape_combo()),
+        "08 03 01 ff 32 02 00 01 02 29 00",
+    );
+    assert_golden(
+        "RpcRequest::GetPowerPolicy",
+        &RpcRequest::GetPowerPolicy,
+        "09",
+    );
+    assert_golden("RpcRequest::SaveConfig", &RpcRequest::SaveConfig, "0b");
+    assert_golden(
+        "RpcRequest::ResetDefaults",
+        &RpcRequest::ResetDefaults,
+        "0c",
+    );
+    assert_golden(
+        "RpcRequest::SetOutputMode(Ble)",
+        &RpcRequest::SetOutputMode(OutputMode::Ble),
+        "0d 02",
+    );
+    assert_golden(
+        "RpcRequest::EnterBootloader",
+        &RpcRequest::EnterBootloader,
+        "0e",
+    );
+}
+
+#[test]
+fn rpc_response_device_info() {
+    assert_golden(
+        "RpcResponse::DeviceInfo",
+        &RpcResponse::DeviceInfo(corne_device_info()),
+        "02 01 00 01 00 2a 08 08 10 00",
+    );
+}
+
+#[test]
+fn rpc_response_status() {
+    assert_golden(
+        "RpcResponse::Status",
+        &RpcResponse::Status(idle_ble_status()),
+        "03 01 02 00 01 01 01 03 57 ff 04 01",
+    );
+}
+
+#[test]
+fn rpc_response_layer_covers_every_action_variant() {
+    assert_golden(
+        "RpcResponse::Layer (every Action variant)",
+        &RpcResponse::Layer {
+            layer: 1,
+            keys: LayerKeys::from_slice(&every_action()).unwrap(),
+        },
+        "04 01 0c 00 01 02 04 00 03 01 04 02 05 01 e7 01 00 33 00 06 00 02 2c 00 07 03 08 09 0a 0b",
+    );
+}
+
+#[test]
+fn rpc_response_remaining_variants() {
+    assert_golden("RpcResponse::Pong(42)", &RpcResponse::Pong(42), "00 2a");
+    assert_golden("RpcResponse::Ok", &RpcResponse::Ok, "01");
+    assert_golden(
+        "RpcResponse::HoldTapProfile",
+        &RpcResponse::HoldTapProfile(home_row_mod_profile()),
+        "05 00 01 98 02 af 01 96 01 01 c0 9f f0 87 fc 7f",
+    );
+    assert_golden(
+        "RpcResponse::Combo",
+        &RpcResponse::Combo(escape_combo()),
+        "06 03 01 ff 32 02 00 01 02 29 00",
+    );
+    assert_golden(
+        "RpcResponse::PowerPolicy(default)",
+        &RpcResponse::PowerPolicy(PowerPolicy::default()),
+        "07 88 27 e0 d4 03 80 dd db 01 04 10 fc 00 ac 02 01 0a",
+    );
+}
+
+#[test]
+fn rpc_error_discriminants() {
+    let errors = [
+        (RpcError::InvalidLayer, "08 00"),
+        (RpcError::InvalidKeyIndex, "08 01"),
+        (RpcError::InvalidProfileId, "08 02"),
+        (RpcError::InvalidComboId, "08 03"),
+        (RpcError::InvalidParameter, "08 04"),
+        (RpcError::StorageError, "08 05"),
+        (RpcError::CodecError, "08 06"),
+        (RpcError::Unsupported, "08 07"),
+    ];
+    for (error, golden) in errors {
+        assert_golden(
+            &format!("RpcResponse::Error({error:?})"),
+            &RpcResponse::Error(error),
+            golden,
+        );
+    }
+}
+
+#[test]
+fn enum_discriminants() {
+    assert_golden(
+        "HoldTapFlavor::HoldPreferred",
+        &HoldTapFlavor::HoldPreferred,
+        "00",
+    );
+    assert_golden("HoldTapFlavor::Balanced", &HoldTapFlavor::Balanced, "01");
+    assert_golden(
+        "HoldTapFlavor::TapPreferred",
+        &HoldTapFlavor::TapPreferred,
+        "02",
+    );
+    assert_golden("PowerState::Active", &PowerState::Active, "00");
+    assert_golden("PowerState::ShortIdle", &PowerState::ShortIdle, "01");
+    assert_golden("PowerState::DeepIdle", &PowerState::DeepIdle, "02");
+    assert_golden(
+        "PowerState::CoordinatedSleep",
+        &PowerState::CoordinatedSleep,
+        "03",
+    );
+    assert_golden("OutputMode::Auto", &OutputMode::Auto, "00");
+    assert_golden("OutputMode::Usb", &OutputMode::Usb, "01");
+    assert_golden("OutputMode::Ble", &OutputMode::Ble, "02");
+}
+
+#[test]
+fn key_code_and_modifiers_are_bare_integers() {
+    assert_golden("KeyCode::A", &KeyCode::A, "04");
+    assert_golden("KeyCode(0x7f)", &KeyCode(0x7F), "7f");
+    assert_golden("KeyCode::VOLUME_UP", &KeyCode::VOLUME_UP, "80 01");
+    assert_golden("KeyCode::RGUI", &KeyCode::RGUI, "e7 01");
+    assert_golden("KeyCode::C_PLAY_PAUSE", &KeyCode::C_PLAY_PAUSE, "cd 81 02");
+    assert_golden("KeyCode::C_MUTE", &KeyCode::C_MUTE, "e2 81 02");
+    assert_golden("KeyCode::C_VOL_DN", &KeyCode::C_VOL_DN, "ea 81 02");
+    assert_golden("KeyCode(0xffff)", &KeyCode(0xFFFF), "ff ff 03");
+    assert_golden("Modifiers::NONE", &Modifiers::NONE, "00");
+    assert_golden("Modifiers::RGUI", &Modifiers::RGUI, "80");
+    assert_golden("Modifiers::ALL", &Modifiers::ALL, "ff");
+}
+
+#[test]
+fn split_peripheral_event() {
+    assert_golden(
+        "SplitPeripheralEvent::KeyEvent",
+        &SplitPeripheralEvent::KeyEvent {
+            row: 2,
+            col: 5,
+            pressed: true,
+        },
+        "00 02 05 01",
+    );
+    assert_golden(
+        "SplitPeripheralEvent::BatteryLevel",
+        &SplitPeripheralEvent::BatteryLevel {
+            percent: 87,
+            millivolts: 3950,
+        },
+        "01 57 ee 1e",
+    );
+    assert_golden(
+        "SplitPeripheralEvent::SleepAck",
+        &SplitPeripheralEvent::SleepAck,
+        "02",
+    );
+    assert_golden(
+        "SplitPeripheralEvent::Pong(0xbeef)",
+        &SplitPeripheralEvent::Pong(0xBEEF),
+        "03 ef fd 02",
+    );
+}
+
+#[test]
+fn split_central_command() {
+    assert_golden(
+        "SplitCentralCommand::EnterSleep",
+        &SplitCentralCommand::EnterSleep,
+        "00",
+    );
+    assert_golden(
+        "SplitCentralCommand::SetTxPower(-4)",
+        &SplitCentralCommand::SetTxPower(-4),
+        "01 fc",
+    );
+    assert_golden(
+        "SplitCentralCommand::SetDebounce",
+        &SplitCentralCommand::SetDebounce {
+            press_ms: 1,
+            release_ms: 10,
+        },
+        "02 01 0a",
+    );
+    assert_golden(
+        "SplitCentralCommand::SetBatteryInterval(300)",
+        &SplitCentralCommand::SetBatteryInterval(300),
+        "03 ac 02",
+    );
+    assert_golden(
+        "SplitCentralCommand::Ping(0xbeef)",
+        &SplitCentralCommand::Ping(0xBEEF),
+        "04 ef fd 02",
+    );
+}
+
+#[test]
+fn typed_helpers_round_trip() {
+    let mut buf = [0u8; MAX_RPC_PAYLOAD];
+
+    let request = RpcRequest::SetCombo(escape_combo());
+    let bytes = encode_rpc_request(&request, &mut buf).unwrap();
+    assert_eq!(bytes, hex("08 03 01 ff 32 02 00 01 02 29 00"));
+    assert_eq!(decode_rpc_request(bytes), Ok(request));
+
+    let response = RpcResponse::Status(idle_ble_status());
+    let bytes = encode_rpc_response(&response, &mut buf).unwrap();
+    assert_eq!(bytes, hex("03 01 02 00 01 01 01 03 57 ff 04 01"));
+    assert_eq!(decode_rpc_response(bytes), Ok(response));
+
+    let event = SplitPeripheralEvent::KeyEvent {
+        row: 2,
+        col: 5,
+        pressed: true,
+    };
+    let mut small = [0u8; SplitPeripheralEvent::MAX_ENCODED_LEN];
+    let bytes = encode_split_event(&event, &mut small).unwrap();
+    assert_eq!(bytes, hex("00 02 05 01"));
+    assert_eq!(decode_split_event(bytes), Ok(event));
+
+    let command = SplitCentralCommand::EnterSleep;
+    let mut small = [0u8; SplitCentralCommand::MAX_ENCODED_LEN];
+    let bytes = encode_split_command(&command, &mut small).unwrap();
+    assert_eq!(bytes, hex("00"));
+    assert_eq!(decode_split_command(bytes), Ok(command));
+}
+
+#[test]
+fn encode_reports_a_full_buffer() {
+    let mut buf = [0u8; 5];
+    assert_eq!(
+        encode_rpc_request(&RpcRequest::Ping(u32::MAX), &mut buf),
+        Err(CodecError::BufferTooSmall)
+    );
+    let mut empty = [0u8; 0];
+    assert_eq!(
+        encode_split_command(&SplitCentralCommand::EnterSleep, &mut empty),
+        Err(CodecError::BufferTooSmall)
+    );
+}
+
+#[test]
+fn decode_rejects_truncated_input() {
+    assert_eq!(decode_rpc_request(&[]), Err(CodecError::UnexpectedEnd));
+    assert_eq!(
+        decode_rpc_request(&hex("00")),
+        Err(CodecError::UnexpectedEnd)
+    );
+    assert_eq!(
+        decode_rpc_request(&hex("04 01 0d 02 04")),
+        Err(CodecError::UnexpectedEnd)
+    );
+    assert_eq!(
+        decode_rpc_response(&hex("02 01 00 01 00 2a 08 08 10")),
+        Err(CodecError::UnexpectedEnd)
+    );
+    assert_eq!(
+        decode_split_event(&hex("00 02 05")),
+        Err(CodecError::UnexpectedEnd)
+    );
+    assert_eq!(
+        decode_split_command(&hex("01")),
+        Err(CodecError::UnexpectedEnd)
+    );
+}
+
+#[test]
+fn decode_rejects_trailing_bytes() {
+    assert_eq!(
+        decode_rpc_request(&hex("00 2a 00")),
+        Err(CodecError::TrailingBytes)
+    );
+    assert_eq!(
+        decode_rpc_response(&hex("01 00")),
+        Err(CodecError::TrailingBytes)
+    );
+    assert_eq!(
+        decode_split_event(&hex("02 00")),
+        Err(CodecError::TrailingBytes)
+    );
+    assert_eq!(
+        decode_split_command(&hex("00 00")),
+        Err(CodecError::TrailingBytes)
+    );
+}
+
+#[test]
+fn decode_rejects_malformed_input() {
+    // Discriminants one past the last variant of each enum.
+    assert_eq!(decode_rpc_request(&hex("0f")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_response(&hex("09")), Err(CodecError::Malformed));
+    assert_eq!(
+        decode_rpc_response(&hex("08 08")),
+        Err(CodecError::Malformed)
+    );
+    assert_eq!(decode_split_event(&hex("04")), Err(CodecError::Malformed));
+    assert_eq!(decode_split_command(&hex("05")), Err(CodecError::Malformed));
+    // SetKey with Action discriminant 12.
+    assert_eq!(
+        decode_rpc_request(&hex("04 00 00 0c")),
+        Err(CodecError::Malformed)
+    );
+    // SetOutputMode with OutputMode discriminant 3.
+    assert_eq!(
+        decode_rpc_request(&hex("0d 03")),
+        Err(CodecError::Malformed)
+    );
+    // KeyEvent with `pressed` = 2.
+    assert_eq!(
+        decode_split_event(&hex("00 02 05 02")),
+        Err(CodecError::Malformed)
+    );
+    // Ping whose u32 varint overflows 32 bits.
+    assert_eq!(
+        decode_rpc_request(&hex("00 ff ff ff ff 1f")),
+        Err(CodecError::Malformed)
+    );
+    // SetCombo listing 5 keys; the limit is 4.
+    assert_eq!(
+        decode_rpc_request(&hex("08 03 01 ff 32 05 00 01 02 03 04 00")),
+        Err(CodecError::Malformed)
+    );
+}
+
+#[test]
+fn every_request_fits_its_documented_bound() {
+    let mut buf = [0u8; MAX_RPC_PAYLOAD];
+    let worst_action = Action::HoldTap {
+        profile_id: u8::MAX,
+        hold_code: KeyCode(u16::MAX),
+        hold_mods: Modifiers::ALL,
+        tap_code: KeyCode(u16::MAX),
+        tap_mods: Modifiers::ALL,
+    };
+    let worst_requests = [
+        RpcRequest::Ping(u32::MAX),
+        RpcRequest::SetKey {
+            layer: u8::MAX,
+            key_index: u8::MAX,
+            action: worst_action,
+        },
+        RpcRequest::SetHoldTapProfile(HoldTapProfile {
+            id: u8::MAX,
+            flavor: HoldTapFlavor::TapPreferred,
+            tapping_term_ms: u16::MAX,
+            quick_tap_ms: u16::MAX,
+            require_prior_idle_ms: u16::MAX,
+            hold_trigger_on_release: true,
+            hold_trigger_mask: u64::MAX,
+        }),
+        RpcRequest::SetCombo(ComboDef {
+            id: u8::MAX,
+            enabled: true,
+            layer_mask: u8::MAX,
+            timeout_ms: u16::MAX,
+            keys: ComboKeys::from_slice(&[u8::MAX; 4]).unwrap(),
+            action: worst_action,
+        }),
+        RpcRequest::SetPowerPolicy(PowerPolicy {
+            short_idle_ms: u32::MAX,
+            deep_idle_ms: u32::MAX,
+            sleep_timeout_ms: u32::MAX,
+            short_idle_subrate: u16::MAX,
+            deep_idle_subrate: u16::MAX,
+            split_tx_power_dbm: i8::MIN,
+            host_tx_power_dbm: i8::MIN,
+            battery_report_interval_s: u16::MAX,
+            debounce_press_ms: u8::MAX,
+            debounce_release_ms: u8::MAX,
+        }),
+    ];
+    let longest = worst_requests
+        .iter()
+        .map(|request| encode_rpc_request(request, &mut buf).unwrap().len())
+        .max();
+    assert_eq!(longest, Some(RpcRequest::MAX_ENCODED_LEN));
+}
+
+#[test]
+fn layer_response_size_limits() {
+    let mut buf = [0u8; MAX_RPC_PAYLOAD];
+
+    // A full 64-key layer of plain keys fits comfortably.
+    let plain = RpcResponse::Layer {
+        layer: 0,
+        keys: LayerKeys::from_slice(&[Action::key(KeyCode::A); MAX_KEYS]).unwrap(),
+    };
+    let encoded = encode_rpc_response(&plain, &mut buf).unwrap();
+    assert_eq!(encoded.len(), 3 + MAX_KEYS * 3);
+    assert_eq!(decode_rpc_response(encoded), Ok(plain));
+
+    // A 42-key Corne layer of worst-case hold-taps still fits.
+    let worst_action = Action::hold_tap(0, KeyCode::C_VOL_UP, KeyCode::C_VOL_DN);
+    let corne_worst = RpcResponse::Layer {
+        layer: 0,
+        keys: LayerKeys::from_slice(&[worst_action; 42]).unwrap(),
+    };
+    let encoded = encode_rpc_response(&corne_worst, &mut buf).unwrap();
+    assert_eq!(encoded.len(), 3 + 42 * Action::MAX_ENCODED_LEN);
+
+    // 64 worst-case hold-taps need 643 bytes and are reported, not truncated.
+    let oversized = RpcResponse::Layer {
+        layer: 0,
+        keys: LayerKeys::from_slice(&[worst_action; MAX_KEYS]).unwrap(),
+    };
+    assert_eq!(
+        encode_rpc_response(&oversized, &mut buf),
+        Err(CodecError::BufferTooSmall)
+    );
+}
+
+/// Deterministic xorshift64 generator, so failures reproduce.
+fn next_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn arbitrary_bytes_decode_without_panicking_and_reencode_stably() {
+    let mut state = 0x5752_454e_0000_0001_u64;
+    let mut buf = [0u8; MAX_RPC_PAYLOAD];
+    let mut decoded_requests = 0;
+    for _ in 0..50_000 {
+        let len = (next_random(&mut state) % 40) as usize;
+        let mut bytes: Vec<u8> = (0..len).map(|_| next_random(&mut state) as u8).collect();
+        // Bias the leading discriminant into range so decoding gets deep.
+        if let Some(first) = bytes.first_mut() {
+            *first %= 16;
+        }
+
+        if let Ok(request) = decode_rpc_request(&bytes) {
+            decoded_requests += 1;
+            let reencoded = encode_rpc_request(&request, &mut buf).unwrap();
+            assert_eq!(decode_rpc_request(reencoded), Ok(request));
+        }
+        if let Ok(response) = decode_rpc_response(&bytes) {
+            let reencoded = encode_rpc_response(&response, &mut buf).unwrap();
+            assert_eq!(decode_rpc_response(reencoded).as_ref(), Ok(&response));
+        }
+        if let Ok(event) = decode_split_event(&bytes) {
+            let reencoded = encode_split_event(&event, &mut buf).unwrap();
+            assert_eq!(decode_split_event(reencoded), Ok(event));
+        }
+        if let Ok(command) = decode_split_command(&bytes) {
+            let reencoded = encode_split_command(&command, &mut buf).unwrap();
+            assert_eq!(decode_split_command(reencoded), Ok(command));
+        }
+    }
+    assert!(
+        decoded_requests > 100,
+        "generator should reach valid requests"
+    );
+}

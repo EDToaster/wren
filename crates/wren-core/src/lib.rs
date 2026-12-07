@@ -1,0 +1,64 @@
+//! Pure keyboard engine of the Wren firmware.
+//!
+//! Everything in this crate is `no_std`, allocation-free, free of `unsafe`
+//! and free of hardware dependencies. Every state machine is deterministic
+//! and tickless: it is driven by explicit `now_ms` timestamps and reports the
+//! next instant it needs to run through a `next_deadline_ms` method, so the
+//! firmware can sleep on interrupts and one-shot timers instead of polling.
+//!
+//! - [`config`]: [`DynamicConfig`], the runtime-editable keymap, hold-tap
+//!   profiles, combos and power policy, with validation and flash
+//!   serialization.
+//! - [`corne`]: the factory Corne 42-key layout and [`CorneMatrixMap`].
+//! - [`debounce`]: [`Debouncer`], an eager-press / deferred-release matrix
+//!   debouncer.
+//! - [`keymap`]: [`KeymapEngine`], which turns debounced key events into HID
+//!   reports: layers, chorded keys, ZMK-style bilateral hold-taps and combos.
+//! - [`power`]: [`PowerManager`], the tiered idle / coordinated sleep state
+//!   machine with bounded scan and advertising backoff.
+//! - [`rpc_handler`]: [`handle_rpc_request`], which applies configurator RPC
+//!   requests to a [`DynamicConfig`].
+//!
+//! # Firmware integration sketch
+//!
+//! ```text
+//! matrix scan --> Debouncer::update --> CorneMatrixMap::key_index
+//!                                              |
+//!       split KeyEvent { row, col } -----------+
+//!                                              v
+//!                         KeymapEngine::handle_key_event / tick
+//!                                              |
+//!                 EngineOutputs { reports, system_events, .. }
+//!                                              |
+//!        PowerManager::on_activity ... --> PowerCommand (radio, MCU)
+//! ```
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod config;
+pub mod corne;
+pub mod debounce;
+pub mod keymap;
+pub mod power;
+pub mod rpc_handler;
+
+/// Re-export of the wire protocol crate the engine is built on.
+pub use wren_protocol as protocol;
+
+pub use config::{ConfigError, DynamicConfig, Layers};
+pub use corne::{CorneMatrixMap, SplitHalf};
+pub use debounce::{DebounceEvent, DebounceEvents, Debouncer};
+pub use keymap::{EngineOutputs, HidReport, KeymapEngine, SystemEvent};
+pub use power::{
+    ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerRole, ScanMode,
+    resolve_output_target,
+};
+pub use rpc_handler::{
+    RpcRuntimeState, RpcSideEffect, encode_response_or_error, handle_rpc_payload,
+    handle_rpc_request,
+};

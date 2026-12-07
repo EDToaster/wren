@@ -1,0 +1,97 @@
+# Corne hardware acceptance
+
+The cross-build and UF2 bounds check do not exercise a real radio, USB host,
+switch matrix or battery. Use this sequence on the first pair of boards. Keep
+the previous known-good UF2 for each half and use the physical reset button
+to enter the bootloader if a test image does not enumerate.
+
+## Select images
+
+Run Cargo **in this directory** so it picks up this directory's target and
+linker configuration. The build host needs libclang for Nordic's bindgen and
+an Arm bare-metal C toolchain for the P-256 implementation.
+
+| Board on the desk | Binary | Features |
+|---|---|---|
+| Ordinary left central | `corne_left` | none |
+| Ordinary right peripheral | `corne_right` | none |
+| Dedicated USB dongle | `corne_left` | `dongle` |
+| Left peripheral for that dongle | `corne_right` | `left-satellite` |
+| Right peripheral for that dongle | `corne_right` | none |
+
+Add `rc-clock` to the features of any individual board that requires its
+internal LF oscillator. Build and convert each variant before building the
+next one, because Cargo reuses the ELF filenames:
+
+```sh
+cargo build --locked --release --bin corne_left
+python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_left target/left-xtal.uf2
+```
+
+Only copy a UF2 to a compatible nRF52840 UF2 bootloader configured for the
+application at `0x26000`. Confirm that the converter accepts every image;
+application writes must end before `0xEC000`. The app UF2 intentionally does
+not erase the config or bond partition. Do not drag a raw ELF to the drive.
+
+## Test one subsystem at a time
+
+1. Flash the left half alone. Verify USB enumeration (VID `1209`, PID
+   `5752`), then type with the left matrix before adding a radio peer.
+   Check every thumb switch, a plain modifier, a held home-row mod, and a
+   consumer volume key. Verify no held keys remain after cable removal,
+   host suspend/resume, or a switch of the output preference.
+2. Connect the configurator over WebHID. Ping, read the status and a whole
+   layer, edit one ordinary key, explicitly save, then power-cycle. Verify
+   the edit survived. Change the same key without saving, reboot and verify
+   the unsaved edit did not replace the saved one.
+3. Power the right half and provision the empty split slots in a controlled
+   location. The initial BLE pairing uses LE Secure Connections Just Works,
+   not a display-confirmed passkey. Verify right keys are not mirrored,
+   run a cross-half combo, then remove power from the right while holding
+   a right-side modifier. Confirm the host releases the modifier. Reconnect
+   without re-pairing.
+4. Pair a BLE host, unplug USB and verify both keyboard and consumer reports.
+   Switch host profiles; confirm the previous host no longer receives input.
+   Read the config over BLE, including a complete layer that needs multiple
+   ATT chunks. Compare the returned layer with the USB result. Reconnect a
+   previously bonded host after a full reboot of both halves.
+5. Shorten idle thresholds temporarily and monitor status while testing
+   subrate changes. The controller/peer can reject a PHY or subrate request;
+   verify negotiated state on the real link rather than inferring it from
+   policy settings. Remove USB before testing automatic System OFF. Confirm
+   either half can wake from a switch on each row, and that holding a sleep
+   key through shutdown does not create a reset loop.
+6. Measure current on battery, without a debug probe or USB connection.
+   Compare connected active, held key, connected idle, missing peer after
+   search backoff, and System OFF. Record board revision, oscillator build,
+   radio interval, host OS, supply voltage, and measured current. Probe LED
+   and EXT_POWER levels; compare the reported battery millivolts with a
+   meter. A clone whose VDDH is a regulated rail rather than the cell needs
+   a board-specific measurement path; its percentage is not a fuel gauge.
+
+For the optional dongle topology, start with fresh split bonds: it is a
+different central identity than the ordinary left board. Verify both
+satellites reconnect to their original slots even in reverse power-up
+order. After discovery has timed out with both peers absent, reconnect USB
+to restart the dongle's scan window; press a key on each sleeping satellite.
+A bond mismatch is not a signal to silently accept a replacement
+peer; replacing boards with stale split bonds needs deliberate re-provisioning.
+
+## Replace a bonded split peer
+
+The separately named maintenance image below clears **all split peers on
+the flashed board**, but not its host bonds or keymap. It is not a keyboard
+image. Do not flash it as part of a routine update.
+
+```sh
+cargo build --locked --release --features split-recovery --bin forget_split_bonds
+python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/forget_split_bonds target/forget-split-bonds.uf2
+```
+
+Add `rc-clock` to the build features for a board that needs it. With both
+sides physically in your possession, install the maintenance UF2 on the
+central and each satellite being re-provisioned. A successful clear
+automatically returns to the bootloader; a solid status LED without return
+indicates a write failure (reset to retry). Install the appropriate normal
+images again and perform first pairing in a controlled location. On a
+dongle the clear affects **both** slots, so re-provision both satellites.

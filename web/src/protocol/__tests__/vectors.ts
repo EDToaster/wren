@@ -1,0 +1,125 @@
+/**
+ * Golden postcard vectors. Each `hex` was derived by hand from the postcard
+ * wire format spec and MUST match `crates/wren-protocol` byte-for-byte.
+ */
+import {
+  DEFAULT_POWER_POLICY,
+  HMR_PROFILE,
+  HML_PROFILE,
+  MOCK_DEVICE_INFO,
+  type Action,
+  type ComboDef,
+  type LiveStatus,
+  type RpcRequest,
+  type RpcResponse,
+  type SplitCentralCommand,
+  type SplitPeripheralEvent,
+} from "../index";
+
+const hmlF: Action = { kind: "HoldTap", profile_id: 0, hold_code: 0xe3, hold_mods: 0, tap_code: 0x09, tap_mods: 0 };
+
+export const ACTION_VECTORS: [string, Action, string][] = [
+  ["NoOp", { kind: "NoOp" }, "00"],
+  ["Transparent", { kind: "Transparent" }, "01"],
+  ["Key ESC", { kind: "Key", code: 0x29, mods: 0 }, "02 29 00"],
+  ["Key LS(N9) '('", { kind: "Key", code: 0x26, mods: 0x02 }, "02 26 02"],
+  ["Key LGUI (u16 varint 0xE3)", { kind: "Key", code: 0xe3, mods: 0 }, "02 e3 01 00"],
+  ["Key C_PLAY_PAUSE 0x80CD", { kind: "Key", code: 0x80cd, mods: 0 }, "02 cd 81 02 00"],
+  ["Key C_VOL_UP 0x80E9 + RGUI", { kind: "Key", code: 0x80e9, mods: 0x80 }, "02 e9 81 02 80"],
+  ["MomentaryLayer(2)", { kind: "MomentaryLayer", layer: 2 }, "03 02"],
+  ["ToggleLayer(1)", { kind: "ToggleLayer", layer: 1 }, "04 01"],
+  ["HoldTap &hml LGUI F", hmlF, "05 00 e3 01 00 09 00"],
+  [
+    "LayerTap(p1, L2, SPACE)",
+    { kind: "LayerTap", profile_id: 1, layer: 2, tap_code: 0x2c, tap_mods: 0 },
+    "06 01 02 2c 00",
+  ],
+  ["BtSelect(3)", { kind: "BtSelect", profile: 3 }, "07 03"],
+  ["BtClear", { kind: "BtClear" }, "08"],
+  ["OutputToggle", { kind: "OutputToggle" }, "09"],
+  ["Bootloader", { kind: "Bootloader" }, "0a"],
+  ["SleepNow", { kind: "SleepNow" }, "0b"],
+];
+
+export const HML_HEX = "00 01 98 02 af 01 96 01 01 c0 9f f0 87 fc 71";
+export const HMR_HEX = "01 01 98 02 af 01 96 01 01 bf e0 8f f8 83 0e";
+export const DEFAULT_POWER_POLICY_HEX = "88 27 e0 d4 03 80 dd db 01 04 10 fc 00 ac 02 01 0a";
+export const MOCK_DEVICE_INFO_HEX = "01 00 01 00 2a 08 08 10 00";
+
+export const SAMPLE_COMBO: ComboDef = {
+  id: 0,
+  enabled: true,
+  layer_mask: 0xff,
+  timeout_ms: 50,
+  keys: [13, 14],
+  action: { kind: "Key", code: 0x29, mods: 0 },
+};
+export const SAMPLE_COMBO_HEX = "00 01 ff 32 02 0d 0e 02 29 00";
+
+export const SAMPLE_STATUS: LiveStatus = {
+  power_state: "ShortIdle",
+  output_mode: "Auto",
+  usb_connected: true,
+  ble_connected: false,
+  active_bt_profile: 0,
+  split_connected: true,
+  active_layer_mask: 0x01,
+  central_battery_pct: 94,
+  peripheral_battery_pct: 255,
+  split_subrate_factor: 4,
+  config_dirty: true,
+};
+export const SAMPLE_STATUS_HEX = "01 00 01 00 00 01 01 5e ff 04 01";
+
+export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
+  ["Ping(1)", { kind: "Ping", value: 1 }, "00 01"],
+  ["Ping(0xDEADBEEF)", { kind: "Ping", value: 0xdeadbeef }, "00 ef fd b6 f5 0d"],
+  ["GetDeviceInfo", { kind: "GetDeviceInfo" }, "01"],
+  ["GetStatus", { kind: "GetStatus" }, "02"],
+  ["GetLayer{1}", { kind: "GetLayer", layer: 1 }, "03 01"],
+  ["SetKey{0,16,&hml LGUI F}", { kind: "SetKey", layer: 0, key_index: 16, action: hmlF }, "04 00 10 05 00 e3 01 00 09 00"],
+  ["SetKey{2,39,DEL}", { kind: "SetKey", layer: 2, key_index: 39, action: { kind: "Key", code: 0x4c, mods: 0 } }, "04 02 27 02 4c 00"],
+  ["GetHoldTapProfile{1}", { kind: "GetHoldTapProfile", id: 1 }, "05 01"],
+  ["SetHoldTapProfile(hml)", { kind: "SetHoldTapProfile", profile: HML_PROFILE }, `06 ${HML_HEX}`],
+  ["GetCombo{3}", { kind: "GetCombo", id: 3 }, "07 03"],
+  ["SetCombo(sample)", { kind: "SetCombo", combo: SAMPLE_COMBO }, `08 ${SAMPLE_COMBO_HEX}`],
+  ["GetPowerPolicy", { kind: "GetPowerPolicy" }, "09"],
+  ["SetPowerPolicy(default)", { kind: "SetPowerPolicy", policy: { ...DEFAULT_POWER_POLICY } }, `0a ${DEFAULT_POWER_POLICY_HEX}`],
+  ["SaveConfig", { kind: "SaveConfig" }, "0b"],
+  ["ResetDefaults", { kind: "ResetDefaults" }, "0c"],
+  ["SetOutputMode(Ble)", { kind: "SetOutputMode", mode: "Ble" }, "0d 02"],
+  ["EnterBootloader", { kind: "EnterBootloader" }, "0e"],
+];
+
+export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
+  ["Pong(1)", { kind: "Pong", value: 1 }, "00 01"],
+  ["Ok", { kind: "Ok" }, "01"],
+  ["DeviceInfo(mock)", { kind: "DeviceInfo", info: { ...MOCK_DEVICE_INFO } }, `02 ${MOCK_DEVICE_INFO_HEX}`],
+  ["Status(sample)", { kind: "Status", status: SAMPLE_STATUS }, `03 ${SAMPLE_STATUS_HEX}`],
+  [
+    "Layer{1,[ESC, &trans, &mo 2]}",
+    { kind: "Layer", layer: 1, keys: [{ kind: "Key", code: 0x29, mods: 0 }, { kind: "Transparent" }, { kind: "MomentaryLayer", layer: 2 }] },
+    "04 01 03 02 29 00 01 03 02",
+  ],
+  ["HoldTapProfile(hmr)", { kind: "HoldTapProfile", profile: HMR_PROFILE }, `05 ${HMR_HEX}`],
+  ["Combo(sample)", { kind: "Combo", combo: SAMPLE_COMBO }, `06 ${SAMPLE_COMBO_HEX}`],
+  ["PowerPolicy(default)", { kind: "PowerPolicy", policy: { ...DEFAULT_POWER_POLICY } }, `07 ${DEFAULT_POWER_POLICY_HEX}`],
+  ["Error(InvalidLayer)", { kind: "Error", error: "InvalidLayer" }, "08 00"],
+  ["Error(Unsupported)", { kind: "Error", error: "Unsupported" }, "08 07"],
+];
+
+export const SPLIT_EVENT_VECTORS: [string, SplitPeripheralEvent, string][] = [
+  ["KeyEvent{1,2,true}", { kind: "KeyEvent", row: 1, col: 2, pressed: true }, "00 01 02 01"],
+  ["BatteryLevel{87,3950}", { kind: "BatteryLevel", percent: 87, millivolts: 3950 }, "01 57 ee 1e"],
+  ["SleepAck", { kind: "SleepAck" }, "02"],
+  ["Pong(300)", { kind: "Pong", value: 300 }, "03 ac 02"],
+];
+
+export const SPLIT_COMMAND_VECTORS: [string, SplitCentralCommand, string][] = [
+  ["EnterSleep", { kind: "EnterSleep" }, "00"],
+  ["SetTxPower(-4)", { kind: "SetTxPower", dbm: -4 }, "01 fc"],
+  ["SetTxPower(8)", { kind: "SetTxPower", dbm: 8 }, "01 08"],
+  ["SetDebounce{1,10}", { kind: "SetDebounce", press_ms: 1, release_ms: 10 }, "02 01 0a"],
+  ["SetBatteryInterval(300)", { kind: "SetBatteryInterval", seconds: 300 }, "03 ac 02"],
+  ["Ping(7)", { kind: "Ping", value: 7 }, "04 07"],
+];

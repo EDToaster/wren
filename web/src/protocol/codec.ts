@@ -1,0 +1,532 @@
+/**
+ * Postcard encoders / decoders for every `wren-protocol` type.
+ * Field order and discriminants follow `docs/protocol.md` exactly.
+ */
+import { MAX_COMBO_KEYS, MAX_KEYS } from "./constants";
+import { PostcardError, PostcardReader, PostcardWriter } from "./postcard";
+import {
+  ACTION_VARIANTS,
+  HOLD_TAP_FLAVORS,
+  OUTPUT_MODES,
+  POWER_STATES,
+  RPC_ERRORS,
+  RPC_REQUEST_VARIANTS,
+  RPC_RESPONSE_VARIANTS,
+  SPLIT_CENTRAL_COMMAND_VARIANTS,
+  SPLIT_PERIPHERAL_EVENT_VARIANTS,
+  type Action,
+  type ComboDef,
+  type DeviceInfo,
+  type HoldTapProfile,
+  type LiveStatus,
+  type PowerPolicy,
+  type RpcRequest,
+  type RpcResponse,
+  type SplitCentralCommand,
+  type SplitPeripheralEvent,
+} from "./types";
+
+type W = PostcardWriter;
+type R = PostcardReader;
+
+function unreachable(x: never): never {
+  throw new PostcardError(`unhandled variant ${JSON.stringify(x)}`);
+}
+
+function writeUnitEnum<T extends string>(w: W, variants: readonly T[], value: T, name: string): void {
+  const idx = variants.indexOf(value);
+  if (idx < 0) throw new PostcardError(`unknown ${name} variant ${value}`);
+  w.variant(idx);
+}
+
+function readUnitEnum<T extends string>(r: R, variants: readonly T[], name: string): T {
+  const idx = r.variant();
+  const v = variants[idx];
+  if (v === undefined) throw new PostcardError(`invalid ${name} discriminant ${idx}`);
+  return v;
+}
+
+function variantIndex(variants: readonly string[], kind: string, name: string): number {
+  const idx = variants.indexOf(kind);
+  if (idx < 0) throw new PostcardError(`unknown ${name} variant ${kind}`);
+  return idx;
+}
+
+// ---- KeyCode / Modifiers ---------------------------------------------------
+
+export const writeKeyCode = (w: W, code: number): void => void w.u16(code);
+export const readKeyCode = (r: R): number => r.u16();
+export const writeModifiers = (w: W, mods: number): void => void w.u8(mods);
+export const readModifiers = (r: R): number => r.u8();
+
+// ---- Action ----------------------------------------------------------------
+
+export function writeAction(w: W, a: Action): void {
+  w.variant(variantIndex(ACTION_VARIANTS, a.kind, "Action"));
+  switch (a.kind) {
+    case "NoOp":
+    case "Transparent":
+    case "BtClear":
+    case "OutputToggle":
+    case "Bootloader":
+    case "SleepNow":
+      return;
+    case "Key":
+      writeKeyCode(w, a.code);
+      writeModifiers(w, a.mods);
+      return;
+    case "MomentaryLayer":
+    case "ToggleLayer":
+      w.u8(a.layer);
+      return;
+    case "HoldTap":
+      w.u8(a.profile_id);
+      writeKeyCode(w, a.hold_code);
+      writeModifiers(w, a.hold_mods);
+      writeKeyCode(w, a.tap_code);
+      writeModifiers(w, a.tap_mods);
+      return;
+    case "LayerTap":
+      w.u8(a.profile_id);
+      w.u8(a.layer);
+      writeKeyCode(w, a.tap_code);
+      writeModifiers(w, a.tap_mods);
+      return;
+    case "BtSelect":
+      w.u8(a.profile);
+      return;
+    default:
+      unreachable(a);
+  }
+}
+
+export function readAction(r: R): Action {
+  const kind = readUnitEnum(r, ACTION_VARIANTS, "Action");
+  switch (kind) {
+    case "NoOp":
+    case "Transparent":
+    case "BtClear":
+    case "OutputToggle":
+    case "Bootloader":
+    case "SleepNow":
+      return { kind };
+    case "Key":
+      return { kind, code: readKeyCode(r), mods: readModifiers(r) };
+    case "MomentaryLayer":
+    case "ToggleLayer":
+      return { kind, layer: r.u8() };
+    case "HoldTap":
+      return {
+        kind,
+        profile_id: r.u8(),
+        hold_code: readKeyCode(r),
+        hold_mods: readModifiers(r),
+        tap_code: readKeyCode(r),
+        tap_mods: readModifiers(r),
+      };
+    case "LayerTap":
+      return {
+        kind,
+        profile_id: r.u8(),
+        layer: r.u8(),
+        tap_code: readKeyCode(r),
+        tap_mods: readModifiers(r),
+      };
+    case "BtSelect":
+      return { kind, profile: r.u8() };
+    default:
+      return unreachable(kind);
+  }
+}
+
+// ---- HoldTapProfile --------------------------------------------------------
+
+export function writeHoldTapProfile(w: W, p: HoldTapProfile): void {
+  w.u8(p.id);
+  writeUnitEnum(w, HOLD_TAP_FLAVORS, p.flavor, "HoldTapFlavor");
+  w.u16(p.tapping_term_ms);
+  w.u16(p.quick_tap_ms);
+  w.u16(p.require_prior_idle_ms);
+  w.bool(p.hold_trigger_on_release);
+  w.u64(p.hold_trigger_mask);
+}
+
+export function readHoldTapProfile(r: R): HoldTapProfile {
+  return {
+    id: r.u8(),
+    flavor: readUnitEnum(r, HOLD_TAP_FLAVORS, "HoldTapFlavor"),
+    tapping_term_ms: r.u16(),
+    quick_tap_ms: r.u16(),
+    require_prior_idle_ms: r.u16(),
+    hold_trigger_on_release: r.bool(),
+    hold_trigger_mask: r.u64(),
+  };
+}
+
+// ---- ComboDef --------------------------------------------------------------
+
+export function writeComboDef(w: W, c: ComboDef): void {
+  if (c.keys.length > MAX_COMBO_KEYS) {
+    throw new PostcardError(`combo has ${c.keys.length} keys (max ${MAX_COMBO_KEYS})`);
+  }
+  w.u8(c.id);
+  w.bool(c.enabled);
+  w.u8(c.layer_mask);
+  w.u16(c.timeout_ms);
+  w.seq(c.keys, (ww, k) => ww.u8(k));
+  writeAction(w, c.action);
+}
+
+export function readComboDef(r: R): ComboDef {
+  return {
+    id: r.u8(),
+    enabled: r.bool(),
+    layer_mask: r.u8(),
+    timeout_ms: r.u16(),
+    keys: r.seq((rr) => rr.u8(), MAX_COMBO_KEYS),
+    action: readAction(r),
+  };
+}
+
+// ---- PowerPolicy -----------------------------------------------------------
+
+export function writePowerPolicy(w: W, p: PowerPolicy): void {
+  w.u32(p.short_idle_ms);
+  w.u32(p.deep_idle_ms);
+  w.u32(p.sleep_timeout_ms);
+  w.u16(p.short_idle_subrate);
+  w.u16(p.deep_idle_subrate);
+  w.i8(p.split_tx_power_dbm);
+  w.i8(p.host_tx_power_dbm);
+  w.u16(p.battery_report_interval_s);
+  w.u8(p.debounce_press_ms);
+  w.u8(p.debounce_release_ms);
+}
+
+export function readPowerPolicy(r: R): PowerPolicy {
+  return {
+    short_idle_ms: r.u32(),
+    deep_idle_ms: r.u32(),
+    sleep_timeout_ms: r.u32(),
+    short_idle_subrate: r.u16(),
+    deep_idle_subrate: r.u16(),
+    split_tx_power_dbm: r.i8(),
+    host_tx_power_dbm: r.i8(),
+    battery_report_interval_s: r.u16(),
+    debounce_press_ms: r.u8(),
+    debounce_release_ms: r.u8(),
+  };
+}
+
+// ---- DeviceInfo ------------------------------------------------------------
+
+export function writeDeviceInfo(w: W, d: DeviceInfo): void {
+  w.u16(d.protocol_version);
+  w.u8(d.firmware_major);
+  w.u8(d.firmware_minor);
+  w.u8(d.firmware_patch);
+  w.u8(d.key_count);
+  w.u8(d.layer_count);
+  w.u8(d.hold_tap_profile_count);
+  w.u8(d.combo_count);
+  w.bool(d.has_rc_clock);
+}
+
+export function readDeviceInfo(r: R): DeviceInfo {
+  return {
+    protocol_version: r.u16(),
+    firmware_major: r.u8(),
+    firmware_minor: r.u8(),
+    firmware_patch: r.u8(),
+    key_count: r.u8(),
+    layer_count: r.u8(),
+    hold_tap_profile_count: r.u8(),
+    combo_count: r.u8(),
+    has_rc_clock: r.bool(),
+  };
+}
+
+// ---- LiveStatus ------------------------------------------------------------
+
+export function writeLiveStatus(w: W, s: LiveStatus): void {
+  writeUnitEnum(w, POWER_STATES, s.power_state, "PowerState");
+  writeUnitEnum(w, OUTPUT_MODES, s.output_mode, "OutputMode");
+  w.bool(s.usb_connected);
+  w.bool(s.ble_connected);
+  w.u8(s.active_bt_profile);
+  w.bool(s.split_connected);
+  w.u8(s.active_layer_mask);
+  w.u8(s.central_battery_pct);
+  w.u8(s.peripheral_battery_pct);
+  w.u16(s.split_subrate_factor);
+  w.bool(s.config_dirty);
+}
+
+export function readLiveStatus(r: R): LiveStatus {
+  return {
+    power_state: readUnitEnum(r, POWER_STATES, "PowerState"),
+    output_mode: readUnitEnum(r, OUTPUT_MODES, "OutputMode"),
+    usb_connected: r.bool(),
+    ble_connected: r.bool(),
+    active_bt_profile: r.u8(),
+    split_connected: r.bool(),
+    active_layer_mask: r.u8(),
+    central_battery_pct: r.u8(),
+    peripheral_battery_pct: r.u8(),
+    split_subrate_factor: r.u16(),
+    config_dirty: r.bool(),
+  };
+}
+
+// ---- RpcRequest ------------------------------------------------------------
+
+export function writeRpcRequest(w: W, req: RpcRequest): void {
+  w.variant(variantIndex(RPC_REQUEST_VARIANTS, req.kind, "RpcRequest"));
+  switch (req.kind) {
+    case "Ping":
+      w.u32(req.value);
+      return;
+    case "GetDeviceInfo":
+    case "GetStatus":
+    case "GetPowerPolicy":
+    case "SaveConfig":
+    case "ResetDefaults":
+    case "EnterBootloader":
+      return;
+    case "GetLayer":
+      w.u8(req.layer);
+      return;
+    case "SetKey":
+      w.u8(req.layer);
+      w.u8(req.key_index);
+      writeAction(w, req.action);
+      return;
+    case "GetHoldTapProfile":
+    case "GetCombo":
+      w.u8(req.id);
+      return;
+    case "SetHoldTapProfile":
+      writeHoldTapProfile(w, req.profile);
+      return;
+    case "SetCombo":
+      writeComboDef(w, req.combo);
+      return;
+    case "SetPowerPolicy":
+      writePowerPolicy(w, req.policy);
+      return;
+    case "SetOutputMode":
+      writeUnitEnum(w, OUTPUT_MODES, req.mode, "OutputMode");
+      return;
+    default:
+      unreachable(req);
+  }
+}
+
+export function readRpcRequest(r: R): RpcRequest {
+  const kind = readUnitEnum(r, RPC_REQUEST_VARIANTS, "RpcRequest");
+  switch (kind) {
+    case "Ping":
+      return { kind, value: r.u32() };
+    case "GetDeviceInfo":
+    case "GetStatus":
+    case "GetPowerPolicy":
+    case "SaveConfig":
+    case "ResetDefaults":
+    case "EnterBootloader":
+      return { kind };
+    case "GetLayer":
+      return { kind, layer: r.u8() };
+    case "SetKey":
+      return { kind, layer: r.u8(), key_index: r.u8(), action: readAction(r) };
+    case "GetHoldTapProfile":
+    case "GetCombo":
+      return { kind, id: r.u8() };
+    case "SetHoldTapProfile":
+      return { kind, profile: readHoldTapProfile(r) };
+    case "SetCombo":
+      return { kind, combo: readComboDef(r) };
+    case "SetPowerPolicy":
+      return { kind, policy: readPowerPolicy(r) };
+    case "SetOutputMode":
+      return { kind, mode: readUnitEnum(r, OUTPUT_MODES, "OutputMode") };
+    default:
+      return unreachable(kind);
+  }
+}
+
+// ---- RpcResponse -----------------------------------------------------------
+
+export function writeRpcResponse(w: W, res: RpcResponse): void {
+  w.variant(variantIndex(RPC_RESPONSE_VARIANTS, res.kind, "RpcResponse"));
+  switch (res.kind) {
+    case "Pong":
+      w.u32(res.value);
+      return;
+    case "Ok":
+      return;
+    case "DeviceInfo":
+      writeDeviceInfo(w, res.info);
+      return;
+    case "Status":
+      writeLiveStatus(w, res.status);
+      return;
+    case "Layer":
+      if (res.keys.length > MAX_KEYS) throw new PostcardError(`layer has ${res.keys.length} keys (max ${MAX_KEYS})`);
+      w.u8(res.layer);
+      w.seq(res.keys, writeAction);
+      return;
+    case "HoldTapProfile":
+      writeHoldTapProfile(w, res.profile);
+      return;
+    case "Combo":
+      writeComboDef(w, res.combo);
+      return;
+    case "PowerPolicy":
+      writePowerPolicy(w, res.policy);
+      return;
+    case "Error":
+      writeUnitEnum(w, RPC_ERRORS, res.error, "RpcError");
+      return;
+    default:
+      unreachable(res);
+  }
+}
+
+export function readRpcResponse(r: R): RpcResponse {
+  const kind = readUnitEnum(r, RPC_RESPONSE_VARIANTS, "RpcResponse");
+  switch (kind) {
+    case "Pong":
+      return { kind, value: r.u32() };
+    case "Ok":
+      return { kind };
+    case "DeviceInfo":
+      return { kind, info: readDeviceInfo(r) };
+    case "Status":
+      return { kind, status: readLiveStatus(r) };
+    case "Layer":
+      return { kind, layer: r.u8(), keys: r.seq(readAction, MAX_KEYS) };
+    case "HoldTapProfile":
+      return { kind, profile: readHoldTapProfile(r) };
+    case "Combo":
+      return { kind, combo: readComboDef(r) };
+    case "PowerPolicy":
+      return { kind, policy: readPowerPolicy(r) };
+    case "Error":
+      return { kind, error: readUnitEnum(r, RPC_ERRORS, "RpcError") };
+    default:
+      return unreachable(kind);
+  }
+}
+
+// ---- Split link PDUs -------------------------------------------------------
+
+export function writeSplitPeripheralEvent(w: W, e: SplitPeripheralEvent): void {
+  w.variant(variantIndex(SPLIT_PERIPHERAL_EVENT_VARIANTS, e.kind, "SplitPeripheralEvent"));
+  switch (e.kind) {
+    case "KeyEvent":
+      w.u8(e.row).u8(e.col).bool(e.pressed);
+      return;
+    case "BatteryLevel":
+      w.u8(e.percent).u16(e.millivolts);
+      return;
+    case "SleepAck":
+      return;
+    case "Pong":
+      w.u16(e.value);
+      return;
+    default:
+      unreachable(e);
+  }
+}
+
+export function readSplitPeripheralEvent(r: R): SplitPeripheralEvent {
+  const kind = readUnitEnum(r, SPLIT_PERIPHERAL_EVENT_VARIANTS, "SplitPeripheralEvent");
+  switch (kind) {
+    case "KeyEvent":
+      return { kind, row: r.u8(), col: r.u8(), pressed: r.bool() };
+    case "BatteryLevel":
+      return { kind, percent: r.u8(), millivolts: r.u16() };
+    case "SleepAck":
+      return { kind };
+    case "Pong":
+      return { kind, value: r.u16() };
+    default:
+      return unreachable(kind);
+  }
+}
+
+export function writeSplitCentralCommand(w: W, c: SplitCentralCommand): void {
+  w.variant(variantIndex(SPLIT_CENTRAL_COMMAND_VARIANTS, c.kind, "SplitCentralCommand"));
+  switch (c.kind) {
+    case "EnterSleep":
+      return;
+    case "SetTxPower":
+      w.i8(c.dbm);
+      return;
+    case "SetDebounce":
+      w.u8(c.press_ms).u8(c.release_ms);
+      return;
+    case "SetBatteryInterval":
+      w.u16(c.seconds);
+      return;
+    case "Ping":
+      w.u16(c.value);
+      return;
+    default:
+      unreachable(c);
+  }
+}
+
+export function readSplitCentralCommand(r: R): SplitCentralCommand {
+  const kind = readUnitEnum(r, SPLIT_CENTRAL_COMMAND_VARIANTS, "SplitCentralCommand");
+  switch (kind) {
+    case "EnterSleep":
+      return { kind };
+    case "SetTxPower":
+      return { kind, dbm: r.i8() };
+    case "SetDebounce":
+      return { kind, press_ms: r.u8(), release_ms: r.u8() };
+    case "SetBatteryInterval":
+      return { kind, seconds: r.u16() };
+    case "Ping":
+      return { kind, value: r.u16() };
+    default:
+      return unreachable(kind);
+  }
+}
+
+// ---- Top-level byte helpers ------------------------------------------------
+
+function encodeWith<T>(write: (w: W, v: T) => void, value: T): Uint8Array {
+  const w = new PostcardWriter();
+  write(w, value);
+  return w.finish();
+}
+
+function decodeWith<T>(read: (r: R) => T, bytes: Uint8Array): T {
+  const r = new PostcardReader(bytes);
+  const v = read(r);
+  r.end();
+  return v;
+}
+
+export const encodeAction = (v: Action) => encodeWith(writeAction, v);
+export const decodeAction = (b: Uint8Array) => decodeWith(readAction, b);
+export const encodeHoldTapProfile = (v: HoldTapProfile) => encodeWith(writeHoldTapProfile, v);
+export const decodeHoldTapProfile = (b: Uint8Array) => decodeWith(readHoldTapProfile, b);
+export const encodeComboDef = (v: ComboDef) => encodeWith(writeComboDef, v);
+export const decodeComboDef = (b: Uint8Array) => decodeWith(readComboDef, b);
+export const encodePowerPolicy = (v: PowerPolicy) => encodeWith(writePowerPolicy, v);
+export const decodePowerPolicy = (b: Uint8Array) => decodeWith(readPowerPolicy, b);
+export const encodeDeviceInfo = (v: DeviceInfo) => encodeWith(writeDeviceInfo, v);
+export const decodeDeviceInfo = (b: Uint8Array) => decodeWith(readDeviceInfo, b);
+export const encodeLiveStatus = (v: LiveStatus) => encodeWith(writeLiveStatus, v);
+export const decodeLiveStatus = (b: Uint8Array) => decodeWith(readLiveStatus, b);
+export const encodeRpcRequest = (v: RpcRequest) => encodeWith(writeRpcRequest, v);
+export const decodeRpcRequest = (b: Uint8Array) => decodeWith(readRpcRequest, b);
+export const encodeRpcResponse = (v: RpcResponse) => encodeWith(writeRpcResponse, v);
+export const decodeRpcResponse = (b: Uint8Array) => decodeWith(readRpcResponse, b);
+export const encodeSplitPeripheralEvent = (v: SplitPeripheralEvent) => encodeWith(writeSplitPeripheralEvent, v);
+export const decodeSplitPeripheralEvent = (b: Uint8Array) => decodeWith(readSplitPeripheralEvent, b);
+export const encodeSplitCentralCommand = (v: SplitCentralCommand) => encodeWith(writeSplitCentralCommand, v);
+export const decodeSplitCentralCommand = (b: Uint8Array) => decodeWith(readSplitCentralCommand, b);

@@ -1,0 +1,213 @@
+# Wren Wire Protocol Specification (v1)
+
+This document is the single source of truth shared between `crates/wren-protocol` (Rust, `no_std`) and `web/src/protocol` (TypeScript). All payloads are encoded using [`postcard`](https://postcard.jamesmunns.com/) (raw 1-byte `u8`/`i8`/`bool`, LEB128 varints for `u16`/`u32`/`u64`, zigzag varints for `i16+`, struct fields in declaration order, enum discriminants as varint `0, 1, 2, ...`).
+
+Note on BLE MTU: Over BLE GATT, firmware negotiates ATT MTU >= 247 so multi-key `RpcResponse::Layer` payloads (up to 423 bytes for a worst-case 42-key Corne layer) fit within `MAX_CHUNKS = 16` and `MAX_RPC_PAYLOAD = 512`. Host-to-keyboard `RpcRequest` messages are at most 29 bytes and fit comfortably even at the 23-byte minimum ATT MTU.
+
+## Constants & Transport Identifiers
+
+| Constant | Value | Notes |
+| --- | --- | --- |
+| `PROTOCOL_VERSION` | `1` (`u16`) | Incremented on breaking schema changes |
+| `MAX_KEYS` | `64` | Corne uses 42 positions (`0..42`) |
+| `MAX_LAYERS` | `8` | Default Corne defines 3 layers (`0..3`) |
+| `MAX_HOLD_TAP_PROFILES` | `8` | Default Corne defines 2 (`0 = hml`, `1 = hmr`) |
+| `MAX_COMBOS` | `16` | Up to 4 trigger keys per combo |
+| `MAX_COMBO_KEYS` | `4` | Fixed max keys per combo |
+| `MAX_BT_PROFILES` | `4` | BLE host profiles `0..4` |
+| `MAX_RPC_PAYLOAD` | `512` bytes | Reassembled `postcard` RPC message limit |
+| `USB_VID` | `0x1209` | pid.codes development VID |
+| `USB_PID` | `0x5752` | `"WR"` Wren PID |
+| `USB_RAW_HID_USAGE_PAGE` | `0xFF60` | WebHID vendor RPC usage page |
+| `USB_RAW_HID_USAGE` | `0x61` | WebHID vendor RPC usage |
+| `USB_RAW_HID_REPORT_SIZE` | `64` bytes | Fixed report size for IN and OUT |
+
+## BLE GATT UUIDs
+
+Custom 128-bit UUID base: `5752454e-XXXX-4000-8000-00805f9b34fb` (`5752454E` = ASCII `"WREN"`).
+
+| Service / Characteristic | UUID | Properties |
+| --- | --- | --- |
+| Wren Config Service | `5752454e-0001-4000-8000-00805f9b34fb` | Primary service (exposed to Host) |
+| Config RPC RX | `5752454e-0002-4000-8000-00805f9b34fb` | Write, Write Without Response (Host -> Keyboard) |
+| Config RPC TX | `5752454e-0003-4000-8000-00805f9b34fb` | Notify (Keyboard -> Host) |
+| Wren Split Service | `5752454e-0100-4000-8000-00805f9b34fb` | Primary service (exposed by Peripheral) |
+| Split Peripheral -> Central | `5752454e-0101-4000-8000-00805f9b34fb` | Notify (key events, battery, sleep ack) |
+| Split Central -> Peripheral | `5752454e-0102-4000-8000-00805f9b34fb` | Write Without Response (sleep cmd, hints) |
+
+## Chunked RPC Transport Framing
+
+Both USB Raw HID (64-byte reports) and BLE GATT Config RX/TX notifications use the exact same 4-byte chunk header so large messages split cleanly across packets:
+
+```text
+Byte 0: msg_id       (u8) - caller correlation ID echoed in response
+Byte 1: seq          (u8) - 0-based chunk index (0..total_chunks - 1)
+Byte 2: total_chunks (u8) - total chunks in this message (1..=16)
+Byte 3: payload_len  (u8) - valid payload bytes in this chunk (0..=mtu-4)
+Byte 4..4+payload_len: slice of postcard-encoded RpcRequest or RpcResponse
+```
+
+For USB Raw HID, each report is padded with `0x00` bytes to exactly 64 bytes (`mtu = 64`, max 60 payload bytes per chunk). For BLE GATT, chunk size is `min(att_mtu - 3, 244)`.
+
+## Core Schema Types (Exact Field & Discriminant Order)
+
+### `KeyCode` (transparent `u16` wrapper)
+Standard USB HID Usage Page `0x07` keyboard usages (`0x0000..=0x00E7`), plus Consumer Page `0x0C` usages encoded with bit 15 set (`0x8000 | usage_id`, e.g., `0x80CD` = Play/Pause, `0x80E9` = Vol Up, `0x80EA` = Vol Down, `0x80E2` = Mute).
+
+### `Modifiers` (`u8` bitmask)
+- Bit 0 (`0x01`): Left Ctrl
+- Bit 1 (`0x02`): Left Shift
+- Bit 2 (`0x04`): Left Alt
+- Bit 3 (`0x08`): Left Gui
+- Bit 4 (`0x10`): Right Ctrl
+- Bit 5 (`0x20`): Right Shift
+- Bit 6 (`0x40`): Right Alt
+- Bit 7 (`0x80`): Right Gui
+
+### `Action` (enum, varint discriminant)
+0. `NoOp` — does nothing
+1. `Transparent` — falls through to lower active layer
+2. `Key { code: KeyCode, mods: Modifiers }` — standard key with optional modifier chord (e.g., `LS(N9)` = `(`)
+3. `MomentaryLayer(u8)` — activates layer while held (`&mo`)
+4. `ToggleLayer(u8)` — toggles layer on press (`&tog`)
+5. `HoldTap { profile_id: u8, hold_code: KeyCode, hold_mods: Modifiers, tap_code: KeyCode, tap_mods: Modifiers }` — references a dynamic `HoldTapProfile` by `profile_id`
+6. `LayerTap { profile_id: u8, layer: u8, tap_code: KeyCode, tap_mods: Modifiers }` — momentary layer on hold, key on tap
+7. `BtSelect(u8)` — switch active BLE host profile (`0..4`)
+8. `BtClear` — clear bond for currently selected BLE host profile
+9. `OutputToggle` — toggle USB vs BLE host output preference
+10. `Bootloader` — reboot into Adafruit UF2 bootloader (GPREGRET = `0x57`)
+11. `SleepNow` — trigger immediate coordinated deep sleep
+
+### `HoldTapFlavor` (enum)
+0. `HoldPreferred`
+1. `Balanced`
+2. `TapPreferred`
+
+### `HoldTapProfile` (struct)
+```text
+id: u8
+flavor: HoldTapFlavor
+tapping_term_ms: u16
+quick_tap_ms: u16
+require_prior_idle_ms: u16
+hold_trigger_on_release: bool
+hold_trigger_mask: u64   // bit i = key position i triggers early hold resolution
+```
+
+### `ComboDef` (struct)
+```text
+id: u8
+enabled: bool
+layer_mask: u8                   // bit L = combo active when layer L is highest active (0xFF = all)
+timeout_ms: u16
+keys: heapless::Vec<u8, 4>       // 2..=4 key positions
+action: Action
+```
+
+### `PowerPolicy` (struct)
+```text
+short_idle_ms: u32               // default 5_000 (5 s)
+deep_idle_ms: u32                // default 60_000 (60 s)
+sleep_timeout_ms: u32            // default 3_600_000 (1 h, 0 = disabled)
+short_idle_subrate: u16          // default 4 (30 ms effective split interval)
+deep_idle_subrate: u16           // default 16 (120 ms effective split interval)
+split_tx_power_dbm: i8           // default -4
+host_tx_power_dbm: i8            // default 0
+battery_report_interval_s: u16   // default 300
+debounce_press_ms: u8            // default 1 (eager press)
+debounce_release_ms: u8          // default 10 (deferred release)
+```
+
+### `PowerState` (enum)
+0. `Active`
+1. `ShortIdle`
+2. `DeepIdle`
+3. `CoordinatedSleep`
+
+### `OutputMode` (enum)
+0. `Auto` (USB when VBUS connected, else BLE)
+1. `Usb`
+2. `Ble`
+
+### `DeviceInfo` (struct)
+```text
+protocol_version: u16
+firmware_major: u8
+firmware_minor: u8
+firmware_patch: u8
+key_count: u8                    // 42 for Corne
+layer_count: u8                  // 8 max
+hold_tap_profile_count: u8       // 8 max
+combo_count: u8                  // 16 max
+has_rc_clock: bool
+```
+
+### `LiveStatus` (struct)
+```text
+power_state: PowerState
+output_mode: OutputMode
+usb_connected: bool
+ble_connected: bool
+active_bt_profile: u8
+split_connected: bool
+active_layer_mask: u8
+central_battery_pct: u8          // 0..=100, 255 = unknown
+peripheral_battery_pct: u8       // 0..=100, 255 = unknown
+split_subrate_factor: u16        // currently active BLE subrate factor
+config_dirty: bool               // true if RAM config has unsaved changes
+```
+
+## RPC Messages
+
+### `RpcRequest` (enum)
+0. `Ping(u32)`
+1. `GetDeviceInfo`
+2. `GetStatus`
+3. `GetLayer { layer: u8 }`
+4. `SetKey { layer: u8, key_index: u8, action: Action }`
+5. `GetHoldTapProfile { id: u8 }`
+6. `SetHoldTapProfile(HoldTapProfile)`
+7. `GetCombo { id: u8 }`
+8. `SetCombo(ComboDef)`
+9. `GetPowerPolicy`
+10. `SetPowerPolicy(PowerPolicy)`
+11. `SaveConfig` — persist active `DynamicConfig` to internal flash
+12. `ResetDefaults` — restore factory Corne defaults (RAM + flash)
+13. `SetOutputMode(OutputMode)`
+14. `EnterBootloader`
+
+### `RpcError` (enum)
+0. `InvalidLayer`
+1. `InvalidKeyIndex`
+2. `InvalidProfileId`
+3. `InvalidComboId`
+4. `InvalidParameter`
+5. `StorageError`
+6. `CodecError`
+7. `Unsupported`
+
+### `RpcResponse` (enum)
+0. `Pong(u32)`
+1. `Ok`
+2. `DeviceInfo(DeviceInfo)`
+3. `Status(LiveStatus)`
+4. `Layer { layer: u8, keys: heapless::Vec<Action, 64> }`
+5. `HoldTapProfile(HoldTapProfile)`
+6. `Combo(ComboDef)`
+7. `PowerPolicy(PowerPolicy)`
+8. `Error(RpcError)`
+
+## Split Link PDUs
+
+### `SplitPeripheralEvent` (Peripheral -> Central, postcard-encoded)
+0. `KeyEvent { row: u8, col: u8, pressed: bool }`
+1. `BatteryLevel { percent: u8, millivolts: u16 }`
+2. `SleepAck`
+3. `Pong(u16)`
+
+### `SplitCentralCommand` (Central -> Peripheral, postcard-encoded)
+0. `EnterSleep`
+1. `SetTxPower(i8)`
+2. `SetDebounce { press_ms: u8, release_ms: u8 }`
+3. `SetBatteryInterval(u16)`
+4. `Ping(u16)`

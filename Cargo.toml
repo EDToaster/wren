@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wren-protocol",
+    "crates/wren-core",
+]
+exclude = [
+    "firmware",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/EDToaster/wren"
+
+[workspace.dependencies]
+heapless = { version = "0.9.4", default-features = false, features = ["serde"] }
+postcard = { version = "1.2.0", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+wren-protocol = { path = "crates/wren-protocol", default-features = false }

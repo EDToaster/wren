@@ -1,0 +1,800 @@
+//! [`KeymapEngine`]: turns debounced key events into HID reports.
+//!
+//! The engine is a deterministic, tickless state machine. The firmware calls
+//! [`KeymapEngine::handle_key_event`] for every debounced press and release
+//! and [`KeymapEngine::tick`] once the time returned by
+//! [`KeymapEngine::next_deadline_ms`] is reached. While that is `None` the
+//! engine needs no timer at all.
+//!
+//! A key event flows through three stages:
+//!
+//! 1. **Combos** hold back presses of keys that could still complete an
+//!    enabled combo, then either emit the combo's action or pass the presses
+//!    on in their original order.
+//! 2. **Hold-taps** hold back every event that follows an undecided hold-tap
+//!    until it resolves as hold or tap, then replay them in order.
+//! 3. **Actions** are looked up on the layer stack and applied: keys and
+//!    modifiers update the [`HidReport`], layer keys change the layer stack,
+//!    system keys queue a [`SystemEvent`].
+//!
+//! Events keep their original timestamp through every stage, so time spent
+//! buffered never distorts a later timing decision.
+//!
+//! # Keys and modifiers
+//!
+//! The [`HidReport`] is always derived from the set of keys currently held,
+//! so nothing can leak:
+//!
+//! - A modifier key, and the modifiers of a hold-tap's hold side, are held
+//!   for as long as that key is.
+//! - The modifier chord of a non-modifier key, such as the shift of
+//!   `LS(N9)`, is only sent while that key is the most recently pressed
+//!   non-modifier key still held. Releasing it, or pressing another key,
+//!   drops the chord.
+//!
+//! # Layers
+//!
+//! Layer 0 is always active. A press takes the action of the highest active
+//! layer that is not [`Action::Transparent`] at that position. The engine
+//! remembers what each press did, so a release always undoes exactly that,
+//! even if the layer stack or the config changed in between.
+//!
+//! # Hold-taps
+//!
+//! [`Action::HoldTap`] and [`Action::LayerTap`] follow the ZMK hold-tap
+//! behavior, using the [`HoldTapProfile`] they reference. In order:
+//!
+//! 1. **`require_prior_idle_ms`**: pressed less than this long after the
+//!    press of a non-modifier key, it is a tap immediately.
+//! 2. **`quick_tap_ms`**: pressed less than this long after the press that
+//!    started its own previous tap, it is a tap immediately and repeats
+//!    while held.
+//! 3. Otherwise it is undecided and later events are held back until:
+//!    - it is released: **tap**;
+//!    - `tapping_term_ms` elapses: **hold**;
+//!    - another key interrupts it: **hold**, depending on the flavor:
+//!      [`HoldPreferred`](HoldTapFlavor::HoldPreferred) on that key's press,
+//!      [`Balanced`](HoldTapFlavor::Balanced) on that key's release,
+//!      [`TapPreferred`](HoldTapFlavor::TapPreferred) never.
+//!
+//! **Bilateral rule.** When `hold_trigger_mask` is not 0, a hold decision
+//! (by interrupt or by `tapping_term_ms`) becomes a **tap** if the *tested
+//! key* is not in the mask, that is, if it is on the same hand. The tested
+//! key is the first other key pressed after the hold-tap, or with
+//! `hold_trigger_on_release` the first such key to be released; an interrupt
+//! then also waits for that release. As long as there is no tested key the
+//! rule does not apply, so one-handed shortcuts remain possible: hold the
+//! key past `tapping_term_ms` and then press the other key, or with
+//! `hold_trigger_on_release` keep both keys down past `tapping_term_ms`.
+//!
+//! While a hold-tap is undecided, the release of a key that was already
+//! down before it passes straight through, unless that key holds a modifier:
+//! then the release keeps its place in the queue so the modifier still
+//! applies to the keys typed before it.
+//!
+//! # Combos
+//!
+//! See [`ComboDef`](wren_protocol::ComboDef). A press of a key that belongs
+//! to an enabled combo for the highest active layer is held back for up to
+//! `timeout_ms`. If every key of the combo is pressed in that window, the
+//! combo's action is pressed in their place; it is released when the first
+//! of its keys is released. Otherwise the held-back presses pass through in
+//! their original order: on timeout, on the release of one of them, on the
+//! release of a key that holds a modifier or a layer (so that they still
+//! take effect under it), or as soon as a key that fits no candidate combo
+//! is pressed.
+
+mod combo;
+mod report;
+
+#[cfg(test)]
+mod tests;
+
+use heapless::Vec;
+use wren_protocol::{
+    Action, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_COMBOS, MAX_KEYS, MAX_LAYERS, Modifiers,
+};
+
+use crate::config::DynamicConfig;
+use combo::ComboState;
+
+pub use report::{
+    BOOT_REPORT_KEYS, EngineOutputs, HidReport, MAX_OUTPUT_REPORTS, MAX_SYSTEM_EVENTS, SystemEvent,
+};
+
+/// Most key events held back behind one undecided hold-tap.
+///
+/// If the buffer fills up, the hold-tap is resolved as a hold so the events
+/// can drain. Sixteen events are eight full key strokes within one tapping
+/// term, which is beyond human typing.
+pub const MAX_CAPTURED_EVENTS: usize = 16;
+
+/// First virtual key position; position `COMBO_POSITION_BASE + id` is the
+/// key "pressed" by combo `id`.
+const COMBO_POSITION_BASE: u8 = MAX_KEYS as u8;
+
+/// Physical positions plus one virtual position per combo.
+const SLOT_COUNT: usize = MAX_KEYS + MAX_COMBOS;
+
+/// Upper bound on timer steps per call; every step makes progress, so this
+/// is only a guard against an endless loop.
+const TIMER_STEP_LIMIT: usize = 64;
+
+const _: () = {
+    // Physical key state is tracked in a `u64`, positions are `u8`.
+    assert!(MAX_KEYS <= u64::BITS as usize);
+    assert!(SLOT_COUNT <= u8::MAX as usize);
+};
+
+/// A press or release travelling through the engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct KeyEvent {
+    /// Physical key position, or a virtual combo position.
+    position: u8,
+    pressed: bool,
+    /// When the key physically changed state.
+    time_ms: u64,
+}
+
+/// What a held position is currently doing, and so what its release undoes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    /// Not pressed, or pressed with nothing to undo.
+    Nothing,
+    /// Holding a key or modifier.
+    Key {
+        code: KeyCode,
+        mods: Modifiers,
+        /// Press sequence number; orders keys in the report.
+        order: u32,
+    },
+    /// Holding a layer active.
+    Layer(u8),
+}
+
+/// The hold side of a hold-tap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HoldBinding {
+    Key { code: KeyCode, mods: Modifiers },
+    Layer(u8),
+}
+
+/// A pressed hold-tap that has not resolved yet.
+#[derive(Clone, Copy, Debug)]
+struct Undecided {
+    position: u8,
+    press_time_ms: u64,
+    /// Profile as it was when the key was pressed.
+    profile: HoldTapProfile,
+    hold: HoldBinding,
+    tap_code: KeyCode,
+    tap_mods: Modifiers,
+    /// Position tested against `hold_trigger_mask`; see the module docs.
+    first_other: Option<u8>,
+}
+
+impl Undecided {
+    fn deadline_ms(&self) -> u64 {
+        self.press_time_ms
+            .saturating_add(u64::from(self.profile.tapping_term_ms))
+    }
+
+    /// Feeds the press or release of another key that was pressed after this
+    /// hold-tap, and returns the decision it causes, if any.
+    fn interrupt(&mut self, event: &KeyEvent) -> Option<Decision> {
+        let profile = &self.profile;
+        let positional = profile.hold_trigger_mask != 0;
+
+        if self.first_other.is_none() && profile.hold_trigger_on_release != event.pressed {
+            self.first_other = Some(event.position);
+        }
+
+        let interrupts = match profile.flavor {
+            // With the positional rule evaluated on release, the position is
+            // only known at the first release, so the decision waits for it.
+            HoldTapFlavor::HoldPreferred => {
+                event.pressed || (positional && profile.hold_trigger_on_release)
+            }
+            HoldTapFlavor::Balanced => !event.pressed,
+            HoldTapFlavor::TapPreferred => false,
+        };
+        if !interrupts {
+            return None;
+        }
+        if !positional {
+            return Some(Decision::Hold);
+        }
+        // With the rule evaluated on release, nothing can be decided before
+        // the first release.
+        self.first_other?;
+        Some(self.positional(Decision::Hold))
+    }
+
+    /// The decision when `tapping_term_ms` runs out.
+    fn timeout(&self) -> Decision {
+        self.positional(Decision::Hold)
+    }
+
+    /// Applies the bilateral rule to a hold decision: a hold becomes a tap
+    /// if the key tested against `hold_trigger_mask` is known and is not in
+    /// the mask.
+    fn positional(&self, decision: Decision) -> Decision {
+        let mask = self.profile.hold_trigger_mask;
+        match self.first_other {
+            Some(position)
+                if mask != 0 && (u32::from(position) >= u64::BITS || mask >> position & 1 == 0) =>
+            {
+                Decision::Tap
+            }
+            _ => decision,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Decision {
+    Tap,
+    Hold,
+}
+
+/// The keymap and behavior state machine. See the [module documentation](self).
+#[derive(Clone, Debug)]
+pub struct KeymapEngine {
+    /// Bit `i` set: physical key `i` is down.
+    down: u64,
+    held: [Held; SLOT_COUNT],
+    /// Layers switched on by [`Action::ToggleLayer`].
+    toggled_layers: u8,
+    /// Active layers: bit 0, toggled layers and held momentary layers.
+    layer_mask: u8,
+    press_order: u32,
+    undecided: Option<Undecided>,
+    /// Events that followed the undecided hold-tap, oldest first.
+    captured: Vec<KeyEvent, MAX_CAPTURED_EVENTS>,
+    /// How many `captured` events the undecided hold-tap has already seen.
+    observed: usize,
+    /// Press time of the last non-modifier key or hold-tap tap.
+    last_tap_ms: Option<u64>,
+    /// Position of the hold-tap whose tap set `last_tap_ms`, if it was one.
+    last_tap_position: Option<u8>,
+    combos: ComboState,
+    /// Last report handed to the firmware.
+    report: HidReport,
+}
+
+impl Default for KeymapEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeymapEngine {
+    /// An engine with no key held and only layer 0 active.
+    pub const fn new() -> Self {
+        Self {
+            down: 0,
+            held: [Held::Nothing; SLOT_COUNT],
+            toggled_layers: 0,
+            layer_mask: 1,
+            press_order: 0,
+            undecided: None,
+            captured: Vec::new(),
+            observed: 0,
+            last_tap_ms: None,
+            last_tap_position: None,
+            combos: ComboState::new(),
+            report: HidReport::EMPTY,
+        }
+    }
+
+    /// Feeds one debounced key event.
+    ///
+    /// `key_index` is the logical key position (see
+    /// [`CorneMatrixMap`](crate::CorneMatrixMap)). Events for positions at or
+    /// above `config.key_count`, a press of a key that is already down and a
+    /// release of a key that is not down are ignored.
+    ///
+    /// Timers that are due at `now_ms` run first, so calling
+    /// [`KeymapEngine::tick`] beforehand is not required.
+    pub fn handle_key_event(
+        &mut self,
+        key_index: u8,
+        pressed: bool,
+        now_ms: u64,
+        config: &DynamicConfig,
+    ) -> EngineOutputs {
+        let mut out = EngineOutputs::new();
+        self.run_timers(now_ms, config, &mut out);
+
+        let known = key_index < config.key_count && usize::from(key_index) < MAX_KEYS;
+        if known && self.is_down(key_index) != pressed {
+            self.down ^= 1 << key_index;
+            if pressed {
+                self.combo_press(key_index, now_ms, config, &mut out);
+            } else {
+                self.combo_release(key_index, now_ms, config, &mut out);
+            }
+            self.run_timers(now_ms, config, &mut out);
+        }
+
+        out.active_layer_mask = self.layer_mask;
+        out
+    }
+
+    /// Runs every timer that is due at `now_ms`: hold-tap tapping terms and
+    /// combo timeouts.
+    ///
+    /// Only needs to be called once [`KeymapEngine::next_deadline_ms`] is
+    /// reached. Calling it early or more often is harmless.
+    pub fn tick(&mut self, now_ms: u64, config: &DynamicConfig) -> EngineOutputs {
+        let mut out = EngineOutputs::new();
+        self.run_timers(now_ms, config, &mut out);
+        out.active_layer_mask = self.layer_mask;
+        out
+    }
+
+    /// When [`KeymapEngine::tick`] must be called next, or `None` if the
+    /// engine is not waiting on a timer.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let hold_tap = self.undecided.as_ref().map(Undecided::deadline_ms);
+        match (hold_tap, self.combos.deadline_ms()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Active layers; bit `L` set means layer `L` is active. Bit 0 is always
+    /// set.
+    pub const fn active_layer_mask(&self) -> u8 {
+        self.layer_mask
+    }
+
+    /// Index of the highest active layer.
+    pub const fn highest_active_layer(&self) -> u8 {
+        // Bit 0 is always set, so `leading_zeros` is at most 7.
+        (u8::BITS - 1 - self.layer_mask.leading_zeros()) as u8
+    }
+
+    /// The report the host currently has: the last one returned in an
+    /// [`EngineOutputs`].
+    pub const fn current_report(&self) -> HidReport {
+        self.report
+    }
+
+    /// Physical keys currently down; bit `i` set means key position `i` is
+    /// down.
+    ///
+    /// When the split link drops, feed a release for every peripheral key in
+    /// this mask so none of them stays stuck.
+    pub const fn pressed_keys(&self) -> u64 {
+        self.down
+    }
+
+    /// `true` if no key is down and nothing is buffered or waiting on a
+    /// timer. Toggled layers may still be active.
+    pub fn is_idle(&self) -> bool {
+        self.down == 0
+            && self.undecided.is_none()
+            && self.captured.is_empty()
+            && self.combos.is_idle()
+            && self.report.is_empty()
+    }
+
+    /// Releases every key and returns to the power-on state, including
+    /// toggled layers. Returns an empty report if the host still had
+    /// something pressed.
+    pub fn reset(&mut self) -> EngineOutputs {
+        let mut out = EngineOutputs::new();
+        let had_keys = !self.report.is_empty();
+        *self = Self::new();
+        if had_keys {
+            out.push_report(HidReport::EMPTY);
+        }
+        out
+    }
+
+    const fn is_down(&self, key_index: u8) -> bool {
+        self.down >> key_index & 1 == 1
+    }
+
+    /// Processes timers due at `now_ms` in deadline order.
+    fn run_timers(&mut self, now_ms: u64, config: &DynamicConfig, out: &mut EngineOutputs) {
+        for _ in 0..TIMER_STEP_LIMIT {
+            let due = |deadline: &u64| *deadline <= now_ms;
+            let hold_tap = self
+                .undecided
+                .as_ref()
+                .map(Undecided::deadline_ms)
+                .filter(due);
+            let combo = self.combos.deadline_ms().filter(due);
+            match (hold_tap, combo) {
+                (None, None) => return,
+                (Some(hold_tap), Some(combo)) if hold_tap < combo => {
+                    self.decide_timeout(config, out);
+                }
+                (_, Some(_)) => self.combo_timeout(now_ms, config, out),
+                (Some(_), None) => self.decide_timeout(config, out),
+            }
+        }
+    }
+
+    /// Entry of the hold-tap stage: queues `event` behind the undecided
+    /// hold-tap, or applies it right away if there is none.
+    fn feed(&mut self, event: KeyEvent, config: &DynamicConfig, out: &mut EngineOutputs) {
+        if self.captured.is_full() {
+            // Draining always frees at least one slot: `captured` is only
+            // non-empty behind an undecided hold-tap, and resolving it
+            // applies at least the oldest captured event.
+            self.decide(Decision::Hold, config, out);
+        }
+        if self.captured.push(event).is_ok() {
+            self.pump(config, out);
+        }
+    }
+
+    /// Advances the hold-tap stage as far as it can go: shows new captured
+    /// events to the undecided hold-tap, and applies captured events in
+    /// order whenever no hold-tap is undecided.
+    fn pump(&mut self, config: &DynamicConfig, out: &mut EngineOutputs) {
+        loop {
+            let undecided = self.undecided.as_ref().map(|hold_tap| {
+                (
+                    hold_tap.position,
+                    hold_tap.deadline_ms(),
+                    hold_tap.timeout(),
+                )
+            });
+            let Some((hold_tap_position, deadline_ms, timeout)) = undecided else {
+                if self.captured.is_empty() {
+                    return;
+                }
+                let event = self.captured.remove(0);
+                self.dispatch(event, config, out);
+                continue;
+            };
+            let Some(event) = self.captured.get(self.observed).copied() else {
+                return;
+            };
+
+            if event.time_ms >= deadline_ms {
+                // The tapping term ran out before this event happened.
+                self.resolve(timeout, out);
+            } else if event.position == hold_tap_position {
+                // Its own release. The release stays queued behind the keys
+                // typed before it.
+                self.resolve(Decision::Tap, out);
+            } else if !event.pressed && !self.pressed_after_hold_tap(event.position) {
+                // Release of a key that was down before the hold-tap.
+                if self.holds_modifier(event.position) {
+                    self.observed += 1;
+                } else {
+                    self.captured.remove(self.observed);
+                    self.dispatch(event, config, out);
+                }
+            } else {
+                self.observed += 1;
+                let decision = self
+                    .undecided
+                    .as_mut()
+                    .and_then(|hold_tap| hold_tap.interrupt(&event));
+                if let Some(decision) = decision {
+                    self.resolve(decision, out);
+                }
+            }
+        }
+    }
+
+    /// `true` if the press of `position` is queued among the events the
+    /// undecided hold-tap has already seen.
+    fn pressed_after_hold_tap(&self, position: u8) -> bool {
+        self.captured
+            .iter()
+            .take(self.observed)
+            .any(|event| event.pressed && event.position == position)
+    }
+
+    /// `true` if `position` is holding a modifier: a modifier key, or a
+    /// chord of modifiers without a key.
+    fn holds_modifier(&self, position: u8) -> bool {
+        match self.held.get(usize::from(position)) {
+            Some(Held::Key { code, mods, .. }) => {
+                code.is_modifier() || (code.is_none() && !mods.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// `true` if `position` is holding a modifier or a layer, so releasing
+    /// it changes what later key presses do.
+    fn shapes_later_keys(&self, position: u8) -> bool {
+        self.holds_modifier(position)
+            || matches!(self.held.get(usize::from(position)), Some(Held::Layer(_)))
+    }
+
+    /// Resolves the undecided hold-tap because its tapping term ran out.
+    fn decide_timeout(&mut self, config: &DynamicConfig, out: &mut EngineOutputs) {
+        if let Some(decision) = self.undecided.as_ref().map(Undecided::timeout) {
+            self.decide(decision, config, out);
+        }
+    }
+
+    /// Resolves the undecided hold-tap and replays what it held back.
+    fn decide(&mut self, decision: Decision, config: &DynamicConfig, out: &mut EngineOutputs) {
+        self.resolve(decision, out);
+        self.pump(config, out);
+    }
+
+    /// Resolves the undecided hold-tap and presses its hold or tap side. The
+    /// caller is responsible for running [`KeymapEngine::pump`] afterwards.
+    fn resolve(&mut self, decision: Decision, out: &mut EngineOutputs) {
+        let Some(hold_tap) = self.undecided.take() else {
+            return;
+        };
+        self.observed = 0;
+        let (position, time_ms) = (hold_tap.position, hold_tap.press_time_ms);
+        match (decision, hold_tap.hold) {
+            (Decision::Tap, _) => {
+                self.press_tap(position, hold_tap.tap_code, hold_tap.tap_mods, time_ms, out);
+            }
+            (Decision::Hold, HoldBinding::Key { code, mods }) => {
+                self.press_key(position, code, mods, time_ms, out);
+            }
+            (Decision::Hold, HoldBinding::Layer(layer)) => self.press_layer(position, layer),
+        }
+    }
+
+    /// Applies one event to the action stage.
+    fn dispatch(&mut self, event: KeyEvent, config: &DynamicConfig, out: &mut EngineOutputs) {
+        let KeyEvent {
+            position,
+            pressed,
+            time_ms,
+        } = event;
+        if !pressed {
+            self.release(position, out);
+            return;
+        }
+        match self.resolve_action(position, config) {
+            Action::NoOp | Action::Transparent => {}
+            Action::Key { code, mods } => self.press_key(position, code, mods, time_ms, out),
+            Action::MomentaryLayer(layer) => self.press_layer(position, layer),
+            Action::ToggleLayer(layer) => self.toggle_layer(layer),
+            Action::HoldTap {
+                profile_id,
+                hold_code,
+                hold_mods,
+                tap_code,
+                tap_mods,
+            } => {
+                let hold = HoldBinding::Key {
+                    code: hold_code,
+                    mods: hold_mods,
+                };
+                let profile = config.hold_tap_profiles.get(usize::from(profile_id));
+                self.press_hold_tap(event, profile, hold, tap_code, tap_mods, out);
+            }
+            Action::LayerTap {
+                profile_id,
+                layer,
+                tap_code,
+                tap_mods,
+            } => {
+                let hold = HoldBinding::Layer(layer);
+                let profile = config.hold_tap_profiles.get(usize::from(profile_id));
+                self.press_hold_tap(event, profile, hold, tap_code, tap_mods, out);
+            }
+            Action::BtSelect(profile) => out.push_system_event(SystemEvent::BtSelect(profile)),
+            Action::BtClear => out.push_system_event(SystemEvent::BtClear),
+            Action::OutputToggle => out.push_system_event(SystemEvent::OutputToggle),
+            Action::Bootloader => out.push_system_event(SystemEvent::Bootloader),
+            Action::SleepNow => out.push_system_event(SystemEvent::SleepNow),
+        }
+    }
+
+    /// The action a press of `position` performs right now.
+    fn resolve_action(&self, position: u8, config: &DynamicConfig) -> Action {
+        if position >= COMBO_POSITION_BASE {
+            let id = usize::from(position - COMBO_POSITION_BASE);
+            return config
+                .combos
+                .get(id)
+                .map_or(Action::NoOp, |combo| combo.action);
+        }
+        (0..MAX_LAYERS)
+            .rev()
+            .filter(|layer| self.layer_mask >> layer & 1 == 1)
+            .map(|layer| config.layers[layer][usize::from(position)])
+            .find(|action| *action != Action::Transparent)
+            .unwrap_or(Action::NoOp)
+    }
+
+    /// Starts a hold-tap: resolves it as a tap at once if `quick_tap_ms` or
+    /// `require_prior_idle_ms` applies, otherwise leaves it undecided.
+    fn press_hold_tap(
+        &mut self,
+        event: KeyEvent,
+        profile: Option<&HoldTapProfile>,
+        hold: HoldBinding,
+        tap_code: KeyCode,
+        tap_mods: Modifiers,
+        out: &mut EngineOutputs,
+    ) {
+        let KeyEvent {
+            position, time_ms, ..
+        } = event;
+        // A hold-tap that references a profile that does not exist can only
+        // tap.
+        let Some(profile) = profile else {
+            self.press_tap(position, tap_code, tap_mods, time_ms, out);
+            return;
+        };
+
+        let pressed_within = |window_ms: u16| {
+            window_ms > 0
+                && self
+                    .last_tap_ms
+                    .is_some_and(|last| last.saturating_add(u64::from(window_ms)) > time_ms)
+        };
+        let prior_idle_violated = pressed_within(profile.require_prior_idle_ms);
+        let quick_tap =
+            self.last_tap_position == Some(position) && pressed_within(profile.quick_tap_ms);
+
+        if prior_idle_violated || quick_tap {
+            self.press_tap(position, tap_code, tap_mods, time_ms, out);
+        } else {
+            self.undecided = Some(Undecided {
+                position,
+                press_time_ms: time_ms,
+                profile: *profile,
+                hold,
+                tap_code,
+                tap_mods,
+                first_other: None,
+            });
+            self.observed = 0;
+        }
+    }
+
+    /// Presses the tap side of the hold-tap at `position` and remembers it
+    /// for `quick_tap_ms`.
+    fn press_tap(
+        &mut self,
+        position: u8,
+        code: KeyCode,
+        mods: Modifiers,
+        time_ms: u64,
+        out: &mut EngineOutputs,
+    ) {
+        self.last_tap_ms = Some(time_ms);
+        self.press_key(position, code, mods, time_ms, out);
+        self.last_tap_position = Some(position);
+    }
+
+    fn press_key(
+        &mut self,
+        position: u8,
+        code: KeyCode,
+        mods: Modifiers,
+        time_ms: u64,
+        out: &mut EngineOutputs,
+    ) {
+        if !code.is_none() && !code.is_modifier() && self.last_tap_ms.is_none_or(|t| time_ms > t) {
+            self.last_tap_ms = Some(time_ms);
+            self.last_tap_position = None;
+        }
+        self.press_order = self.press_order.wrapping_add(1);
+        if let Some(slot) = self.held.get_mut(usize::from(position)) {
+            *slot = Held::Key {
+                code,
+                mods,
+                order: self.press_order,
+            };
+        }
+        self.emit_report(out);
+    }
+
+    fn press_layer(&mut self, position: u8, layer: u8) {
+        if usize::from(layer) >= MAX_LAYERS {
+            return;
+        }
+        if let Some(slot) = self.held.get_mut(usize::from(position)) {
+            *slot = Held::Layer(layer);
+        }
+        self.update_layers();
+    }
+
+    fn toggle_layer(&mut self, layer: u8) {
+        // Layer 0 is the base layer and cannot be switched off.
+        if layer != 0 && usize::from(layer) < MAX_LAYERS {
+            self.toggled_layers ^= 1 << layer;
+            self.update_layers();
+        }
+    }
+
+    /// Undoes whatever the press of `position` did.
+    fn release(&mut self, position: u8, out: &mut EngineOutputs) {
+        let Some(slot) = self.held.get_mut(usize::from(position)) else {
+            return;
+        };
+        match core::mem::replace(slot, Held::Nothing) {
+            Held::Nothing => {}
+            Held::Key { .. } => self.emit_report(out),
+            Held::Layer(_) => self.update_layers(),
+        }
+    }
+
+    fn update_layers(&mut self) {
+        self.layer_mask = self
+            .held
+            .iter()
+            .fold(1 | self.toggled_layers, |mask, held| match held {
+                Held::Layer(layer) => mask | 1 << layer,
+                _ => mask,
+            });
+    }
+
+    /// Queues the current report if it differs from the last one sent.
+    fn emit_report(&mut self, out: &mut EngineOutputs) {
+        let report = self.build_report();
+        if report != self.report {
+            self.report = report;
+            out.push_report(report);
+        }
+    }
+
+    /// Derives the report from the keys currently held.
+    fn build_report(&self) -> HidReport {
+        let mut modifiers = Modifiers::NONE;
+        // Usages of the oldest held keys, sorted by press order.
+        let mut keys: Vec<(u32, u8), BOOT_REPORT_KEYS> = Vec::new();
+        // Chord of the most recently pressed non-modifier key.
+        let mut chord: Option<(u32, Modifiers)> = None;
+        let mut consumer: Option<(u32, u16)> = None;
+        let newer = |order: u32, than: Option<u32>| than.is_none_or(|than| order > than);
+
+        for held in &self.held {
+            let Held::Key { code, mods, order } = *held else {
+                continue;
+            };
+            if let Some(mask) = code.modifier_mask() {
+                modifiers |= mask | mods;
+            } else if let Some(usage) = code.consumer_usage() {
+                if newer(order, consumer.map(|(order, _)| order)) {
+                    consumer = Some((order, usage));
+                }
+            } else if let Some(usage) = code.hid_usage() {
+                if newer(order, chord.map(|(order, _)| order)) {
+                    chord = Some((order, mods));
+                }
+                if keys.iter().any(|(_, held_usage)| *held_usage == usage) {
+                    continue;
+                }
+                let at = keys.partition_point(|(held_order, _)| *held_order < order);
+                if keys.is_full() {
+                    if at == keys.len() {
+                        continue;
+                    }
+                    keys.pop();
+                }
+                // Cannot fail: a slot was just freed if the list was full.
+                let _ = keys.insert(at, (order, usage));
+            } else {
+                // `KeyCode::NONE` with modifiers is a pure modifier chord.
+                modifiers |= mods;
+            }
+        }
+        if let Some((_, mods)) = chord {
+            modifiers |= mods;
+        }
+
+        let mut report = HidReport {
+            modifiers: modifiers.bits(),
+            consumer_usage: consumer.map_or(0, |(_, usage)| usage),
+            ..HidReport::EMPTY
+        };
+        for (slot, (_, usage)) in report.keys.iter_mut().zip(&keys) {
+            *slot = *usage;
+        }
+        report
+    }
+}

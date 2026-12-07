@@ -1,0 +1,50 @@
+[package]
+name = "wren-firmware"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+rc-clock = []
+dongle = []
+left-satellite = []
+split-recovery = []
+
+# Never built or distributed as an ordinary keyboard image.
+[[bin]]
+name = "forget_split_bonds"
+path = "src/bin/forget_split_bonds.rs"
+required-features = ["split-recovery"]
+
+[dependencies]
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
+embassy-time = "0.5.1"
+embassy-sync = "0.8.0"
+embassy-futures = "0.1.2"
+embassy-nrf = { version = "0.11.0", features = ["nrf52840", "rt", "gpiote", "time-driver-rtc1", "time", "unstable-pac"] }
+embassy-usb = { version = "0.6.0", features = ["usbd-hid", "max-interface-count-4", "max-handler-count-4"] }
+usbd-hid = "0.10.2"
+nrf-mpsl = { version = "0.4.0", features = ["nrf52840", "critical-section-impl"] }
+nrf-sdc = { version = "0.4.0", features = ["nrf52840", "central", "peripheral", "multirole"] }
+# nrf-sdc does not implement the optional raw remote-parameter-request reply
+# commands; leave that event mask disabled and use normal LL/L2CAP updates.
+trouble-host = { version = "0.8.0", default-features = false, features = ["default", "central", "peripheral", "scan", "gatt", "derive", "security", "security-p256-cortex-m4", "serde", "subrating", "default-packet-pool-mtu-251", "default-packet-pool-size-16", "gatt-client-notification-queue-size-16"] }
+bt-hci = "0.10"
+sequential-storage = { version = "8.0.2", default-features = false, features = ["postcard", "heapless-09"] }
+embedded-storage-async = "0.4.1"
+cortex-m = "0.7.10"
+cortex-m-rt = { version = "0.7.7", features = ["set-vtor", "set-sp"] }
+panic-halt = "1.0.0"
+static_cell = "2.1.1"
+heapless = { version = "0.9.4", default-features = false, features = ["serde"] }
+postcard = { version = "1.2.0", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+wren-protocol = { path = "../crates/wren-protocol", default-features = false }
+wren-core = { path = "../crates/wren-core", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = 2

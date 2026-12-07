@@ -1,0 +1,75 @@
+# Wren System Architecture
+
+Wren is a greenfield, battery-first wireless split keyboard firmware written in Rust on Embassy, paired with a WebHID/WebBluetooth configurator.
+
+## Design Pillars
+
+1. **Zero-polling idle execution:** Every firmware task suspends on hardware interrupts or long one-shot deadlines so `embassy-executor` drops the nRF52840 into `WFE` (System ON sleep) automatically, and enters System OFF with GPIO `SENSE` wake on deep sleep.
+2. **Adaptive radio power management:** Tiered BLE 5.3 Connection Subrating on the split link, forced 2M PHY on split, per-link TX power control, bounded exponential scan/advertising backoff, and coordinated sleep between central and peripheral halves.
+3. **First-class dynamic behaviors and power policy:** Keymaps, layers, named bilateral hold-tap profiles, combos, and power parameters are mutable at runtime over USB Raw HID and BLE GATT, persisted atomically to internal flash via `sequential-storage`.
+4. **Dongleless-first, dongle-ready topology:** The central engine consumes key events from any number of local/remote matrix sources and outputs HID reports to an abstracted host transport (`Usb`, `Ble`, or auto-switched by VBUS), so a dedicated USB dongle compiles from the same central core with 0 local rows and 2 remote halves.
+
+## Crate and Module Architecture
+
+```text
++---------------------------------------------------------------+
+|  web/ (Vite + React + TS)                                     |
+|  WebHID (64B Raw HID) | WebBluetooth (GATT RPC) | Mock        |
++-------------------------------+-------------------------------+
+                                | Chunked postcard RPC
++-------------------------------v-------------------------------+
+|  crates/wren-protocol (no_std)                                |
+|  KeyCode, Action, HoldTapProfile, ComboDef, PowerPolicy,      |
+|  SplitMessage, RpcRequest/RpcResponse, FrameCodec, UUIDs      |
++---------------+-------------------------------+---------------+
+                |                               |
++---------------v---------------+   +-----------v---------------+
+|  crates/wren-core (no_std)    |   |  firmware/ (Embassy nRF)  |
+|  - DynamicConfig (mutable)    |   |  - corne_left (central)   |
+|  - KeymapEngine (bilateral    |   |  - corne_right (periph)   |
+|    hold-tap, layers, combos)  |   |  - async_matrix (GPIOTE)  |
+|  - Debouncer (eager/deferred) |   |  - embassy-usb (HID+RPC)  |
+|  - PowerManager state machine |   |  - nrf-sdc + trouble-host |
+|  - Default Corne 42-key map   |   |  - sequential-storage     |
++-------------------------------+   +---------------------------+
+```
+
+## Power Management State Machine
+
+`wren_core::power::PowerManager` is pure `no_std` state logic driven by activity timestamps and link events, outputting concrete `PowerCommand` actions executed by the firmware radio and MCU layers:
+
+| State | Entry condition | Split link | Host link | MCU |
+| --- | --- | --- | --- | --- |
+| `Active` | Any local or remote key event | 7.5 ms, subrate 1, 2M PHY | 7.5 ms (host negotiated), latency 30 | System ON (`WFE` between interrupts) |
+| `ShortIdle` | No key events for `short_idle_ms` (default 5 s) | Subrate `short_idle_subrate` (default 4 = 30 ms) | Peripheral latency active (0 ms wake penalty) | System ON (`WFE`) |
+| `DeepIdle` | No key events for `deep_idle_ms` (default 60 s) | Subrate `deep_idle_subrate` (default 16 = 120 ms) | Peripheral latency active | System ON (`WFE`) |
+| `CoordinatedSleep` | No key events for `sleep_timeout_ms` (default 3,600,000 ms = 1 h) | Central sends `SplitCommand::EnterSleep`, waits for ack/timeout, disconnects | Disconnects cleanly | GPIO `SENSE` armed on rows, enters System OFF |
+
+### Bounded Scan and Advertising Backoff
+
+- When the peripheral half is powered off or out of range, the central scans in bounded bursts (e.g., 20% duty for 30 s, then 5% duty for 5 min, then stops scanning until a local keypress wakes it) rather than scanning continuously at 50% duty.
+- Similarly, unconnected BLE advertising steps down from fast (100 ms) to slow (1,000 ms) and halts before deep sleep.
+
+### Per-Link TX Power
+
+- Split link (30 cm separation): default `-4 dBm` (configurable via `PowerPolicy::split_tx_power_dbm`, ~3.4 mA TX on nRF52840).
+- Host link (desk range): default `0 dBm` (configurable via `PowerPolicy::host_tx_power_dbm`, ~6.4 mA TX vs 16.4 mA at +8 dBm).
+
+## Hardware Map: Corne (6-Column, 42-Key) on `nice!nano v2`
+
+### Flash Memory Map (Adafruit nRF52 UF2 Bootloader Compatible)
+
+| Region | Address Range | Size | Purpose |
+| --- | --- | --- | --- |
+| MBR + legacy S140 slot | `0x00000000..0x00026000` | 152 KB | Untouched by UF2; allows drop-in flashing without SWD |
+| Application FLASH | `0x00026000..0x000EC000` | 792 KB | Wren firmware binary (`corne_left` or `corne_right`) |
+| Persistent storage | `0x000EC000..0x000F4000` | 32 KB (8 pages) | `sequential-storage` map for BLE bonds + dynamic config |
+| Adafruit UF2 Bootloader | `0x000F4000..0x00100000` | 48 KB | Double-tap reset USB MSC UF2 bootloader |
+
+### GPIO Matrix (`col2row`, 4 Rows x 6 Columns per Half)
+
+- **Rows (both halves, input pull-down, active-high):** Row 0 = `P0.22` (D4), Row 1 = `P0.24` (D5), Row 2 = `P1.00` (D6), Row 3 = `P0.11` (D7).
+- **Left columns (`0..5`, push-pull output, active-high):** `P0.31` (D21), `P0.29` (D20), `P0.02` (D19), `P1.15` (D18), `P1.13` (D15), `P1.11` (D14).
+- **Right columns (`0..5` -> logical `6..11`, mirrored order):** `P1.11` (D14), `P1.13` (D15), `P1.15` (D18), `P0.02` (D19), `P0.29` (D20), `P0.31` (D21).
+- **Power & housekeeping pins:** `P0.13` (`EXT_POWER`) driven LOW (no OLED/nice!view/RGB on Corne); `P0.15` blue LED kept OFF by default; battery voltage sampled via internal SAADC `VDDH/5` channel at `battery_report_interval_s` (default 300 s).
+- **Clock source:** Default build uses external 32.768 kHz XTAL (`±20 ppm`). Enabling `--features rc-clock` switches both `embassy-nrf` and `nrf-mpsl` to the internal LFRC (`rc_ctiv: 16`, `rc_temp_ctiv: 2`, `±500 ppm`) for nice!nano clones with faulty external crystals.

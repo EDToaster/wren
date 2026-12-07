@@ -1,0 +1,356 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  CORNE_LAYER_NAMES,
+  HML_PROFILE_ID,
+  HMR_PROFILE_ID,
+  type Action,
+  type ComboDef,
+  type DeviceInfo,
+  type HoldTapProfile,
+  type LiveStatus,
+  type OutputMode,
+  type PowerPolicy,
+} from "../protocol";
+import {
+  MockWrenTransport,
+  RpcRemoteError,
+  WebBleTransport,
+  WebHidTransport,
+  WrenClient,
+  type ConnectionInfo,
+  type TrafficEvent,
+  type TransportKind,
+  type WrenTransport,
+} from "../transport";
+
+export type Phase = "idle" | "connecting" | "loading" | "ready";
+
+export interface Toast {
+  id: number;
+  tone: "info" | "success" | "error";
+  text: string;
+}
+
+export interface DeviceConfig {
+  info: DeviceInfo;
+  layers: Action[][];
+  profiles: HoldTapProfile[];
+  combos: ComboDef[];
+  power: PowerPolicy;
+}
+
+export interface DeviceState {
+  phase: Phase;
+  progress: number;
+  connection: ConnectionInfo | null;
+  config: DeviceConfig | null;
+  status: LiveStatus | null;
+  traffic: TrafficEvent[];
+  toasts: Toast[];
+  busy: boolean;
+  layerNames: string[];
+  profileNames: string[];
+  connect(kind: TransportKind): Promise<void>;
+  disconnect(): Promise<void>;
+  setKey(layer: number, index: number, action: Action): Promise<boolean>;
+  setProfile(p: HoldTapProfile): Promise<boolean>;
+  setCombo(c: ComboDef): Promise<boolean>;
+  setPower(p: PowerPolicy): Promise<boolean>;
+  setOutputMode(m: OutputMode): Promise<void>;
+  save(): Promise<void>;
+  resetDefaults(): Promise<void>;
+  enterBootloader(): Promise<void>;
+  refresh(): Promise<void>;
+  dismissToast(id: number): void;
+  clearTraffic(): void;
+}
+
+const Ctx = createContext<DeviceState | null>(null);
+
+export function useDevice(): DeviceState {
+  const v = useContext(Ctx);
+  if (!v) throw new Error("useDevice outside DeviceProvider");
+  return v;
+}
+
+const STATUS_POLL_MS = 1_500;
+
+function makeTransport(kind: TransportKind): WrenTransport {
+  switch (kind) {
+    case "usb":
+      return new WebHidTransport();
+    case "ble":
+      return new WebBleTransport();
+    case "mock":
+      return new MockWrenTransport({ latencyMs: 6 });
+  }
+}
+
+function errorText(e: unknown): string {
+  if (e instanceof RpcRemoteError) return `Keyboard rejected ${e.request}: ${e.error}`;
+  if (e instanceof DOMException && e.name === "NotFoundError") return "No device selected.";
+  if (e instanceof Error) return e.message;
+  return String(e);
+}
+
+async function loadConfig(client: WrenClient, onProgress: (p: number) => void): Promise<DeviceConfig> {
+  const info = await client.deviceInfo();
+  const total = info.layer_count + info.hold_tap_profile_count + info.combo_count + 1;
+  let done = 0;
+  const tick = () => onProgress(++done / total);
+  const layers: Action[][] = [];
+  for (let l = 0; l < info.layer_count; l++) {
+    layers.push(await client.layer(l));
+    tick();
+  }
+  const profiles: HoldTapProfile[] = [];
+  for (let i = 0; i < info.hold_tap_profile_count; i++) {
+    profiles.push(await client.holdTapProfile(i));
+    tick();
+  }
+  const combos: ComboDef[] = [];
+  for (let i = 0; i < info.combo_count; i++) {
+    combos.push(await client.combo(i));
+    tick();
+  }
+  const power = await client.powerPolicy();
+  tick();
+  return { info, layers, profiles, combos, power };
+}
+
+export function DeviceProvider({ children }: { children: ReactNode }) {
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [progress, setProgress] = useState(0);
+  const [connection, setConnection] = useState<ConnectionInfo | null>(null);
+  const [config, setConfig] = useState<DeviceConfig | null>(null);
+  const [status, setStatus] = useState<LiveStatus | null>(null);
+  const [traffic, setTraffic] = useState<TrafficEvent[]>([]);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [busy, setBusy] = useState(false);
+  const clientRef = useRef<WrenClient | null>(null);
+  const unsubs = useRef<(() => void)[]>([]);
+  const toastId = useRef(0);
+
+  const toast = useCallback((tone: Toast["tone"], text: string) => {
+    const id = ++toastId.current;
+    setToasts((t) => [...t.slice(-3), { id, tone, text }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), tone === "error" ? 6_000 : 3_000);
+  }, []);
+
+  const reset = useCallback(() => {
+    for (const u of unsubs.current) u();
+    unsubs.current = [];
+    clientRef.current = null;
+    setPhase("idle");
+    setConnection(null);
+    setConfig(null);
+    setStatus(null);
+    setProgress(0);
+  }, []);
+
+  const refreshStatus = useCallback(async () => {
+    const c = clientRef.current;
+    if (!c) return;
+    try {
+      setStatus(await c.status());
+    } catch {
+      /* transient — next poll retries */
+    }
+  }, []);
+
+  const connect = useCallback(
+    async (kind: TransportKind) => {
+      if (clientRef.current) await clientRef.current.transport.disconnect().catch(() => undefined);
+      reset();
+      const transport = makeTransport(kind);
+      setPhase("connecting");
+      try {
+        const info = await transport.connect();
+        const client = new WrenClient(transport);
+        clientRef.current = client;
+        unsubs.current.push(
+          transport.onTraffic((e) => setTraffic((t) => [...t.slice(-199), e])),
+          transport.onDisconnect((reason) => {
+            toast("error", reason);
+            reset();
+          }),
+        );
+        setConnection(info);
+        setPhase("loading");
+        const cfg = await loadConfig(client, setProgress);
+        setConfig(cfg);
+        setStatus(await client.status());
+        setPhase("ready");
+        toast("success", `Connected to ${info.name}`);
+      } catch (e) {
+        await transport.disconnect().catch(() => undefined);
+        reset();
+        toast("error", errorText(e));
+      }
+    },
+    [reset, toast],
+  );
+
+  const disconnect = useCallback(async () => {
+    const c = clientRef.current;
+    reset();
+    await c?.transport.disconnect().catch(() => undefined);
+  }, [reset]);
+
+  useEffect(() => {
+    if (phase !== "ready") return;
+    const id = setInterval(refreshStatus, STATUS_POLL_MS);
+    return () => clearInterval(id);
+  }, [phase, refreshStatus]);
+
+  /** Runs an RPC mutation with error reporting; returns success. */
+  const mutate = useCallback(
+    async (fn: (c: WrenClient) => Promise<void>, onOk?: () => void): Promise<boolean> => {
+      const c = clientRef.current;
+      if (!c) return false;
+      try {
+        await fn(c);
+        onOk?.();
+        void refreshStatus();
+        return true;
+      } catch (e) {
+        toast("error", errorText(e));
+        return false;
+      }
+    },
+    [refreshStatus, toast],
+  );
+
+  const setKey = useCallback(
+    (layer: number, index: number, action: Action) =>
+      mutate(
+        (c) => c.setKey(layer, index, action),
+        () =>
+          setConfig((cfg) => {
+            if (!cfg) return cfg;
+            const layers = cfg.layers.map((l, i) => (i === layer ? l.map((a, j) => (j === index ? action : a)) : l));
+            return { ...cfg, layers };
+          }),
+      ),
+    [mutate],
+  );
+
+  const setProfile = useCallback(
+    (p: HoldTapProfile) =>
+      mutate(
+        (c) => c.setHoldTapProfile(p),
+        () => setConfig((cfg) => cfg && { ...cfg, profiles: cfg.profiles.map((x) => (x.id === p.id ? p : x)) }),
+      ),
+    [mutate],
+  );
+
+  const setCombo = useCallback(
+    (combo: ComboDef) =>
+      mutate(
+        (c) => c.setCombo(combo),
+        () => setConfig((cfg) => cfg && { ...cfg, combos: cfg.combos.map((x) => (x.id === combo.id ? combo : x)) }),
+      ),
+    [mutate],
+  );
+
+  const setPower = useCallback(
+    (p: PowerPolicy) => mutate((c) => c.setPowerPolicy(p), () => setConfig((cfg) => cfg && { ...cfg, power: p })),
+    [mutate],
+  );
+
+  const setOutputMode = useCallback(
+    async (m: OutputMode) => {
+      await mutate((c) => c.setOutputMode(m));
+    },
+    [mutate],
+  );
+
+  const withBusy = useCallback(async (fn: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await fn();
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const save = useCallback(
+    () =>
+      withBusy(async () => {
+        if (await mutate((c) => c.saveConfig())) toast("success", "Configuration saved to flash");
+      }),
+    [mutate, toast, withBusy],
+  );
+
+  const refresh = useCallback(
+    () =>
+      withBusy(async () => {
+        const c = clientRef.current;
+        if (!c) return;
+        try {
+          setConfig(await loadConfig(c, () => undefined));
+          setStatus(await c.status());
+        } catch (e) {
+          toast("error", errorText(e));
+        }
+      }),
+    [toast, withBusy],
+  );
+
+  const resetDefaults = useCallback(
+    () =>
+      withBusy(async () => {
+        const c = clientRef.current;
+        if (!c) return;
+        if (await mutate((cl) => cl.resetDefaults())) {
+          setConfig(await loadConfig(c, () => undefined));
+          toast("success", "Factory Corne defaults restored");
+        }
+      }),
+    [mutate, toast, withBusy],
+  );
+
+  const enterBootloader = useCallback(async () => {
+    await mutate((c) => c.enterBootloader());
+  }, [mutate]);
+
+  const layerNames = useMemo(
+    () => Array.from({ length: config?.info.layer_count ?? 3 }, (_, i) => CORNE_LAYER_NAMES[i] ?? `Layer ${i}`),
+    [config?.info.layer_count],
+  );
+  const profileNames = useMemo(
+    () =>
+      Array.from({ length: config?.info.hold_tap_profile_count ?? 2 }, (_, i) =>
+        i === HML_PROFILE_ID ? "hml" : i === HMR_PROFILE_ID ? "hmr" : `ht${i}`,
+      ),
+    [config?.info.hold_tap_profile_count],
+  );
+
+  const value: DeviceState = {
+    phase,
+    progress,
+    connection,
+    config,
+    status,
+    traffic,
+    toasts,
+    busy,
+    layerNames,
+    profileNames,
+    connect,
+    disconnect,
+    setKey,
+    setProfile,
+    setCombo,
+    setPower,
+    setOutputMode,
+    save,
+    resetDefaults,
+    enterBootloader,
+    refresh,
+    dismissToast: (id) => setToasts((t) => t.filter((x) => x.id !== id)),
+    clearTraffic: () => setTraffic([]),
+  };
+
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}
