@@ -11,6 +11,11 @@ npm run dev     # http://localhost:5173
 
 WebHID and Web Bluetooth require Chrome or Edge on a secure origin (https or localhost).
 
+## Deployment
+
+`.github/workflows/deploy-pages.yml` builds, tests, and deploys `web/` to GitHub Pages (https://edtoaster.github.io/wren/) on pushes to `main` that touch `web/`, or on manual dispatch.
+It requires Settings → Pages → Source set to GitHub Actions, and a public repository (or GitHub Pro) for Pages on a private repo.
+
 ## Layout
 
 | Path | Purpose |
