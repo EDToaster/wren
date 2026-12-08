@@ -155,8 +155,8 @@ export function defaultCombos(): ComboDef[] {
 }
 
 export const DEFAULT_POWER_POLICY: Readonly<PowerPolicy> = Object.freeze({
-  short_idle_ms: 5_000,
-  deep_idle_ms: 60_000,
+  short_idle_ms: 2_000,
+  deep_idle_ms: 15_000,
   sleep_timeout_ms: 3_600_000,
   short_idle_subrate: 4,
   deep_idle_subrate: 16,
