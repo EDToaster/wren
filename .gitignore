@@ -1,5 +1,6 @@
 /target/
 /firmware/target/
+/tools/wren-sim/target/
 **/*.rs.bk
 *.uf2
 *.hex

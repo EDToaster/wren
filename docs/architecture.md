@@ -41,13 +41,13 @@ Wren is a greenfield, battery-first wireless split keyboard firmware written in 
 | State | Entry condition | Split link | Host link | MCU |
 | --- | --- | --- | --- | --- |
 | `Active` | Any local or remote key event | 7.5 ms, subrate 1, 2M PHY | 7.5 ms (host negotiated), latency 30 | System ON (`WFE` between interrupts) |
-| `ShortIdle` | No key events for `short_idle_ms` (default 5 s) | Subrate `short_idle_subrate` (default 4 = 30 ms) | Peripheral latency active (0 ms wake penalty) | System ON (`WFE`) |
-| `DeepIdle` | No key events for `deep_idle_ms` (default 60 s) | Subrate `deep_idle_subrate` (default 16 = 120 ms) | Peripheral latency active | System ON (`WFE`) |
+| `ShortIdle` | No key events for `short_idle_ms` (default 2 s) | Subrate `short_idle_subrate` (default 4 = 30 ms) | Peripheral latency active if granted | System ON (`WFE`) |
+| `DeepIdle` | No key events for `deep_idle_ms` (default 15 s) | Subrate `deep_idle_subrate` (default 16 = 120 ms) | Peripheral latency active if granted | System ON (`WFE`) |
 | `CoordinatedSleep` | No key events for `sleep_timeout_ms` (default 3,600,000 ms = 1 h) | Central sends `SplitCommand::EnterSleep`, waits for ack/timeout, disconnects | Disconnects cleanly | GPIO `SENSE` armed on rows, enters System OFF |
 
 ### Bounded Scan and Advertising Backoff
 
-- When the peripheral half is powered off or out of range, the central scans in bounded bursts (e.g., 20% duty for 30 s, then 5% duty for 5 min, then stops scanning until a local keypress wakes it) rather than scanning continuously at 50% duty.
+- When a peripheral is missing at boot or disconnects, the central scans at 20% duty for 30 s and 5% duty for 5 min, then stops. Local typing cannot extend those windows. After 5 min stopped, a key can trigger a 30 s probe at 5% duty. Attaching USB while disconnected starts a fresh fast window.
 - Similarly, unconnected BLE advertising steps down from fast (100 ms) to slow (1,000 ms) and halts before deep sleep.
 
 ### Simultaneous multi-host BLE

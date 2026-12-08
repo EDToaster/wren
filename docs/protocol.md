@@ -260,7 +260,7 @@ LinkDiagnostics
 6. `Combo(ComboDef)`
 7. `PowerPolicy(PowerPolicy)`
 8. `Error(RpcError)`
-9. `Diagnostics(LinkDiagnostics)` — fits within 16 chunks even at ATT MTU 23 (16 data bytes per chunk).
+9. `Diagnostics(LinkDiagnostics)` — at most 156 bytes, or 10 chunks at ATT MTU 23 (16 data bytes per chunk).
 
 ## Split Link PDUs
 
