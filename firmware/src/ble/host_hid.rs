@@ -1464,11 +1464,16 @@ async fn serve<'a>(
                     };
                     // Malformed and out-of-order chunks are dropped; the
                     // host starts over with a first chunk. A Raw HID report
-                    // is at most 64 bytes; its padding is ignored.
+                    // is at most 64 bytes; its padding is ignored. A link
+                    // whose MTU cannot carry a whole Raw HID response gets
+                    // none, so its requests are dropped before they run:
+                    // a host that retries after the timeout must not apply
+                    // a change twice.
+                    let raw_hid_fits = gatt.raw().att_mtu() >= RAW_HID_MIN_ATT_MTU;
                     let request = write.with_data(|offset, data| {
                         if offset != 0
                             || (channel == RpcChannel::RawHid
-                                && data.len() > USB_RAW_HID_REPORT_SIZE)
+                                && (data.len() > USB_RAW_HID_REPORT_SIZE || !raw_hid_fits))
                         {
                             return None;
                         }
@@ -1736,8 +1741,13 @@ async fn serve<'a>(
                             framing::hid_reports(response.msg_id, payload)
                         });
                     for report in reports.into_iter().flatten() {
-                        // Never stored, like the other input reports.
-                        if raw_hid_in.notify(&gatt, &report, false).await.is_err() {
+                        // Never stored, like the other input reports. A
+                        // momentarily full packet pool is waited out, so the
+                        // response is not cut short.
+                        if notify_retrying(|| raw_hid_in.notify(&gatt, &report, false))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         sent += 1;
@@ -1761,7 +1771,10 @@ async fn serve<'a>(
                     let Ok(len) = chunk.write_to(&mut buf) else {
                         break;
                     };
-                    if tx.notify_raw(&gatt, &buf[..len], false).await.is_err() {
+                    if notify_retrying(|| tx.notify_raw(&gatt, &buf[..len], false))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                     sent += 1;

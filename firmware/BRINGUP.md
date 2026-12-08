@@ -71,11 +71,15 @@ not erase the config or bond partition. Do not drag a raw ELF to the drive.
    On a host that was bonded to an earlier image, forget and re-pair the
    keyboard first: the GATT table gained a second Battery Service, and the
    host's cached handles are stale. The same applies once more when
-   upgrading across the BLE power release (`opt/ble-power-v1`): the GAP
-   service gained the Peripheral Preferred Connection Parameters
-   characteristic (`0x2A04`), which shifts every later GATT handle by +2.
-   Forget the keyboard on each bonded host and pair again once after
-   flashing; the split halves need nothing. A split battery monitor (or `bluetoothctl`
+   upgrading across the BLE power release (`opt/ble-power-v1`). Two GATT
+   changes land together there: the GAP service gained the Peripheral
+   Preferred Connection Parameters characteristic (`0x2A04`), which shifts
+   every later handle by +2, and the HID service gained the vendor Raw HID
+   input and output reports (report ID 3, 7 more attributes, a new report
+   map), which shifts the `Config` service by a further +7. The image has no
+   Service Changed characteristic, so hosts keep their stale cache: forget
+   the keyboard on each bonded host and pair again once after flashing,
+   which covers both changes; the split halves need nothing. A split battery monitor (or `bluetoothctl`
    / BlueZ D-Bus) should then show two `0x180F` services: the main one for the
    left half and an auxiliary one described as `"Peripheral 0"` for the right.
    Unplug USB from the left half and confirm its level appears without
