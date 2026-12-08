@@ -46,6 +46,11 @@ export function describeResponse(res: RpcResponse): string {
       return `HoldTapProfile id=${res.profile.id}`;
     case "Combo":
       return `Combo id=${res.combo.id}`;
+    case "Diagnostics": {
+      const d = res.diagnostics;
+      const hosts = d.hosts.filter((h) => h.connected).length;
+      return `Diagnostics ${hosts} host${hosts === 1 ? "" : "s"} · split ${d.split.connected ? `×${d.split.subrate_factor}` : "down"}`;
+    }
     default:
       return res.kind;
   }

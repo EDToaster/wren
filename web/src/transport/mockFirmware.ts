@@ -1,7 +1,8 @@
 /**
  * In-memory model of the Wren central firmware RPC handler. Holds a RAM
  * `DynamicConfig`, a "flash" snapshot, and a simulated power state machine
- * driven by `PowerPolicy` so demo mode shows realistic live status.
+ * driven by `PowerPolicy` so demo mode shows realistic live status and link
+ * diagnostics.
  */
 import {
   BATTERY_UNKNOWN,
@@ -19,6 +20,8 @@ import {
   type DeviceInfo,
   type DeviceLimits,
   type HoldTapProfile,
+  type HostLinkDiag,
+  type LinkDiagnostics,
   type LiveStatus,
   type OutputMode,
   type PowerPolicy,
@@ -56,6 +59,81 @@ export interface MockFirmwareOptions {
   now?: () => number;
   /** Simulate the activity-driven power state machine (default true). */
   simulatePower?: boolean;
+  /**
+   * Answer `GetDiagnostics` the way firmware without the RPC does: builds that
+   * predate discriminant 15 reply `CodecError`, builds with no diagnostics
+   * source reply `Unsupported`.
+   */
+  legacyDiagnostics?: "CodecError" | "Unsupported";
+}
+
+const U16_MAX = 0xffff;
+const U32_MAX = 0xffff_ffff;
+const SPLIT_INTERVAL_US = 7_500;
+/** Events the simulated right half may skip on the split link while idle. */
+const MOCK_SPLIT_PERIPHERAL_LATENCY = 4;
+/** Split supervision timeout bounds, as in `firmware/src/ble/split.rs`. */
+const SPLIT_SUPERVISION_MS = 4_000;
+const SPLIT_MAX_SUPERVISION_MS = 32_000;
+
+const NO_HOST: Readonly<HostLinkDiag> = Object.freeze({
+  connected: false,
+  conn_interval_us: 0,
+  peripheral_latency: 0,
+  supervision_timeout_ms: 0,
+  tx_phy: "Unknown",
+  rx_phy: "Unknown",
+  att_mtu: 0,
+  tune_state: "Idle",
+  tune_rung: 0,
+});
+
+/**
+ * Three bonded hosts that answered the keyboard's 7.5–15 ms / latency 30
+ * request differently, so demo mode shows every negotiation outcome:
+ * slot 0 granted everything, slot 1 kept the interval but refused peripheral
+ * latency, slot 3 kept a slow interval after every fallback rung.
+ */
+const MOCK_HOSTS: readonly Readonly<HostLinkDiag>[] = [
+  { connected: true, conn_interval_us: 7_500, peripheral_latency: 30, supervision_timeout_ms: 4_000, tx_phy: "Le2M", rx_phy: "Le2M", att_mtu: 247, tune_state: "Optimal", tune_rung: 1 },
+  { connected: true, conn_interval_us: 15_000, peripheral_latency: 0, supervision_timeout_ms: 2_000, tx_phy: "Le2M", rx_phy: "Le2M", att_mtu: 185, tune_state: "IntervalOnlyNoLatency", tune_rung: 3 },
+  NO_HOST,
+  { connected: true, conn_interval_us: 30_000, peripheral_latency: 30, supervision_timeout_ms: 6_000, tx_phy: "Le1M", rx_phy: "Le1M", att_mtu: 23, tune_state: "HostSlowOverride", tune_rung: 3 },
+];
+
+/** Counters since boot. Demo mode starts from a few hours of plausible use. */
+interface DiagCounters {
+  hidQueuePeak: number;
+  hidQueueDrops: number;
+  hidReportsSent: number;
+  bleNotifyErrors: number;
+  maxNotifyUs: number;
+  splitEventsRx: number;
+  splitBatchesRx: number;
+  subrateRetries: number;
+  seqGaps: number;
+  activeMs: number;
+  shortIdleMs: number;
+  deepIdleMs: number;
+  matrixWakes: number;
+}
+
+function seededCounters(): DiagCounters {
+  return {
+    hidQueuePeak: 5,
+    hidQueueDrops: 0,
+    hidReportsSent: 18_436,
+    bleNotifyErrors: 2,
+    maxNotifyUs: 1_840,
+    splitEventsRx: 9_208,
+    splitBatchesRx: 6_512,
+    subrateRetries: 1,
+    seqGaps: 0,
+    activeMs: 41 * 60_000,
+    shortIdleMs: 18 * 60_000 + 30_000,
+    deepIdleMs: 127 * 60_000,
+    matrixWakes: 312,
+  };
 }
 
 export class MockFirmware {
@@ -68,6 +146,11 @@ export class MockFirmware {
   private readonly bootAt: number;
   private lastActivity: number;
   private readonly simulatePower: boolean;
+  private readonly legacyDiagnostics: MockFirmwareOptions["legacyDiagnostics"];
+  private counters = seededCounters();
+  /** Residency has been added to `counters` up to this instant. */
+  private accountedAt: number;
+  private touches = 0;
   /** Set by `EnterBootloader`; the transport drops the link when true. */
   rebootRequested = false;
 
@@ -75,7 +158,9 @@ export class MockFirmware {
     this.now = opts.now ?? (() => Date.now());
     this.bootAt = this.now();
     this.lastActivity = this.bootAt;
+    this.accountedAt = this.bootAt;
     this.simulatePower = opts.simulatePower ?? true;
+    this.legacyDiagnostics = opts.legacyDiagnostics;
   }
 
   private get limits(): DeviceLimits {
@@ -87,9 +172,41 @@ export class MockFirmware {
     };
   }
 
-  /** Simulated key activity (resets idle timers). */
+  /** Simulated key activity: one tap, alternating hands (resets idle timers). */
   touch(): void {
+    this.accountResidency();
+    const c = this.counters;
+    if (this.powerState() !== "Active") c.matrixWakes = Math.min(U32_MAX, c.matrixWakes + 1);
+    // Press + release reach the host as two reports; a right-hand tap first
+    // crosses the split link as two edges packed into one batch.
+    c.hidReportsSent = (c.hidReportsSent + 2) >>> 0;
+    if (this.touches++ % 2 === 1) {
+      c.splitEventsRx = (c.splitEventsRx + 2) >>> 0;
+      c.splitBatchesRx = (c.splitBatchesRx + 1) >>> 0;
+    }
     this.lastActivity = this.now();
+  }
+
+  /** Adds the time since the last call to the tier it was spent in. */
+  private accountResidency(): void {
+    const now = this.now();
+    const from = this.accountedAt;
+    if (now <= from) return;
+    this.accountedAt = now;
+    const c = this.counters;
+    const add = (ms: number, spent: number) => Math.min(U32_MAX, ms + spent);
+    if (!this.simulatePower) {
+      c.activeMs = add(c.activeMs, now - from);
+      return;
+    }
+    const p = this.ram.power;
+    const shortAt = this.lastActivity + p.short_idle_ms;
+    const deepAt = this.lastActivity + p.deep_idle_ms;
+    const sleepAt = p.sleep_timeout_ms === 0 ? Infinity : this.lastActivity + p.sleep_timeout_ms;
+    const overlap = (start: number, end: number) => Math.max(0, Math.min(now, end) - Math.max(from, start));
+    c.activeMs = add(c.activeMs, overlap(-Infinity, shortAt));
+    c.shortIdleMs = add(c.shortIdleMs, overlap(shortAt, deepAt));
+    c.deepIdleMs = add(c.deepIdleMs, overlap(deepAt, sleepAt));
   }
 
   snapshot(): DynamicConfig {
@@ -116,7 +233,7 @@ export class MockFirmware {
       power_state,
       output_mode: this.outputMode,
       usb_connected: usb,
-      ble_connected: this.outputMode === "Ble",
+      ble_connected: power_state !== "CoordinatedSleep",
       active_bt_profile: 0,
       split_connected: power_state !== "CoordinatedSleep",
       active_layer_mask: 0b001,
@@ -127,10 +244,51 @@ export class MockFirmware {
     };
   }
 
+  diagnostics(): LinkDiagnostics {
+    this.accountResidency();
+    const state = this.powerState();
+    const awake = state !== "CoordinatedSleep";
+    const p = this.ram.power;
+    const factor = state === "ShortIdle" ? p.short_idle_subrate : state === "DeepIdle" ? p.deep_idle_subrate : 1;
+    const c = this.counters;
+    return {
+      active_slot: 0,
+      hosts: MOCK_HOSTS.map((h) => ({ ...(awake ? h : NO_HOST) })),
+      split: {
+        connected: awake,
+        conn_interval_us: awake ? SPLIT_INTERVAL_US : 0,
+        peripheral_latency: awake ? MOCK_SPLIT_PERIPHERAL_LATENCY : 0,
+        supervision_timeout_ms: awake
+          ? Math.min(SPLIT_MAX_SUPERVISION_MS, Math.max(SPLIT_SUPERVISION_MS, Math.round((SPLIT_INTERVAL_US * factor * 3) / 1000)))
+          : 0,
+        subrate_factor: awake ? factor : 0,
+        subrate_continuation: awake && factor > 1 ? 3 : 0,
+        tx_phy: awake ? "Le2M" : "Unknown",
+        rx_phy: awake ? "Le2M" : "Unknown",
+        att_mtu: awake ? 247 : 0,
+        subrate_retries: Math.min(U16_MAX, c.subrateRetries),
+        seq_gaps: Math.min(U16_MAX, c.seqGaps),
+      },
+      hid_queue_peak: c.hidQueuePeak,
+      hid_queue_drops: c.hidQueueDrops,
+      hid_reports_sent: c.hidReportsSent,
+      ble_notify_errors: c.bleNotifyErrors,
+      max_notify_us: c.maxNotifyUs,
+      split_events_rx: c.splitEventsRx,
+      split_batches_rx: c.splitBatchesRx,
+      active_ms: Math.round(c.activeMs),
+      short_idle_ms: Math.round(c.shortIdleMs),
+      deep_idle_ms: Math.round(c.deepIdleMs),
+      matrix_wakes: c.matrixWakes,
+    };
+  }
+
   handle(req: RpcRequest): RpcResponse {
     const err = (error: Extract<RpcResponse, { kind: "Error" }>["error"]): RpcResponse => ({ kind: "Error", error });
     const lim = this.limits;
-    if (req.kind !== "GetStatus" && req.kind !== "Ping") this.touch();
+    // Read-only telemetry must not look like key activity, or reading it would
+    // itself keep the simulated keyboard out of its idle tiers.
+    if (req.kind !== "GetStatus" && req.kind !== "Ping" && req.kind !== "GetDiagnostics") this.touch();
 
     switch (req.kind) {
       case "Ping":
@@ -197,6 +355,9 @@ export class MockFirmware {
       case "EnterBootloader":
         this.rebootRequested = true;
         return { kind: "Ok" };
+      case "GetDiagnostics":
+        if (this.legacyDiagnostics) return err(this.legacyDiagnostics);
+        return { kind: "Diagnostics", diagnostics: this.diagnostics() };
     }
   }
 
@@ -205,6 +366,10 @@ export class MockFirmware {
     this.ram = cloneConfig(this.flash);
     this.dirty = false;
     this.rebootRequested = false;
-    this.touch();
+    // Diagnostics count from boot.
+    for (const key of Object.keys(this.counters) as (keyof DiagCounters)[]) this.counters[key] = 0;
+    this.touches = 0;
+    this.accountedAt = this.now();
+    this.lastActivity = this.accountedAt;
   }
 }

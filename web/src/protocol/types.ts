@@ -123,6 +123,73 @@ export interface LiveStatus {
   config_dirty: boolean;
 }
 
+// ---- Link diagnostics (optional RPC, added without changing v1 layouts) ----
+
+/** Host connection-parameter negotiation status. */
+export const PARAM_TUNE_STATES = ["Idle", "Negotiating", "Optimal", "IntervalOnlyNoLatency", "HostSlowOverride"] as const;
+export type ParamTuneState = (typeof PARAM_TUNE_STATES)[number];
+
+/** Controller-reported PHY; `Unknown` means not observed. */
+export const BLE_PHYS = ["Unknown", "Le1M", "Le2M", "LeCoded"] as const;
+export type BlePhy = (typeof BLE_PHYS)[number];
+
+/** Number of inline `HostLinkDiag` records in `LinkDiagnostics.hosts` (`[HostLinkDiag; 4]`, no length prefix). */
+export const DIAG_HOST_SLOTS = 4;
+
+export interface HostLinkDiag {
+  connected: boolean;
+  /** `u32` microseconds; zero if disconnected. */
+  conn_interval_us: number;
+  /** `u16` connection events the keyboard may skip. */
+  peripheral_latency: number;
+  supervision_timeout_ms: number;
+  tx_phy: BlePhy;
+  rx_phy: BlePhy;
+  att_mtu: number;
+  tune_state: ParamTuneState;
+  /** Last rung attempted: 0 none, 1 7.5–15 ms, 2 11.25–15 ms, 3 15–15 ms. */
+  tune_rung: number;
+}
+
+export interface SplitLinkDiag {
+  connected: boolean;
+  /** `u32` microseconds, before subrating. */
+  conn_interval_us: number;
+  peripheral_latency: number;
+  supervision_timeout_ms: number;
+  subrate_factor: number;
+  subrate_continuation: number;
+  tx_phy: BlePhy;
+  rx_phy: BlePhy;
+  att_mtu: number;
+  subrate_retries: number;
+  seq_gaps: number;
+}
+
+export interface LinkDiagnostics {
+  /** Currently selected host slot (`0..4`). */
+  active_slot: number;
+  /** Exactly `DIAG_HOST_SLOTS` records in slot order. */
+  hosts: HostLinkDiag[];
+  split: SplitLinkDiag;
+  hid_queue_peak: number;
+  /** Saturating. */
+  hid_queue_drops: number;
+  /** Wrapping `u32`. */
+  hid_reports_sent: number;
+  ble_notify_errors: number;
+  max_notify_us: number;
+  /** Wrapping `u32`. */
+  split_events_rx: number;
+  /** Wrapping `u32`. */
+  split_batches_rx: number;
+  /** Saturating milliseconds per power tier. */
+  active_ms: number;
+  short_idle_ms: number;
+  deep_idle_ms: number;
+  matrix_wakes: number;
+}
+
 export type RpcRequest =
   | { kind: "Ping"; value: number }
   | { kind: "GetDeviceInfo" }
@@ -138,7 +205,9 @@ export type RpcRequest =
   | { kind: "SaveConfig" }
   | { kind: "ResetDefaults" }
   | { kind: "SetOutputMode"; mode: OutputMode }
-  | { kind: "EnterBootloader" };
+  | { kind: "EnterBootloader" }
+  /** Optional: firmware built before discriminant 15 answers `Error(CodecError)` or `Error(Unsupported)`. */
+  | { kind: "GetDiagnostics" };
 
 export type RpcRequestKind = RpcRequest["kind"];
 
@@ -158,6 +227,7 @@ export const RPC_REQUEST_VARIANTS = [
   "ResetDefaults",
   "SetOutputMode",
   "EnterBootloader",
+  "GetDiagnostics",
 ] as const satisfies readonly RpcRequestKind[];
 
 export const RPC_ERRORS = [
@@ -181,7 +251,8 @@ export type RpcResponse =
   | { kind: "HoldTapProfile"; profile: HoldTapProfile }
   | { kind: "Combo"; combo: ComboDef }
   | { kind: "PowerPolicy"; policy: PowerPolicy }
-  | { kind: "Error"; error: RpcError };
+  | { kind: "Error"; error: RpcError }
+  | { kind: "Diagnostics"; diagnostics: LinkDiagnostics };
 
 export type RpcResponseKind = RpcResponse["kind"];
 
@@ -195,6 +266,7 @@ export const RPC_RESPONSE_VARIANTS = [
   "Combo",
   "PowerPolicy",
   "Error",
+  "Diagnostics",
 ] as const satisfies readonly RpcResponseKind[];
 
 // ---- Split link PDUs -------------------------------------------------------
@@ -203,13 +275,25 @@ export type SplitPeripheralEvent =
   | { kind: "KeyEvent"; row: number; col: number; pressed: boolean }
   | { kind: "BatteryLevel"; percent: number; millivolts: number }
   | { kind: "SleepAck" }
-  | { kind: "Pong"; value: number };
+  | { kind: "Pong"; value: number }
+  /** Sequenced batch of up to `MAX_SPLIT_BATCH_EDGES` matrix transitions, oldest first. */
+  | { kind: "KeyBatch"; seq: number; edges: SplitKeyEdge[] };
+
+/** One matrix edge of a `KeyBatch`; on the wire a single byte (row bits 0–2, column bits 3–5, pressed bit 7). */
+export interface SplitKeyEdge {
+  row: number;
+  col: number;
+  pressed: boolean;
+}
+
+export const MAX_SPLIT_BATCH_EDGES = 8;
 
 export const SPLIT_PERIPHERAL_EVENT_VARIANTS = [
   "KeyEvent",
   "BatteryLevel",
   "SleepAck",
   "Pong",
+  "KeyBatch",
 ] as const satisfies readonly SplitPeripheralEvent["kind"][];
 
 export type SplitCentralCommand =

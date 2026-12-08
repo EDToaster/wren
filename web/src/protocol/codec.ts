@@ -6,8 +6,12 @@ import { MAX_COMBO_KEYS, MAX_KEYS } from "./constants";
 import { PostcardError, PostcardReader, PostcardWriter } from "./postcard";
 import {
   ACTION_VARIANTS,
+  BLE_PHYS,
+  DIAG_HOST_SLOTS,
   HOLD_TAP_FLAVORS,
+  MAX_SPLIT_BATCH_EDGES,
   OUTPUT_MODES,
+  PARAM_TUNE_STATES,
   POWER_STATES,
   RPC_ERRORS,
   RPC_REQUEST_VARIANTS,
@@ -18,11 +22,15 @@ import {
   type ComboDef,
   type DeviceInfo,
   type HoldTapProfile,
+  type HostLinkDiag,
+  type LinkDiagnostics,
   type LiveStatus,
   type PowerPolicy,
   type RpcRequest,
   type RpcResponse,
   type SplitCentralCommand,
+  type SplitKeyEdge,
+  type SplitLinkDiag,
   type SplitPeripheralEvent,
 } from "./types";
 
@@ -280,6 +288,107 @@ export function readLiveStatus(r: R): LiveStatus {
   };
 }
 
+// ---- LinkDiagnostics -------------------------------------------------------
+
+export function writeHostLinkDiag(w: W, h: HostLinkDiag): void {
+  w.bool(h.connected);
+  w.u32(h.conn_interval_us);
+  w.u16(h.peripheral_latency);
+  w.u16(h.supervision_timeout_ms);
+  writeUnitEnum(w, BLE_PHYS, h.tx_phy, "BlePhy");
+  writeUnitEnum(w, BLE_PHYS, h.rx_phy, "BlePhy");
+  w.u16(h.att_mtu);
+  writeUnitEnum(w, PARAM_TUNE_STATES, h.tune_state, "ParamTuneState");
+  w.u8(h.tune_rung);
+}
+
+export function readHostLinkDiag(r: R): HostLinkDiag {
+  return {
+    connected: r.bool(),
+    conn_interval_us: r.u32(),
+    peripheral_latency: r.u16(),
+    supervision_timeout_ms: r.u16(),
+    tx_phy: readUnitEnum(r, BLE_PHYS, "BlePhy"),
+    rx_phy: readUnitEnum(r, BLE_PHYS, "BlePhy"),
+    att_mtu: r.u16(),
+    tune_state: readUnitEnum(r, PARAM_TUNE_STATES, "ParamTuneState"),
+    tune_rung: r.u8(),
+  };
+}
+
+export function writeSplitLinkDiag(w: W, s: SplitLinkDiag): void {
+  w.bool(s.connected);
+  w.u32(s.conn_interval_us);
+  w.u16(s.peripheral_latency);
+  w.u16(s.supervision_timeout_ms);
+  w.u16(s.subrate_factor);
+  w.u16(s.subrate_continuation);
+  writeUnitEnum(w, BLE_PHYS, s.tx_phy, "BlePhy");
+  writeUnitEnum(w, BLE_PHYS, s.rx_phy, "BlePhy");
+  w.u16(s.att_mtu);
+  w.u16(s.subrate_retries);
+  w.u16(s.seq_gaps);
+}
+
+export function readSplitLinkDiag(r: R): SplitLinkDiag {
+  return {
+    connected: r.bool(),
+    conn_interval_us: r.u32(),
+    peripheral_latency: r.u16(),
+    supervision_timeout_ms: r.u16(),
+    subrate_factor: r.u16(),
+    subrate_continuation: r.u16(),
+    tx_phy: readUnitEnum(r, BLE_PHYS, "BlePhy"),
+    rx_phy: readUnitEnum(r, BLE_PHYS, "BlePhy"),
+    att_mtu: r.u16(),
+    subrate_retries: r.u16(),
+    seq_gaps: r.u16(),
+  };
+}
+
+export function writeLinkDiagnostics(w: W, d: LinkDiagnostics): void {
+  // `[HostLinkDiag; 4]` is a fixed-size array: postcard writes no length prefix.
+  if (d.hosts.length !== DIAG_HOST_SLOTS) {
+    throw new PostcardError(`LinkDiagnostics has ${d.hosts.length} host records (must be ${DIAG_HOST_SLOTS})`);
+  }
+  w.u8(d.active_slot);
+  for (const h of d.hosts) writeHostLinkDiag(w, h);
+  writeSplitLinkDiag(w, d.split);
+  w.u16(d.hid_queue_peak);
+  w.u16(d.hid_queue_drops);
+  w.u32(d.hid_reports_sent);
+  w.u16(d.ble_notify_errors);
+  w.u32(d.max_notify_us);
+  w.u32(d.split_events_rx);
+  w.u32(d.split_batches_rx);
+  w.u32(d.active_ms);
+  w.u32(d.short_idle_ms);
+  w.u32(d.deep_idle_ms);
+  w.u32(d.matrix_wakes);
+}
+
+export function readLinkDiagnostics(r: R): LinkDiagnostics {
+  const active_slot = r.u8();
+  const hosts: HostLinkDiag[] = [];
+  for (let i = 0; i < DIAG_HOST_SLOTS; i++) hosts.push(readHostLinkDiag(r));
+  return {
+    active_slot,
+    hosts,
+    split: readSplitLinkDiag(r),
+    hid_queue_peak: r.u16(),
+    hid_queue_drops: r.u16(),
+    hid_reports_sent: r.u32(),
+    ble_notify_errors: r.u16(),
+    max_notify_us: r.u32(),
+    split_events_rx: r.u32(),
+    split_batches_rx: r.u32(),
+    active_ms: r.u32(),
+    short_idle_ms: r.u32(),
+    deep_idle_ms: r.u32(),
+    matrix_wakes: r.u32(),
+  };
+}
+
 // ---- RpcRequest ------------------------------------------------------------
 
 export function writeRpcRequest(w: W, req: RpcRequest): void {
@@ -294,6 +403,7 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
     case "SaveConfig":
     case "ResetDefaults":
     case "EnterBootloader":
+    case "GetDiagnostics":
       return;
     case "GetLayer":
       w.u8(req.layer);
@@ -335,6 +445,7 @@ export function readRpcRequest(r: R): RpcRequest {
     case "SaveConfig":
     case "ResetDefaults":
     case "EnterBootloader":
+    case "GetDiagnostics":
       return { kind };
     case "GetLayer":
       return { kind, layer: r.u8() };
@@ -389,6 +500,9 @@ export function writeRpcResponse(w: W, res: RpcResponse): void {
     case "Error":
       writeUnitEnum(w, RPC_ERRORS, res.error, "RpcError");
       return;
+    case "Diagnostics":
+      writeLinkDiagnostics(w, res.diagnostics);
+      return;
     default:
       unreachable(res);
   }
@@ -415,12 +529,27 @@ export function readRpcResponse(r: R): RpcResponse {
       return { kind, policy: readPowerPolicy(r) };
     case "Error":
       return { kind, error: readUnitEnum(r, RPC_ERRORS, "RpcError") };
+    case "Diagnostics":
+      return { kind, diagnostics: readLinkDiagnostics(r) };
     default:
       return unreachable(kind);
   }
 }
 
 // ---- Split link PDUs -------------------------------------------------------
+
+/** `SplitKeyEdge { packed: u8 }`: bit 6 is reserved and always written as zero. */
+function writeSplitKeyEdge(w: W, e: SplitKeyEdge): void {
+  if (!Number.isInteger(e.row) || e.row < 0 || e.row > 7 || !Number.isInteger(e.col) || e.col < 0 || e.col > 7) {
+    throw new PostcardError(`split key edge row ${e.row} / col ${e.col} out of range 0..7`);
+  }
+  w.u8(e.row | (e.col << 3) | (e.pressed ? 0x80 : 0));
+}
+
+function readSplitKeyEdge(r: R): SplitKeyEdge {
+  const packed = r.u8();
+  return { row: packed & 7, col: (packed >> 3) & 7, pressed: (packed & 0x80) !== 0 };
+}
 
 export function writeSplitPeripheralEvent(w: W, e: SplitPeripheralEvent): void {
   w.variant(variantIndex(SPLIT_PERIPHERAL_EVENT_VARIANTS, e.kind, "SplitPeripheralEvent"));
@@ -435,6 +564,13 @@ export function writeSplitPeripheralEvent(w: W, e: SplitPeripheralEvent): void {
       return;
     case "Pong":
       w.u16(e.value);
+      return;
+    case "KeyBatch":
+      if (e.edges.length > MAX_SPLIT_BATCH_EDGES) {
+        throw new PostcardError(`key batch has ${e.edges.length} edges (max ${MAX_SPLIT_BATCH_EDGES})`);
+      }
+      w.u8(e.seq);
+      w.seq(e.edges, writeSplitKeyEdge);
       return;
     default:
       unreachable(e);
@@ -452,6 +588,8 @@ export function readSplitPeripheralEvent(r: R): SplitPeripheralEvent {
       return { kind };
     case "Pong":
       return { kind, value: r.u16() };
+    case "KeyBatch":
+      return { kind, seq: r.u8(), edges: r.seq(readSplitKeyEdge, MAX_SPLIT_BATCH_EDGES) };
     default:
       return unreachable(kind);
   }
@@ -524,6 +662,8 @@ export const encodeDeviceInfo = (v: DeviceInfo) => encodeWith(writeDeviceInfo, v
 export const decodeDeviceInfo = (b: Uint8Array) => decodeWith(readDeviceInfo, b);
 export const encodeLiveStatus = (v: LiveStatus) => encodeWith(writeLiveStatus, v);
 export const decodeLiveStatus = (b: Uint8Array) => decodeWith(readLiveStatus, b);
+export const encodeLinkDiagnostics = (v: LinkDiagnostics) => encodeWith(writeLinkDiagnostics, v);
+export const decodeLinkDiagnostics = (b: Uint8Array) => decodeWith(readLinkDiagnostics, b);
 export const encodeRpcRequest = (v: RpcRequest) => encodeWith(writeRpcRequest, v);
 export const decodeRpcRequest = (b: Uint8Array) => decodeWith(readRpcRequest, b);
 export const encodeRpcResponse = (v: RpcResponse) => encodeWith(writeRpcResponse, v);

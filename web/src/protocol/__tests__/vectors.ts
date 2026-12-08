@@ -9,6 +9,8 @@ import {
   MOCK_DEVICE_INFO,
   type Action,
   type ComboDef,
+  type HostLinkDiag,
+  type LinkDiagnostics,
   type LiveStatus,
   type RpcRequest,
   type RpcResponse,
@@ -47,7 +49,7 @@ export const ACTION_VECTORS: [string, Action, string][] = [
 
 export const HML_HEX = "00 01 98 02 af 01 96 01 01 c0 9f f0 87 fc 71";
 export const HMR_HEX = "01 01 98 02 af 01 96 01 01 bf e0 8f f8 83 0e";
-export const DEFAULT_POWER_POLICY_HEX = "88 27 e0 d4 03 80 dd db 01 04 10 fc 00 ac 02 01 0a";
+export const DEFAULT_POWER_POLICY_HEX = "d0 0f 98 75 80 dd db 01 04 10 fc 00 ac 02 01 0a";
 export const MOCK_DEVICE_INFO_HEX = "01 00 01 00 2a 08 08 10 00";
 
 export const SAMPLE_COMBO: ComboDef = {
@@ -75,6 +77,108 @@ export const SAMPLE_STATUS: LiveStatus = {
 };
 export const SAMPLE_STATUS_HEX = "01 00 01 00 00 01 01 5e ff 04 01";
 
+const IDLE_HOST: HostLinkDiag = {
+  connected: false,
+  conn_interval_us: 0,
+  peripheral_latency: 0,
+  supervision_timeout_ms: 0,
+  tx_phy: "Unknown",
+  rx_phy: "Unknown",
+  att_mtu: 0,
+  tune_state: "Idle",
+  tune_rung: 0,
+};
+
+/** The `sample_diagnostics()` fixture from `crates/wren-protocol/tests/golden.rs`. */
+export const SAMPLE_DIAGNOSTICS: LinkDiagnostics = {
+  active_slot: 1,
+  hosts: [
+    {
+      connected: true,
+      conn_interval_us: 15_000,
+      peripheral_latency: 30,
+      supervision_timeout_ms: 4_000,
+      tx_phy: "Le2M",
+      rx_phy: "Le1M",
+      att_mtu: 247,
+      tune_state: "Optimal",
+      tune_rung: 1,
+    },
+    { ...IDLE_HOST },
+    { ...IDLE_HOST },
+    { ...IDLE_HOST },
+  ],
+  split: {
+    connected: true,
+    conn_interval_us: 7_500,
+    peripheral_latency: 0,
+    supervision_timeout_ms: 500,
+    subrate_factor: 16,
+    subrate_continuation: 3,
+    tx_phy: "Le1M",
+    rx_phy: "Le2M",
+    att_mtu: 23,
+    subrate_retries: 2,
+    seq_gaps: 1,
+  },
+  hid_queue_peak: 7,
+  hid_queue_drops: 0,
+  hid_reports_sent: 300,
+  ble_notify_errors: 1,
+  max_notify_us: 650,
+  split_events_rx: 257,
+  split_batches_rx: 32,
+  active_ms: 1_000,
+  short_idle_ms: 2_000,
+  deep_idle_ms: 15_000,
+  matrix_wakes: 5,
+};
+export const SAMPLE_DIAGNOSTICS_HEX =
+  "01 01 98 75 1e a0 1f 02 01 f7 01 02 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 " +
+  "01 cc 3a 00 f4 03 10 03 01 02 17 02 01 07 00 ac 02 01 8a 05 81 02 20 e8 07 d0 0f 98 75 05";
+
+const WORST_HOST: HostLinkDiag = {
+  connected: true,
+  conn_interval_us: 0xffff_ffff,
+  peripheral_latency: 0xffff,
+  supervision_timeout_ms: 0xffff,
+  tx_phy: "LeCoded",
+  rx_phy: "LeCoded",
+  att_mtu: 0xffff,
+  tune_state: "HostSlowOverride",
+  tune_rung: 3,
+};
+
+/** Every varint at its widest: the largest `Diagnostics` response the wire can carry. */
+export const WORST_CASE_DIAGNOSTICS: LinkDiagnostics = {
+  active_slot: 3,
+  hosts: [WORST_HOST, WORST_HOST, WORST_HOST, WORST_HOST],
+  split: {
+    connected: true,
+    conn_interval_us: 0xffff_ffff,
+    peripheral_latency: 0xffff,
+    supervision_timeout_ms: 0xffff,
+    subrate_factor: 0xffff,
+    subrate_continuation: 0xffff,
+    tx_phy: "LeCoded",
+    rx_phy: "LeCoded",
+    att_mtu: 0xffff,
+    subrate_retries: 0xffff,
+    seq_gaps: 0xffff,
+  },
+  hid_queue_peak: 0xffff,
+  hid_queue_drops: 0xffff,
+  hid_reports_sent: 0xffff_ffff,
+  ble_notify_errors: 0xffff,
+  max_notify_us: 0xffff_ffff,
+  split_events_rx: 0xffff_ffff,
+  split_batches_rx: 0xffff_ffff,
+  active_ms: 0xffff_ffff,
+  short_idle_ms: 0xffff_ffff,
+  deep_idle_ms: 0xffff_ffff,
+  matrix_wakes: 0xffff_ffff,
+};
+
 export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["Ping(1)", { kind: "Ping", value: 1 }, "00 01"],
   ["Ping(0xDEADBEEF)", { kind: "Ping", value: 0xdeadbeef }, "00 ef fd b6 f5 0d"],
@@ -93,6 +197,7 @@ export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["ResetDefaults", { kind: "ResetDefaults" }, "0c"],
   ["SetOutputMode(Ble)", { kind: "SetOutputMode", mode: "Ble" }, "0d 02"],
   ["EnterBootloader", { kind: "EnterBootloader" }, "0e"],
+  ["GetDiagnostics", { kind: "GetDiagnostics" }, "0f"],
 ];
 
 export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
@@ -110,6 +215,7 @@ export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
   ["PowerPolicy(default)", { kind: "PowerPolicy", policy: { ...DEFAULT_POWER_POLICY } }, `07 ${DEFAULT_POWER_POLICY_HEX}`],
   ["Error(InvalidLayer)", { kind: "Error", error: "InvalidLayer" }, "08 00"],
   ["Error(Unsupported)", { kind: "Error", error: "Unsupported" }, "08 07"],
+  ["Diagnostics(sample)", { kind: "Diagnostics", diagnostics: SAMPLE_DIAGNOSTICS }, `09 ${SAMPLE_DIAGNOSTICS_HEX}`],
 ];
 
 export const SPLIT_EVENT_VECTORS: [string, SplitPeripheralEvent, string][] = [
@@ -117,6 +223,15 @@ export const SPLIT_EVENT_VECTORS: [string, SplitPeripheralEvent, string][] = [
   ["BatteryLevel{87,3950}", { kind: "BatteryLevel", percent: 87, millivolts: 3950 }, "01 57 ee 1e"],
   ["SleepAck", { kind: "SleepAck" }, "02"],
   ["Pong(300)", { kind: "Pong", value: 300 }, "03 ac 02"],
+  [
+    "KeyBatch{255, 8 edges}",
+    {
+      kind: "KeyBatch",
+      seq: 255,
+      edges: Array.from({ length: 8 }, (_, r) => ({ row: r, col: 7 - r, pressed: r % 2 === 0 })),
+    },
+    "04 ff 08 b8 31 aa 23 9c 15 8e 07",
+  ],
 ];
 
 export const SPLIT_COMMAND_VECTORS: [string, SplitCentralCommand, string][] = [

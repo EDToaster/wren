@@ -30,6 +30,7 @@ import {
   decodeAction,
   decodeComboDef,
   decodeHoldTapProfile,
+  decodeLinkDiagnostics,
   decodePowerPolicy,
   decodeRpcRequest,
   decodeRpcResponse,
@@ -40,6 +41,7 @@ import {
   encodeComboDef,
   encodeFrames,
   encodeHoldTapProfile,
+  encodeLinkDiagnostics,
   encodeLiveStatus,
   encodePowerPolicy,
   encodeRpcRequest,
@@ -61,9 +63,17 @@ import {
   type Action,
   type HoldTapProfile,
   type PowerPolicy,
+  type RpcResponse,
 } from "../index";
 import { convertAction } from "../../components/ActionEditor";
-import { MockWrenTransport, WrenClient, RpcRemoteError, MockFirmware } from "../../transport";
+import {
+  MockWrenTransport,
+  WrenClient,
+  RpcRemoteError,
+  MockFirmware,
+  UnexpectedResponseError,
+  type WrenTransport,
+} from "../../transport";
 import {
   ACTION_VECTORS,
   DEFAULT_POWER_POLICY_HEX,
@@ -73,10 +83,13 @@ import {
   RESPONSE_VECTORS,
   SAMPLE_COMBO,
   SAMPLE_COMBO_HEX,
+  SAMPLE_DIAGNOSTICS,
+  SAMPLE_DIAGNOSTICS_HEX,
   SAMPLE_STATUS,
   SAMPLE_STATUS_HEX,
   SPLIT_COMMAND_VECTORS,
   SPLIT_EVENT_VECTORS,
+  WORST_CASE_DIAGNOSTICS,
 } from "./vectors";
 
 const hex = (b: Uint8Array) => toHex(b);
@@ -107,8 +120,8 @@ describe("postcard primitives", () => {
     expect(hex(w().u16(128).finish())).toBe("80 01");
     expect(hex(w().u16(300).finish())).toBe("ac 02");
     expect(hex(w().u16(0xffff).finish())).toBe("ff ff 03");
-    expect(hex(w().u32(5_000).finish())).toBe("88 27");
-    expect(hex(w().u32(60_000).finish())).toBe("e0 d4 03");
+    expect(hex(w().u32(2_000).finish())).toBe("d0 0f");
+    expect(hex(w().u32(15_000).finish())).toBe("98 75");
     expect(hex(w().u32(3_600_000).finish())).toBe("80 dd db 01");
     expect(hex(w().u32(0xffff_ffff).finish())).toBe("ff ff ff ff 0f");
   });
@@ -166,7 +179,7 @@ describe("postcard primitives", () => {
     expect(() => new PostcardReader(fromHex("80")).u16()).toThrow(/unexpected end/);
     expect(() => w().u16(70_000)).toThrow(PostcardError);
     expect(() => w().i8(200)).toThrow(PostcardError);
-    expect(() => decodeRpcRequest(fromHex("0f"))).toThrow(/discriminant/);
+    expect(() => decodeRpcRequest(fromHex("10"))).toThrow(/discriminant/);
     expect(() => decodeRpcRequest(fromHex("02 00"))).toThrow(/trailing/);
     expect(() => decodeComboDef(fromHex("00 01 ff 32 05 01 02 03 04 05 00"))).toThrow(/capacity/);
   });
@@ -190,7 +203,23 @@ describe("schema golden vectors", () => {
     expect(hex(encodePowerPolicy({ ...DEFAULT_POWER_POLICY }))).toBe(DEFAULT_POWER_POLICY_HEX);
     expect(decodePowerPolicy(fromHex(DEFAULT_POWER_POLICY_HEX))).toEqual(DEFAULT_POWER_POLICY);
     const extreme: PowerPolicy = { ...DEFAULT_POWER_POLICY, split_tx_power_dbm: -40, host_tx_power_dbm: 8, sleep_timeout_ms: 0 };
-    expect(hex(encodePowerPolicy(extreme))).toBe("88 27 e0 d4 03 00 04 10 d8 08 ac 02 01 0a");
+    expect(hex(encodePowerPolicy(extreme))).toBe("d0 0f 98 75 00 04 10 d8 08 ac 02 01 0a");
+  });
+
+  it("LinkDiagnostics matches the Rust fixture and rejects a wrong host count", () => {
+    expect(hex(encodeLinkDiagnostics(SAMPLE_DIAGNOSTICS))).toBe(SAMPLE_DIAGNOSTICS_HEX);
+    expect(decodeLinkDiagnostics(fromHex(SAMPLE_DIAGNOSTICS_HEX))).toEqual(SAMPLE_DIAGNOSTICS);
+    // `[HostLinkDiag; 4]` has no length prefix, so a short array would shift every later field.
+    expect(() => encodeLinkDiagnostics({ ...SAMPLE_DIAGNOSTICS, hosts: SAMPLE_DIAGNOSTICS.hosts.slice(0, 3) })).toThrow(PostcardError);
+    expect(() => decodeLinkDiagnostics(fromHex(SAMPLE_DIAGNOSTICS_HEX).subarray(0, 60))).toThrow(/unexpected end/);
+  });
+
+  it("the widest Diagnostics response is 156 bytes and fits 16 minimum-MTU BLE chunks", () => {
+    const res = { kind: "Diagnostics", diagnostics: WORST_CASE_DIAGNOSTICS } as const;
+    const encoded = encodeRpcResponse(res);
+    expect(encoded.length).toBe(156);
+    expect(decodeRpcResponse(encoded)).toEqual(res);
+    expect(encodeFrames(1, encoded, bleFrameOptions(23)).length).toBeLessThanOrEqual(16);
   });
 
   it("ComboDef and LiveStatus", () => {
@@ -491,12 +520,64 @@ describe("MockWrenTransport end-to-end", () => {
     await t.connect();
     const c = new WrenClient(t);
     expect((await c.status()).split_subrate_factor).toBe(1);
-    now = 6_000;
+    now = 1_999;
+    expect((await c.status()).power_state).toBe("Active");
+    now = 2_000;
     expect(await c.status()).toMatchObject({ power_state: "ShortIdle", split_subrate_factor: 4 });
-    now = 61_000;
+    now = 15_000;
     expect(await c.status()).toMatchObject({ power_state: "DeepIdle", split_subrate_factor: 16 });
     now = 3_600_001;
     expect((await c.status()).power_state).toBe("CoordinatedSleep");
+  });
+
+  it("GetDiagnostics returns a full snapshot over 20-byte BLE frames", async () => {
+    const { c } = await connect(bleFrameOptions(23));
+    const d = await c.getDiagnostics();
+    expect(d?.hosts).toHaveLength(4);
+    expect(d?.hosts[d.active_slot]).toMatchObject({ connected: true, tune_state: "Optimal" });
+    expect(d?.split).toMatchObject({ connected: true, conn_interval_us: 7_500, subrate_factor: 1 });
+  });
+
+  it.each(["CodecError", "Unsupported"] as const)(
+    "getDiagnostics resolves null when older firmware answers Error(%s)",
+    async (legacyDiagnostics) => {
+      const t = new MockWrenTransport({ simulatePower: false, legacyDiagnostics });
+      await t.connect();
+      const c = new WrenClient(t);
+      expect(await c.getDiagnostics()).toBeNull();
+      // The link stays usable for every v1 RPC afterwards.
+      expect(await c.ping(7)).toBe(7);
+    },
+  );
+
+  it("getDiagnostics still surfaces real faults", async () => {
+    const failing = (res: RpcResponse) =>
+      new WrenClient({ request: async () => res } as unknown as WrenTransport).getDiagnostics();
+    await expect(failing({ kind: "Error", error: "StorageError" })).rejects.toMatchObject({ error: "StorageError" });
+    await expect(failing({ kind: "Ok" })).rejects.toBeInstanceOf(UnexpectedResponseError);
+  });
+
+  it("reading diagnostics does not reset the idle timers it reports on", async () => {
+    let now = 0;
+    const t = new MockWrenTransport({ now: () => now });
+    await t.connect();
+    const c = new WrenClient(t);
+    const boot = (await c.getDiagnostics())!;
+    now = 20_000;
+    const later = (await c.getDiagnostics())!;
+    expect((await c.status()).power_state).toBe("DeepIdle");
+    // 0–2 s Active, 2–15 s ShortIdle, 15–20 s DeepIdle under the default policy.
+    expect(later.active_ms - boot.active_ms).toBe(2_000);
+    expect(later.short_idle_ms - boot.short_idle_ms).toBe(13_000);
+    expect(later.deep_idle_ms - boot.deep_idle_ms).toBe(5_000);
+    expect(later.split).toMatchObject({ subrate_factor: 16, subrate_continuation: 3 });
+    expect(later.matrix_wakes).toBe(boot.matrix_wakes);
+
+    // A config write is key-like activity: it wakes the board and counts one wake.
+    await c.setPowerPolicy({ ...DEFAULT_POWER_POLICY });
+    const woken = (await c.getDiagnostics())!;
+    expect(woken.matrix_wakes).toBe(boot.matrix_wakes + 1);
+    expect(woken.split.subrate_factor).toBe(1);
   });
 
   it("answers EnterBootloader then drops the link", async () => {
