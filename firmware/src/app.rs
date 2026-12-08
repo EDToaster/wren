@@ -13,6 +13,23 @@ use embassy_futures::{
     select::select,
 };
 use embassy_nrf::{Peri, peripherals};
+use static_cell::StaticCell;
+use wren_core::DynamicConfig;
+
+/// Stack kept powered below `_stack_start`, at least 1.5x the worst case
+/// `tools/analyze_firmware.py` finds for the image, rounded up to 4 KiB.
+/// Everything between static data and this reservation is powered down.
+const CENTRAL_STACK_RESERVE: u32 = if cfg!(feature = "dongle") {
+    STACK_RESERVE_DONGLE
+} else {
+    STACK_RESERVE_CENTRAL
+};
+// Worst cases at the time of writing: central 39.3 KB, dongle 36.6 KB,
+// peripheral 12.4 KB (the 32 KB floor already covers it). Re-run the
+// analyzer after any change to the futures in this file.
+const STACK_RESERVE_CENTRAL: u32 = 60 * 1024;
+const STACK_RESERVE_DONGLE: u32 = 56 * 1024;
+const STACK_RESERVE_PERIPHERAL: u32 = 32 * 1024;
 
 async fn radio(stack: &BleStack<'_>) -> ! {
     // A fatal controller transport failure cannot be recovered by re-entering
@@ -21,7 +38,7 @@ async fn radio(stack: &BleStack<'_>) -> ! {
         .runner()
         .run_with_handler(&ble::split::ScanHandler)
         .await;
-    cortex_m::peripheral::SCB::sys_reset()
+    corne::sys_reset()
 }
 
 /// Keep polling radio and connection tasks while the LL termination procedure
@@ -91,21 +108,28 @@ async fn central_battery(_: Peri<'_, peripherals::SAADC>) -> ! {
 
 pub async fn central(spawner: Spawner) -> ! {
     let mut b = corne::init::<true>(spawner);
-    let cfg = b.store.lock().await.load_config().await;
+    corne::guard_ram(CENTRAL_STACK_RESERVE);
+    // Kept out of this future: the config is the largest value at boot.
+    static CONFIG: StaticCell<DynamicConfig> = StaticCell::new();
+    let cfg = CONFIG.init_with(DynamicConfig::default);
+    b.store.lock().await.load_config_into(cfg).await;
     {
-        let host = async {
-            #[cfg(not(feature = "dongle"))]
-            ble::host_hid::run(&b.stack, b.store).await;
-            #[cfg(feature = "dongle")]
-            core::future::pending::<()>().await;
-        };
         let io = join3(
             join(radio(&b.stack), async {
                 ble::prepare_multirole(&b.stack).await;
-                join(host, ble::split::central(&b.stack, b.store)).await;
+                // Built here rather than captured: a captured future is kept
+                // twice, once as the capture and once in the join.
+                #[cfg(not(feature = "dongle"))]
+                join(
+                    ble::host_hid::run(&b.stack, b.store),
+                    ble::split::central(&b.stack, b.store),
+                )
+                .await;
+                #[cfg(feature = "dongle")]
+                ble::split::central(&b.stack, b.store).await;
             }),
             join(central_matrix(&mut b.pins), central_battery(b.adc)),
-            usb::run(b.usbd, b.mpsl),
+            join(usb::run(b.usbd, b.mpsl), crate::panic::healthy()),
         );
         select(
             async {
@@ -121,12 +145,16 @@ pub async fn central(spawner: Spawner) -> ! {
 
 pub async fn peripheral(spawner: Spawner) -> ! {
     let mut b = corne::init::<false>(spawner);
+    corne::guard_ram(STACK_RESERVE_PERIPHERAL);
     {
         let mut scanner = AsyncMatrix::new(&mut b.pins);
         let io = join3(
-            join(radio(&b.stack), ble::split::peripheral(&b.stack, b.store)),
+            join(radio(&b.stack), async {
+                ble::prepare_peripheral(&b.stack).await;
+                ble::split::peripheral(&b.stack, b.store).await;
+            }),
             scanner.run(),
-            corne::battery(b.adc),
+            join(corne::battery(b.adc), crate::panic::healthy()),
         );
         select(
             async {

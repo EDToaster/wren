@@ -1,21 +1,62 @@
 //! Thread-mode owner of the pure state machines. No ticker: each turn waits
 //! for input, a transport change, an RPC, or the earliest outstanding deadline.
 use crate::{
-    board::corne::enter_bootloader,
+    board::corne::{self, enter_bootloader},
     bus::{self, *},
+    diag,
     storage::SharedStore,
 };
 use embassy_futures::select::{Either3, Either4, select3, select4};
 use embassy_time::{Instant, Timer};
+use heapless::Vec;
 use wren_core::{
     ActiveTransport, CorneMatrixMap as Map, DynamicConfig, EngineOutputs, HidReport, KeymapEngine,
-    PowerCommand, PowerCommands, PowerManager, RpcRuntimeState, RpcSideEffect, ScanMode, SplitHalf,
-    SystemEvent,
+    PowerCommand, PowerCommands, PowerManager, PowerResidency, RpcRuntimeState, RpcSideEffect,
+    ScanMode, SplitHalf, SystemEvent,
 };
 use wren_protocol::{
-    MAX_BT_PROFILES, PowerPolicy, RpcResponse, SplitCentralCommand as Command,
-    SplitPeripheralEvent as Remote,
+    MAX_BT_PROFILES, PowerPolicy, PowerState, RpcRequest, RpcResponse,
+    SplitCentralCommand as Command, SplitKeyEdge, SplitPeripheralEvent as Remote,
 };
+
+/// Edges per split batch, as `SplitPeripheralEvent::KeyBatch` carries them.
+const BATCH: usize = 8;
+type Edges = Vec<SplitKeyEdge, BATCH>;
+
+/// A batch of edges. The link stamps the sequence number when it sends the
+/// batch, so it counts what went on air, after any merging.
+fn key_batch(edges: Edges) -> Remote {
+    Remote::KeyBatch { seq: 0, edges }
+}
+
+/// How long the peripheral waits for its `SleepAck` to be reported sent
+/// before sleeping anyway. Covers the link's own drain bound.
+const PERIPHERAL_ACK_TIMEOUT_MS: u64 = 2_000;
+
+/// Accounts power-tier residency and publishes tier changes. The stack
+/// canary is checked here too: a tier change is frequent enough to catch an
+/// overflow early and costs no wakeup of its own.
+struct Tier {
+    residency: PowerResidency,
+    state: PowerState,
+}
+impl Tier {
+    fn new(t: u64) -> Self {
+        Self {
+            residency: PowerResidency::new(PowerState::Active, t),
+            state: PowerState::Active,
+        }
+    }
+    fn observe(&mut self, state: PowerState, t: u64) {
+        if state == self.state {
+            return;
+        }
+        self.residency.on_state_change(state, t);
+        self.state = state;
+        POWER_STATE.sender().send(state);
+        corne::check_stack();
+    }
+}
 
 fn now() -> u64 {
     Instant::now().as_millis()
@@ -34,17 +75,13 @@ async fn deadline(ms: Option<u64>) {
 }
 
 fn send_report(route: ActiveTransport, report: HidReport) {
-    let queue = match route {
-        ActiveTransport::Usb => &USB_HID,
-        ActiveTransport::Ble => &BLE_HID,
+    // A suspended host can stop consuming without a disconnect. Never block
+    // the power/RPC loop behind it; `push_report` drops one stale report.
+    match route {
+        ActiveTransport::Usb => push_report(&USB_HID, report),
+        ActiveTransport::Ble => push_report(&BLE_HID, report),
         ActiveTransport::None => return,
     };
-    if queue.try_send(report).is_err() {
-        // A suspended host can stop consuming without a disconnect. Never
-        // deadlock the power/RPC loop behind it or leave a stale key held.
-        queue.clear();
-        let _ = queue.try_send(report);
-    }
 }
 fn command(slot: usize, cmd: Command) {
     let q = &SPLIT_CMD[slot];
@@ -109,8 +146,9 @@ fn apply(commands: PowerCommands, links: [bool; 2]) -> bool {
 struct Central<'a> {
     stack: &'a crate::ble::BleStack<'static>,
     power: PowerManager,
+    tier: Tier,
     engine: KeymapEngine,
-    config: DynamicConfig,
+    config: &'a mut DynamicConfig,
     rpc: RpcRuntimeState,
     store: &'a SharedStore,
     links: [bool; 2],
@@ -276,7 +314,7 @@ impl Central<'_> {
         if apply(self.power.on_activity(t, policy), self.links) {
             return true;
         }
-        let out = self.engine.handle_key_event(key, pressed, t, &self.config);
+        let out = self.engine.handle_key_event(key, pressed, t, self.config);
         self.emit(out, t)
     }
     fn split(&mut self, slot: u8, up: bool, t: u64) -> bool {
@@ -304,7 +342,7 @@ impl Central<'_> {
             let held = self.engine.pressed_keys() & Map::half_mask(half(slot));
             for key in 0..Map::KEY_COUNT {
                 if held & (1u64 << key) != 0 {
-                    let out = self.engine.handle_key_event(key, false, t, &self.config);
+                    let out = self.engine.handle_key_event(key, false, t, self.config);
                     if self.emit(out, t) {
                         return true;
                     }
@@ -354,7 +392,14 @@ impl Central<'_> {
                     RpcSideEffect::None,
                 )
             }
-            Ok(req) => wren_core::handle_rpc_request(req, &mut self.config, &mut self.rpc),
+            Ok(req) => {
+                if matches!(req, RpcRequest::GetDiagnostics) {
+                    // A read: it must not count as activity or touch the
+                    // power manager.
+                    self.rpc.diagnostics = Some(self.diagnostics(now()));
+                }
+                wren_core::handle_rpc_request(req, self.config, &mut self.rpc)
+            }
             Err(err) => (RpcResponse::Error(err), RpcSideEffect::None),
         };
         let mut sleep = false;
@@ -369,7 +414,7 @@ impl Central<'_> {
             sleep = apply(self.power.apply_policy(now(), p), self.links);
         }
         if effect.persists_config() {
-            let ok = self.store.lock().await.save_config(&self.config).await;
+            let ok = self.store.lock().await.save_config(self.config).await;
             r = self.rpc.finish_persist(ok);
         }
         if let RpcSideEffect::SetOutputMode(mode) = effect {
@@ -384,6 +429,19 @@ impl Central<'_> {
         );
         sleep
     }
+    fn diagnostics(&self, t: u64) -> wren_protocol::LinkDiagnostics {
+        let mut d = diag::snapshot();
+        d.active_slot = self.rpc.status.active_bt_profile;
+        (d.active_ms, d.short_idle_ms, d.deep_idle_ms) = self.tier.residency.snapshot(t);
+        d
+    }
+    /// Delivers every edge of a split batch in order, stopping if one of
+    /// them ends in sleep.
+    fn keys(&mut self, slot: u8, edges: &[SplitKeyEdge], t: u64) -> bool {
+        edges
+            .iter()
+            .any(|e| self.key(half(slot), e.row(), e.col(), e.pressed(), t))
+    }
 }
 fn half(slot: u8) -> SplitHalf {
     if slot == 0 {
@@ -394,7 +452,7 @@ fn half(slot: u8) -> SplitHalf {
 }
 
 pub async fn central(
-    config: DynamicConfig,
+    config: &mut DynamicConfig,
     store: &SharedStore,
     stack: &crate::ble::BleStack<'static>,
 ) {
@@ -402,6 +460,7 @@ pub async fn central(
     let mut c = Central {
         stack,
         power: PowerManager::central(t),
+        tier: Tier::new(t),
         discovery: PowerManager::central(t),
         engine: KeymapEngine::new(),
         config,
@@ -423,6 +482,7 @@ pub async fn central(
         if EVENTS.is_empty() && apply(c.power.tick(t, &c.config.power_policy), c.links) {
             break;
         }
+        c.tier.observe(c.power.state(), t);
         if cfg!(feature = "dongle") {
             // This manager only drives scanner duty. Keep its non-discovery
             // deadlines current; USB presence suppresses unrelated system-off.
@@ -460,7 +520,7 @@ pub async fn central(
         let t = now();
         let sleep = match event {
             Either4::Fourth(()) => {
-                let out = c.engine.tick(t, &c.config);
+                let out = c.engine.tick(t, c.config);
                 c.emit(out, t)
             }
             Either4::Second(usb) => {
@@ -494,6 +554,11 @@ pub async fn central(
                 {
                     c.key(half(slot), row, col, pressed, t)
                 }
+                Event::Remote(slot, Remote::KeyBatch { edges, .. })
+                    if c.links.get(slot as usize) == Some(&true) =>
+                {
+                    c.keys(slot, &edges, t)
+                }
                 Event::Remote(slot, Remote::BatteryLevel { percent, .. })
                     if c.links.get(slot as usize) == Some(&true) =>
                 {
@@ -522,6 +587,7 @@ pub async fn central(
                 _ => false,
             },
         };
+        c.tier.observe(c.power.state(), now());
         if sleep {
             break;
         }
@@ -530,63 +596,83 @@ pub async fn central(
 
 pub async fn peripheral() {
     let mut p = PowerManager::peripheral(now());
+    let mut tier = Tier::new(now());
     let mut policy = PowerPolicy::DEFAULT;
     let mut held = [[false; 6]; 4];
     let mut battery = (255, 0);
     let mut ack_timeout = None;
     let mut dirty_keys = 0u32;
+    // An event taken off the queue while gathering a batch, handled next.
+    let mut deferred: Option<Event> = None;
     loop {
         if apply(p.tick(now(), &policy), [false; 2]) {
             break;
         }
-        let due = [p.next_deadline_ms(&policy), ack_timeout]
-            .into_iter()
-            .flatten()
-            .min();
-        let flush = async {
-            if dirty_keys == 0 {
-                core::future::pending::<()>().await;
-            }
-            core::future::poll_fn(|cx| SPLIT_OUT.poll_ready_to_send(cx)).await;
-        };
-        let e = match select3(deadline(due), flush, EVENTS.receive()).await {
-            Either3::First(()) => {
-                if ack_timeout.is_some_and(|t| t <= now()) {
-                    break;
+        tier.observe(p.state(), now());
+        let e = if let Some(e) = deferred.take() {
+            e
+        } else {
+            let due = [p.next_deadline_ms(&policy), ack_timeout]
+                .into_iter()
+                .flatten()
+                .min();
+            let flush = async {
+                if dirty_keys == 0 {
+                    core::future::pending::<()>().await;
                 }
-                continue;
+                core::future::poll_fn(|cx| SPLIT_OUT.poll_ready_to_send(cx)).await;
+            };
+            match select3(deadline(due), flush, EVENTS.receive()).await {
+                Either3::First(()) => {
+                    if ack_timeout.is_some_and(|t| t <= now()) {
+                        break;
+                    }
+                    continue;
+                }
+                Either3::Second(()) => {
+                    // The final state of every key whose transitions did not
+                    // fit, oldest bit first.
+                    let mut edges = Edges::new();
+                    while dirty_keys != 0 && !edges.is_full() {
+                        let i = dirty_keys.trailing_zeros() as u8;
+                        let (row, col) = (i / 6, i % 6);
+                        let pressed = held[usize::from(row)][usize::from(col)];
+                        let _ = edges.push(SplitKeyEdge::new(row, col, pressed));
+                        dirty_keys &= !(1 << i);
+                    }
+                    let _ = SPLIT_OUT.try_send(key_batch(edges));
+                    continue;
+                }
+                Either3::Third(e) => e,
             }
-            Either3::Second(()) => {
-                let i = dirty_keys.trailing_zeros() as u8;
-                let row = i / 6;
-                let col = i % 6;
-                let _ = SPLIT_OUT.try_send(Remote::KeyEvent {
-                    row,
-                    col,
-                    pressed: held[row as usize][col as usize],
-                });
-                dirty_keys &= !(1 << i);
-                continue;
-            }
-            Either3::Third(e) => e,
         };
         let t = now();
         let cmds = match e {
-            Event::Local(k) => {
-                held[k.row as usize][k.col as usize] = k.pressed;
+            Event::Local(first) => {
+                // Every transition already queued (one matrix scan reports
+                // all of its edges before yielding) goes into one batch; no
+                // timer is added to wait for more.
+                let mut edges = Edges::new();
+                let mut next = Some(first);
+                while let Some(k) = next.take() {
+                    held[usize::from(k.row)][usize::from(k.col)] = k.pressed;
+                    let _ = edges.push(SplitKeyEdge::new(k.row, k.col, k.pressed));
+                    if edges.is_full() {
+                        break;
+                    }
+                    match EVENTS.try_receive() {
+                        Some(Event::Local(k)) => next = Some(k),
+                        other => deferred = other,
+                    }
+                }
                 if p.split_connected() {
                     // Bound latency and restore final switch states if an
                     // unusually slow peer stops draining the transition FIFO.
-                    if dirty_keys != 0
-                        || SPLIT_OUT
-                            .try_send(Remote::KeyEvent {
-                                row: k.row,
-                                col: k.col,
-                                pressed: k.pressed,
-                            })
-                            .is_err()
-                    {
-                        dirty_keys |= 1 << (k.row * 6 + k.col);
+                    let bits = edges
+                        .iter()
+                        .fold(0u32, |bits, e| bits | 1 << (e.row() * 6 + e.col()));
+                    if dirty_keys != 0 || SPLIT_OUT.try_send(key_batch(edges)).is_err() {
+                        dirty_keys |= bits;
                     }
                 }
                 p.on_activity(t, &policy)
@@ -595,16 +681,20 @@ pub async fn peripheral() {
                 SPLIT_OUT.clear();
                 dirty_keys = 0;
                 if up {
+                    let mut edges = Edges::new();
                     for (r, row) in held.iter().enumerate() {
                         for (c, down) in row.iter().enumerate() {
                             if *down {
-                                let _ = SPLIT_OUT.try_send(Remote::KeyEvent {
-                                    row: r as u8,
-                                    col: c as u8,
-                                    pressed: true,
-                                });
+                                if edges.is_full() {
+                                    let _ =
+                                        SPLIT_OUT.try_send(key_batch(core::mem::take(&mut edges)));
+                                }
+                                let _ = edges.push(SplitKeyEdge::new(r as u8, c as u8, true));
                             }
                         }
+                    }
+                    if !edges.is_empty() {
+                        let _ = SPLIT_OUT.try_send(key_batch(edges));
                     }
                     let _ = SPLIT_OUT.try_send(Remote::BatteryLevel {
                         percent: battery.0,
@@ -629,7 +719,7 @@ pub async fn peripheral() {
                 Command::EnterSleep => {
                     SPLIT_OUT.clear();
                     let _ = SPLIT_OUT.try_send(Remote::SleepAck);
-                    ack_timeout = Some(t + 1000);
+                    ack_timeout = Some(t + PERIPHERAL_ACK_TIMEOUT_MS);
                     continue;
                 }
                 Command::SetTxPower(dbm) => {

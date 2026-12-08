@@ -10,6 +10,16 @@ rc-clock = []
 dongle = []
 left-satellite = []
 split-recovery = []
+# Leave P0.13 (VCC switch on nice!nano v2) floating instead of driving it low,
+# for early SuperMini clones whose 5.6 kOhm pull-up would otherwise draw
+# ~650 uA through the driven pin.
+ext-power-high-z = []
+# Enable the REG0 (VDDH) DC/DC stage. Only for boards with the DCCH inductor
+# fitted; enabling it without one browns out the regulator.
+reg0-dcdc = []
+# nRF52840 anomaly 246 workaround (intermittent ~350 uA in System ON idle);
+# costs up to 40 uA while the 16 MHz clock runs, so it is opt-in.
+errata-246 = []
 
 # Never built or distributed as an ordinary keyboard image.
 [[bin]]
@@ -30,14 +40,17 @@ nrf-sdc = { version = "0.4.0", features = ["nrf52840", "central", "peripheral", 
 # nrf-sdc does not implement the optional raw remote-parameter-request reply
 # commands; leave that event mask disabled and use normal LL/L2CAP updates.
 # The packet pool is sized for the central half's five links (four hosts and
-# the other half) reconnecting or pairing at the same time.
-trouble-host = { version = "0.8.0", default-features = false, features = ["default", "central", "peripheral", "scan", "gatt", "derive", "security", "security-p256-cortex-m4", "serde", "subrating", "default-packet-pool-mtu-251", "default-packet-pool-size-32", "gatt-client-notification-queue-size-16"] }
+# the other half) reconnecting or pairing at the same time, with headroom so
+# a typing burst never meets a transiently empty pool. The L2CAP TX queue
+# absorbs a burst of HID notifications per link without backpressure into
+# the reports loop; the connection event queue keeps parameter, PHY and
+# subrate events from being dropped while a link is busy.
+trouble-host = { version = "0.8.0", default-features = false, features = ["default", "central", "peripheral", "scan", "gatt", "derive", "security", "security-p256-cortex-m4", "serde", "subrating", "default-packet-pool-mtu-251", "default-packet-pool-size-64", "gatt-client-notification-queue-size-32", "l2cap-tx-queue-size-32", "connection-event-queue-size-8"] }
 bt-hci = "0.10"
 sequential-storage = { version = "8.0.2", default-features = false, features = ["postcard", "heapless-09"] }
 embedded-storage-async = "0.4.1"
 cortex-m = "0.7.10"
 cortex-m-rt = { version = "0.7.7", features = ["set-vtor", "set-sp"] }
-panic-halt = "1.0.0"
 static_cell = "2.1.1"
 heapless = { version = "0.9.4", default-features = false, features = ["serde"] }
 postcard = { version = "1.2.0", default-features = false }

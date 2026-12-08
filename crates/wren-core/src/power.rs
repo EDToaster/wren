@@ -123,8 +123,11 @@ impl PowerResidency {
 }
 
 /// How long the central waits for the peripheral's sleep acknowledgement
-/// before entering System OFF anyway, in milliseconds.
-pub const SLEEP_ACK_GRACE_MS: u64 = 500;
+/// before entering System OFF anyway, in milliseconds. A deep-idle split
+/// link with peripheral latency 4 at subrate 16 is listened to only every
+/// 600 ms (1.2 s at a dongle's 15 ms interval), and the command and its
+/// acknowledgement each wait for such an event.
+pub const SLEEP_ACK_GRACE_MS: u64 = 2_500;
 
 /// How long scanning stays [`ScanMode::Fast`] before it drops to
 /// [`ScanMode::Slow`], in milliseconds.

@@ -8,7 +8,7 @@ use embassy_nrf::{
     Peri,
     gpio::{Level, OutputDrive, Pull},
     peripherals,
-    saadc::{ChannelConfig, VddhDiv5Input},
+    saadc::{ChannelConfig, Time, VddhDiv5Input},
 };
 use embassy_nrf::{
     config::{Config, HfclkSource, LfclkSource},
@@ -26,7 +26,11 @@ pub(crate) struct Board {
     pub(crate) adc: Peri<'static, peripherals::SAADC>,
     pub(crate) usbd: Peri<'static, peripherals::USBD>,
     // Retain pin ownership for the whole boot: dropping Output disconnects it.
-    _power_led: [Output<'static>; 2],
+    /// P0.13 driven low switches the nice!nano's external VCC off; `None`
+    /// leaves it floating (`ext-power-high-z`).
+    _vcc_off: Option<Output<'static>>,
+    #[cfg_attr(not(feature = "split-recovery"), allow(dead_code))]
+    pub(crate) led: Output<'static>,
 }
 
 #[embassy_executor::task]
@@ -35,11 +39,14 @@ async fn mpsl_task(mpsl: &'static Radio) -> ! {
 }
 
 pub(crate) fn init<const CENTRAL: bool>(spawner: Spawner) -> Board {
+    apply_errata();
+    crate::panic::on_boot();
     let p = embassy_nrf::init(config());
     let output = |pin: Peri<'static, embassy_nrf::gpio::AnyPin>| {
         Output::new(pin, Level::Low, OutputDrive::Standard)
     };
-    let power_led = [output(p.P0_13.into()), output(p.P0_15.into())];
+    let vcc_off = (!cfg!(feature = "ext-power-high-z")).then(|| output(p.P0_13.into()));
+    let led = output(p.P0_15.into());
     let rows = [
         p.P0_22.into(),
         p.P0_24.into(),
@@ -85,7 +92,8 @@ pub(crate) fn init<const CENTRAL: bool>(spawner: Spawner) -> Board {
         pins,
         adc: p.SAADC,
         usbd: p.USBD,
-        _power_led: power_led,
+        _vcc_off: vcc_off,
+        led,
     }
 }
 
@@ -99,7 +107,7 @@ pub fn config() -> Config {
     } else {
         LfclkSource::ExternalXtal
     };
-    cfg.dcdc.reg0 = false;
+    cfg.dcdc.reg0 = cfg!(feature = "reg0-dcdc");
     cfg.dcdc.reg1 = true;
     cfg.dcdc.reg0_voltage = None;
     cfg.gpiote_interrupt_priority = Priority::P6;
@@ -122,8 +130,53 @@ pub fn enter_bootloader() -> ! {
     pac::POWER
         .gpregret()
         .write(|w| w.set_gpregret(BOOTLOADER_GPREGRET_MAGIC));
+    sys_reset()
+}
+
+/// Soft reset with every RAM section powered again first.
+pub fn sys_reset() -> ! {
+    restore_ram_power();
     cortex_m::peripheral::SCB::sys_reset()
 }
+
+/// Powers every RAM section back on (System ON).
+///
+/// `RAM[n].POWER` are retained registers: soft reset, CPU lockup and wake
+/// from System OFF all leave them as they were, and the bootloader runs
+/// before this image on every reset. Anything that resets or enters System
+/// OFF after [`power_down_unused_ram`] must call this first.
+pub fn restore_ram_power() {
+    for n in 0..9 {
+        pac::POWER
+            .ram(n)
+            .powerset()
+            .write_value(pac::power::regs::Power(0x0000_FFFF));
+    }
+    cortex_m::asm::dsb();
+}
+
+// Backstop for resets that cannot restore RAM power first (CPU lockup):
+// runs from `Reset` before `.data`/`.bss` are initialized, so it must not
+// touch RAM. Writes 0xFFFF (every S[i]POWER bit) to RAM[0..9].POWERSET.
+core::arch::global_asm!(
+    ".section .text.__pre_init,\"ax\",%progbits",
+    ".global __pre_init",
+    ".type __pre_init,%function",
+    ".thumb_func",
+    "__pre_init:",
+    "movw r0, #0x0904",
+    "movt r0, #0x4000",
+    "movw r1, #0xFFFF",
+    "movs r2, #9",
+    "1:",
+    "str r1, [r0]",
+    "adds r0, #0x10",
+    "subs r2, #1",
+    "bne 1b",
+    "dsb",
+    "bx lr",
+    ".size __pre_init, . - __pre_init",
+);
 
 /// Physically installed maintenance image, not callable from normal firmware.
 /// Does not start an advertiser or scanner, read keymaps, or remove host LTKs.
@@ -136,7 +189,7 @@ pub async fn forget_split_bonds(spawner: Spawner) -> ! {
         if !store.clear_bond(SPLIT_BOND_BASE + slot).await || !store.clear_peer(slot).await {
             // Report failure rather than rebooting to the "completed" prompt.
             // The operation is idempotent and can be retried after reset.
-            b._power_led[1].set_high();
+            b.led.set_high();
             core::future::pending::<()>().await;
         }
     }
@@ -153,10 +206,28 @@ pub fn enter_system_off(mut pins: MatrixPins) -> ! {
     for col in &mut pins.cols {
         col.set_high();
     }
-    for (port, index) in [(pac::P0, 22), (pac::P0, 24), (pac::P1, 0), (pac::P0, 11)] {
+    for (port, index) in ROW_PINS {
         port.pin_cnf(index)
             .modify(|w| w.set_sense(pac::gpio::vals::Sense::High));
     }
+    system_off()
+}
+
+/// Matrix rows (inputs with pull-down) and columns (outputs), as `init` maps
+/// them, for code that cannot go through the HAL.
+const ROW_PINS: [(pac::gpio::Gpio, usize); 4] =
+    [(pac::P0, 22), (pac::P0, 24), (pac::P1, 0), (pac::P0, 11)];
+const COL_PINS: [(pac::gpio::Gpio, usize); 6] = [
+    (pac::P0, 31),
+    (pac::P0, 29),
+    (pac::P0, 2),
+    (pac::P1, 15),
+    (pac::P1, 13),
+    (pac::P1, 11),
+];
+
+fn system_off() -> ! {
+    restore_ram_power();
     pac::P0
         .latch()
         .write_value(pac::gpio::regs::Latch(u32::MAX));
@@ -168,6 +239,27 @@ pub fn enter_system_off(mut pins: MatrixPins) -> ! {
     loop {
         cortex_m::asm::wfe();
     }
+}
+
+/// System OFF from the panic handler, which owns no pins and cannot trust
+/// any driver state: every column is driven high and every row armed to
+/// wake on a key press, so the next press boots afresh.
+pub(crate) fn panic_system_off() -> ! {
+    use embassy_nrf::interrupt::typelevel::Interrupt as _;
+    embassy_nrf::interrupt::typelevel::GPIOTE::disable();
+    for (port, index) in COL_PINS {
+        port.outset().write(|w| w.set_pin(index, true));
+        port.dirset().write(|w| w.set_pin(index, true));
+    }
+    for (port, index) in ROW_PINS {
+        port.pin_cnf(index).write(|w| {
+            w.set_dir(pac::gpio::vals::Dir::Input);
+            w.set_input(pac::gpio::vals::Input::Connect);
+            w.set_pull(pac::gpio::vals::Pull::Pulldown);
+            w.set_sense(pac::gpio::vals::Sense::High);
+        });
+    }
+    system_off()
 }
 
 /// Piecewise-linear resting LiPo estimate; charging or physically implausible
@@ -200,12 +292,12 @@ pub async fn battery(mut peripheral: Peri<'_, peripherals::SAADC>) -> ! {
         SAMPLE.wait().await;
         let mut sample = [0i16];
         {
-            let mut adc = Saadc::new(
-                peripheral.reborrow(),
-                Irqs,
-                Default::default(),
-                [ChannelConfig::single_ended(VddhDiv5Input)],
-            );
+            // 40 us acquisition, as ZMK uses: VDDH/5 has a high source
+            // impedance and 10 us under-reads it. The cost is one sample's
+            // worth of extra SAADC time per battery interval.
+            let mut channel = ChannelConfig::single_ended(VddhDiv5Input);
+            channel.time = Time::_40US;
+            let mut adc = Saadc::new(peripheral.reborrow(), Irqs, Default::default(), [channel]);
             adc.calibrate().await;
             adc.sample(&mut sample).await;
         } // Disable the SAADC and disconnect its analog channel between samples.
@@ -218,4 +310,106 @@ pub async fn battery(mut peripheral: Peri<'_, peripherals::SAADC>) -> ! {
         };
         EVENTS.send(Event::Battery(pct, mv)).await;
     }
+}
+
+/// Anomaly workarounds that the HAL does not apply. Runs first after reset.
+fn apply_errata() {
+    #[cfg(feature = "errata-246")]
+    // SAFETY: Nordic's documented anomaly 246 workaround register; written
+    // once after reset, before any peripheral is used.
+    unsafe {
+        core::ptr::write_volatile(0x4007_AC84 as *mut u32, 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unused RAM.
+// ---------------------------------------------------------------------------
+
+/// The Adafruit bootloader keeps its double-reset word at 0x2000_7F7C. The
+/// section holding it is never powered down, whatever the static layout.
+const BOOTLOADER_RAM_END: u32 = 0x2000_8000;
+
+/// Stack reservation chosen by `guard_ram`; 0 until then.
+static RESERVE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Paints the stack canary and powers down the RAM outside static data and a
+/// `reserve`-byte stack. Called once, early at boot.
+pub fn guard_ram(reserve: u32) {
+    RESERVE.store(reserve, core::sync::atomic::Ordering::Relaxed);
+    paint_stack_canary(reserve);
+    power_down_unused_ram(reserve);
+}
+
+/// Panics (resetting through the boot-loop guard) if the stack reached the
+/// floor of its reservation, beyond which RAM may be unpowered.
+pub fn check_stack() {
+    let reserve = RESERVE.load(core::sync::atomic::Ordering::Relaxed);
+    if reserve != 0 && !stack_canary_intact(reserve) {
+        panic!("stack reservation exceeded");
+    }
+}
+
+/// Number of canary words painted at the floor of the stack reservation.
+const CANARY_WORDS: usize = 16;
+const CANARY: u32 = 0xDEAD_BEEF;
+
+fn stack_floor(reserve: u32) -> u32 {
+    unsafe extern "C" {
+        static _stack_start: u8;
+    }
+    ((&raw const _stack_start) as u32).saturating_sub(reserve)
+}
+
+/// Turns off System ON power for RAM sections that lie wholly between the
+/// end of static data (`__euninit`) and the floor of a `reserve`-byte stack.
+/// Retention stays off, so those sections hold nothing from then on.
+/// The setting survives soft resets and System OFF; see
+/// [`restore_ram_power`].
+/// `reserve` must cover the worst-case stack with margin; see
+/// `tools/analyze_firmware.py`. Returns the number of bytes powered down.
+pub fn power_down_unused_ram(reserve: u32) -> u32 {
+    unsafe extern "C" {
+        static __euninit: u8;
+    }
+    let lo = ((&raw const __euninit) as u32).max(BOOTLOADER_RAM_END);
+    let hi = stack_floor(reserve);
+    let mut off = 0;
+    for n in 0..9usize {
+        // RAM0..RAM7: two 4 KiB sections; RAM8: six 32 KiB sections.
+        let (base, size, count) = if n < 8 {
+            (0x2000_0000 + n as u32 * 0x2000, 0x1000, 2)
+        } else {
+            (0x2001_0000, 0x8000, 6)
+        };
+        let mut clear = pac::power::regs::Power(0);
+        for s in 0..count {
+            let start = base + s as u32 * size;
+            if start >= lo && start + size <= hi {
+                clear.set_s_power(s, true);
+                off += size;
+            }
+        }
+        if clear.0 != 0 {
+            pac::POWER.ram(n).powerclr().write_value(clear);
+        }
+    }
+    off
+}
+
+/// A stack that grew past its reservation writes into powered-down RAM and
+/// loses data silently; the canary turns that into a detectable event.
+pub fn paint_stack_canary(reserve: u32) {
+    let floor = stack_floor(reserve) as *mut u32;
+    for i in 0..CANARY_WORDS {
+        // SAFETY: the floor of the reservation is below every live frame at
+        // boot and inside RAM that stays powered.
+        unsafe { floor.add(i).write_volatile(CANARY) };
+    }
+}
+
+pub fn stack_canary_intact(reserve: u32) -> bool {
+    let floor = stack_floor(reserve) as *const u32;
+    // SAFETY: as for `paint_stack_canary`.
+    (0..CANARY_WORDS).all(|i| unsafe { floor.add(i).read_volatile() } == CANARY)
 }
