@@ -4,8 +4,10 @@
 //! leaving the keyboard spinning at full CPU current until the battery is
 //! flat. A fault that recurs on every boot would turn that into a reset loop
 //! with the radio coming up each time, so rapid panics are counted in
-//! `GPREGRET2` and the third in a row enters System OFF instead. A key press
-//! (row SENSE), USB or the reset button starts over with a clean count.
+//! `GPREGRET2` and the third in a row enters System OFF instead. That System
+//! OFF arms no key wake, so a held or stuck key cannot restart the loop:
+//! the reset button or plugging in USB starts over with a clean count.
+//! A HardFault or an unexpected interrupt takes the same path as a panic.
 //!
 //! `GPREGRET` is left alone: the Adafruit bootloader reads its DFU magics
 //! (0xB1, 0xA8, 0x4E, 0x57, 0x6D) there. It does not use `GPREGRET2`.
@@ -58,6 +60,22 @@ pub async fn healthy() -> ! {
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
+    fault()
+}
+
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_: &cortex_m_rt::ExceptionFrame) -> ! {
+    fault()
+}
+
+#[cortex_m_rt::exception]
+unsafe fn DefaultHandler(_: i16) -> ! {
+    fault()
+}
+
+/// Bounded reset for every unrecoverable fault; RAM power is restored on
+/// either path.
+fn fault() -> ! {
     cortex_m::interrupt::disable();
     let n = count().saturating_add(1);
     set_count(n);

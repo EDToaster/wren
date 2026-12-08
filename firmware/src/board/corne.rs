@@ -153,6 +153,7 @@ pub fn restore_ram_power() {
             .write_value(pac::power::regs::Power(0x0000_FFFF));
     }
     cortex_m::asm::dsb();
+    cortex_m::asm::isb();
 }
 
 // Backstop for resets that cannot restore RAM power first (CPU lockup):
@@ -174,6 +175,7 @@ core::arch::global_asm!(
     "subs r2, #1",
     "bne 1b",
     "dsb",
+    "isb",
     "bx lr",
     ".size __pre_init, . - __pre_init",
 );
@@ -241,22 +243,23 @@ fn system_off() -> ! {
     }
 }
 
-/// System OFF from the panic handler, which owns no pins and cannot trust
-/// any driver state: every column is driven high and every row armed to
-/// wake on a key press, so the next press boots afresh.
+/// System OFF after repeated faults, which owns no pins and cannot trust
+/// any driver state. Fails closed: no key can wake it, so a held or stuck
+/// key cannot restart a fault loop. Columns are driven low and rows have no
+/// SENSE; only the reset button or VBUS (plugging in USB) wakes the chip.
 pub(crate) fn panic_system_off() -> ! {
     use embassy_nrf::interrupt::typelevel::Interrupt as _;
     embassy_nrf::interrupt::typelevel::GPIOTE::disable();
     for (port, index) in COL_PINS {
-        port.outset().write(|w| w.set_pin(index, true));
+        port.outclr().write(|w| w.set_pin(index, true));
         port.dirset().write(|w| w.set_pin(index, true));
     }
     for (port, index) in ROW_PINS {
         port.pin_cnf(index).write(|w| {
             w.set_dir(pac::gpio::vals::Dir::Input);
-            w.set_input(pac::gpio::vals::Input::Connect);
+            w.set_input(pac::gpio::vals::Input::Disconnect);
             w.set_pull(pac::gpio::vals::Pull::Pulldown);
-            w.set_sense(pac::gpio::vals::Sense::High);
+            w.set_sense(pac::gpio::vals::Sense::Disabled);
         });
     }
     system_off()
@@ -330,15 +333,62 @@ fn apply_errata() {
 /// section holding it is never powered down, whatever the static layout.
 const BOOTLOADER_RAM_END: u32 = 0x2000_8000;
 
-/// Stack reservation chosen by `guard_ram`; 0 until then.
+/// Stack reservation chosen by `guard_ram`; 0 until then, and 0 for good if
+/// the reservation failed validation.
 static RESERVE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+const RAM_START: u32 = 0x2000_0000;
+const RAM_END: u32 = 0x2004_0000;
+/// Headroom the live stack pointer must keep above the canary at boot.
+const BOOT_SP_MARGIN: u32 = 512;
+
+/// The floor of a `reserve`-byte stack reservation, if powering down below it
+/// and painting a canary there is safe right now: a 4 KiB multiple below
+/// 256 KiB, inside RAM, above all static data, and with the canary well
+/// below every live frame. `None` means leave RAM alone.
+fn checked_floor(reserve: u32) -> Option<u32> {
+    unsafe extern "C" {
+        static _stack_start: u8;
+        static __euninit: u8;
+    }
+    if reserve < 4096 || !reserve.is_multiple_of(4096) || reserve >= 256 * 1024 {
+        return None;
+    }
+    let start = (&raw const _stack_start) as u32;
+    let static_end = (&raw const __euninit) as u32;
+    let floor = start.checked_sub(reserve)?;
+    let canary_end = floor.checked_add(CANARY_BYTES)?;
+    let sp = cortex_m::register::msp::read();
+    let ok = floor >= RAM_START
+        && start <= RAM_END
+        && floor >= static_end
+        && canary_end <= sp.saturating_sub(BOOT_SP_MARGIN)
+        && canary_end <= start;
+    ok.then_some(floor)
+}
+
 /// Paints the stack canary and powers down the RAM outside static data and a
-/// `reserve`-byte stack. Called once, early at boot.
-pub fn guard_ram(reserve: u32) {
-    RESERVE.store(reserve, core::sync::atomic::Ordering::Relaxed);
-    paint_stack_canary(reserve);
-    power_down_unused_ram(reserve);
+/// `reserve`-byte stack. Returns the bytes powered down; nothing happens
+/// (0) if `reserve` fails [`checked_floor`].
+///
+/// # Safety
+///
+/// Call once, early at boot, from thread mode. Interrupt handlers may run;
+/// their frames are part of the worst case below.
+/// `reserve` must cover the image's worst-case stack, interrupts included,
+/// with margin (`tools/analyze_firmware.py`); RAM below the reservation is
+/// unpowered from then on, and nothing may use it.
+pub(crate) unsafe fn guard_ram(reserve: u32) -> u32 {
+    if checked_floor(reserve).is_none() {
+        return 0;
+    }
+    // SAFETY: `reserve` is validated and the caller upholds the rest.
+    unsafe {
+        paint_stack_canary(reserve);
+        let off = power_down_unused_ram(reserve);
+        RESERVE.store(reserve, core::sync::atomic::Ordering::Relaxed);
+        off
+    }
 }
 
 /// Panics (resetting through the boot-loop guard) if the stack reached the
@@ -352,33 +402,33 @@ pub fn check_stack() {
 
 /// Number of canary words painted at the floor of the stack reservation.
 const CANARY_WORDS: usize = 16;
+const CANARY_BYTES: u32 = CANARY_WORDS as u32 * 4;
 const CANARY: u32 = 0xDEAD_BEEF;
-
-fn stack_floor(reserve: u32) -> u32 {
-    unsafe extern "C" {
-        static _stack_start: u8;
-    }
-    ((&raw const _stack_start) as u32).saturating_sub(reserve)
-}
 
 /// Turns off System ON power for RAM sections that lie wholly between the
 /// end of static data (`__euninit`) and the floor of a `reserve`-byte stack.
 /// Retention stays off, so those sections hold nothing from then on.
 /// The setting survives soft resets and System OFF; see
-/// [`restore_ram_power`].
-/// `reserve` must cover the worst-case stack with margin; see
-/// `tools/analyze_firmware.py`. Returns the number of bytes powered down.
-pub fn power_down_unused_ram(reserve: u32) -> u32 {
+/// [`restore_ram_power`]. Returns the bytes powered down; does nothing (0)
+/// if `reserve` fails [`checked_floor`].
+///
+/// # Safety
+///
+/// As for [`guard_ram`]: `reserve` must cover the worst-case stack with
+/// margin, and nothing may use RAM below it afterwards.
+pub(crate) unsafe fn power_down_unused_ram(reserve: u32) -> u32 {
     unsafe extern "C" {
         static __euninit: u8;
     }
+    let Some(hi) = checked_floor(reserve) else {
+        return 0;
+    };
     let lo = ((&raw const __euninit) as u32).max(BOOTLOADER_RAM_END);
-    let hi = stack_floor(reserve);
     let mut off = 0;
     for n in 0..9usize {
         // RAM0..RAM7: two 4 KiB sections; RAM8: six 32 KiB sections.
         let (base, size, count) = if n < 8 {
-            (0x2000_0000 + n as u32 * 0x2000, 0x1000, 2)
+            (RAM_START + n as u32 * 0x2000, 0x1000, 2)
         } else {
             (0x2001_0000, 0x8000, 6)
         };
@@ -394,22 +444,36 @@ pub fn power_down_unused_ram(reserve: u32) -> u32 {
             pac::POWER.ram(n).powerclr().write_value(clear);
         }
     }
+    cortex_m::asm::dsb();
+    cortex_m::asm::isb();
     off
 }
 
 /// A stack that grew past its reservation writes into powered-down RAM and
 /// loses data silently; the canary turns that into a detectable event.
-pub fn paint_stack_canary(reserve: u32) {
-    let floor = stack_floor(reserve) as *mut u32;
+/// Does nothing if `reserve` fails [`checked_floor`].
+///
+/// # Safety
+///
+/// Nothing else may own the 64 bytes at the floor of the reservation.
+pub(crate) unsafe fn paint_stack_canary(reserve: u32) {
+    let Some(floor) = checked_floor(reserve) else {
+        return;
+    };
+    let floor = floor as *mut u32;
     for i in 0..CANARY_WORDS {
-        // SAFETY: the floor of the reservation is below every live frame at
-        // boot and inside RAM that stays powered.
+        // SAFETY: `checked_floor` puts the canary inside powered RAM, above
+        // static data and below every live frame; the caller owns it.
         unsafe { floor.add(i).write_volatile(CANARY) };
     }
 }
 
-pub fn stack_canary_intact(reserve: u32) -> bool {
-    let floor = stack_floor(reserve) as *const u32;
-    // SAFETY: as for `paint_stack_canary`.
+/// Only called with a reservation `guard_ram` validated and painted.
+fn stack_canary_intact(reserve: u32) -> bool {
+    unsafe extern "C" {
+        static _stack_start: u8;
+    }
+    let floor = ((&raw const _stack_start) as u32).wrapping_sub(reserve) as *const u32;
+    // SAFETY: as for `paint_stack_canary`; the words stay powered.
     (0..CANARY_WORDS).all(|i| unsafe { floor.add(i).read_volatile() } == CANARY)
 }

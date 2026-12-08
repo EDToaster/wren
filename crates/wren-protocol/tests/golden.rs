@@ -557,11 +557,32 @@ fn split_peripheral_event() {
         "SplitPeripheralEvent::KeyBatch",
         &SplitPeripheralEvent::KeyBatch {
             seq: 255,
+            pressed_mask: 0x00FF_FFFF,
             edges: (0..8)
                 .map(|row| wren_protocol::SplitKeyEdge::new(row, 7 - row, row % 2 == 0))
                 .collect(),
         },
-        "04 ff 08 b8 31 aa 23 9c 15 8e 07",
+        "04 ff ff ff ff 07 08 b8 31 aa 23 9c 15 8e 07",
+    );
+    assert_golden(
+        "SplitPeripheralEvent::KeyBatch (empty confirmation)",
+        &SplitPeripheralEvent::KeyBatch {
+            seq: 0,
+            pressed_mask: 0,
+            edges: heapless::Vec::new(),
+        },
+        "04 00 00 00",
+    );
+    assert_golden(
+        "SplitPeripheralEvent::KeyBatch (longest)",
+        &SplitPeripheralEvent::KeyBatch {
+            seq: 7,
+            pressed_mask: u32::MAX,
+            edges: (0..8)
+                .map(|row| wren_protocol::SplitKeyEdge::new(row, 7 - row, row % 2 == 0))
+                .collect(),
+        },
+        "04 07 ff ff ff ff 0f 08 b8 31 aa 23 9c 15 8e 07",
     );
     assert_golden(
         "SplitPeripheralEvent::KeyEvent",
@@ -725,7 +746,7 @@ fn decode_rejects_malformed_input() {
     );
     assert_eq!(decode_split_event(&hex("05")), Err(CodecError::Malformed));
     assert_eq!(
-        decode_split_event(&hex("04 00 09 00 00 00 00 00 00 00 00 00")),
+        decode_split_event(&hex("04 00 00 09 00 00 00 00 00 00 00 00 00")),
         Err(CodecError::Malformed)
     );
     assert_eq!(decode_split_command(&hex("05")), Err(CodecError::Malformed));

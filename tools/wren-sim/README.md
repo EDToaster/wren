@@ -16,11 +16,11 @@ Each four-second trace has 10, 20 or 40 physical taps/second, with deterministic
 
 | Timing assumption | Baseline configuration (c60e756) | Optimized configuration |
 | --- | --- | --- |
-| Held-key scan | 6 ms | 1 ms for 50 ms following an edge, 4 ms to 300 ms, then 10 ms |
+| Held-key scan | 6 ms | 1 ms for 50 ms following an edge, 3 ms to 300 ms, then 6 ms |
 | Split data | One edge per eligible anchor, subrate stuck at 4 or 16 | Up to 8 per notification; first data opens 3 continuation anchors; the modeled factor-1 update converges at the second anchor |
 | Host event, first scenario | Rejected request: 45 ms, 1 report/event | Granted 15 ms, 4 reports/event |
 | Host event, second scenario | Rejected request: 30 ms, 1 report/event | Granted 7.5 ms, 6 reports/event |
-| Host slot backlog | 48 reports; overflow discards backlog and keeps latest | 48 reports; at capacity the producer waits |
+| Host slot backlog | 48 reports; overflow discards backlog and keeps latest | 64 reports; at capacity the oldest report is evicted |
 
 Neither the rejected parameters nor these per-event service limits are guarantees about a host OS. The split anchor is 7.5 ms; the initial idle factor matches between configurations. The baseline models saturation of the 48-entry split and 32-entry event queues together: when a producer stalls, physical taps between scans may never be captured. It is not a cycle-accurate Embassy scheduler. The optimized workload does not saturate upstream queues. Percentiles use physical edge to host delivery time, among delivered reports. Dropped counts include both uncaptured physical transitions and discarded HID reports. Drain is last physical transition to last delivered report; throughput includes drain. Slow baseline tails under overload are queued work, not normal key-to-air times. The benchmark includes neither host OS input scheduling nor RF loss.
 

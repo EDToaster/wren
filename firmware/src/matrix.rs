@@ -8,13 +8,14 @@ use embassy_time::{Duration, Instant, Timer};
 use wren_core::Debouncer;
 
 /// Held-key rescan period by time since the last debounced edge: rolls and
-/// chords right after an edge get the full 1 ms resolution, a key that has
-/// been held for a while is only watched for its release.
+/// chords right after an edge get the full 1 ms resolution, and a key held
+/// for a while is never scanned less often than the old fixed 6 ms, so a
+/// tap made while holding Shift is seen at least as quickly as before.
 const HOLD_FAST_WINDOW_MS: u64 = 50;
 const HOLD_MID_WINDOW_MS: u64 = 300;
 const HOLD_FAST_PERIOD_MS: u64 = 1;
-const HOLD_MID_PERIOD_MS: u64 = 4;
-const HOLD_SLOW_PERIOD_MS: u64 = 10;
+const HOLD_MID_PERIOD_MS: u64 = 3;
+const HOLD_SLOW_PERIOD_MS: u64 = 6;
 
 fn hold_period_ms(since_edge_ms: u64) -> u64 {
     if since_edge_ms < HOLD_FAST_WINDOW_MS {

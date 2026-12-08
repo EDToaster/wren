@@ -2,6 +2,8 @@
 
 Output of `cargo run --manifest-path tools/wren-sim/Cargo.toml --release` for the supplied traces. These are simulated, not measured on a keyboard. See [model assumptions](README.md) before comparing hardware, especially the constant board load and the injected split/host failure cases.
 
+The "after" host queue models the firmware's `bus::HID_QUEUE`: 64 reports, and a full queue evicts only its oldest report (`bus::push_report`). The "before" queue keeps the baseline's 48 reports that were all cleared when full. Split key batches carry the sender's `pressed_mask`. "after" drops are 0 in every row, so the deeper queue never filled, and the held-key cadence is 1 / 3 / 6 ms; every figure is unchanged from the run with 48 slots and the 1 / 4 / 10 ms cadence, as the deeper queue never fills and no trace hold outlasts the 1 ms window.
+
 ```text
 BLE HID model — each cell before→after; interval in ms, latency in ms, delivered reports/s
 host ms    pattern    taps/s    p50        p95         p99         drain       drops       reports/s

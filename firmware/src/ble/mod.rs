@@ -34,6 +34,11 @@ pub const PPCP_ATTRIBUTES: usize = 2;
 
 /// The GAP service `GapConfig::build` emits, plus PPCP inside the same
 /// 0x1800 group, followed by the GATT service. Pass to `Server::new`.
+///
+/// PPCP belongs in the one GAP service (Core v5.4, Vol 3, Part C, 12.3), so
+/// it cannot be appended at the end. Its two attributes shift every later
+/// handle by +2 relative to images without it; bonded hosts cache handles
+/// and must forget and re-pair once after this upgrade (`BRINGUP.md`).
 pub fn gap_table<'d, M: embassy_sync::blocking_mutex::raw::RawMutex, const MAX: usize>(
     name: &'d str,
     appearance: &'d trouble_host::prelude::BluetoothUuid16,
@@ -57,42 +62,19 @@ pub type BleStack<'a> = Stack<'a, SoftdeviceController<'static>, DefaultPacketPo
 pub type Radio = MultiprotocolServiceLayer<'static>;
 static SHORT_EVENTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Connection event lengths, applied by the controller to each connection
-/// as it is created. The split link carries one short notification per
-/// event; a host link may carry a report, a battery update and RPC.
-pub const SPLIT_EVENT_LENGTH_US: u32 = 1_250;
-pub const HOST_EVENT_LENGTH_US: u32 = 2_500;
-
-/// Nordic's event length is a controller-wide setting latched when a
-/// connection is created or a connectable advertiser starts (sdc_hci_vs.h),
-/// so the split connector and the host advertiser take turns holding it
-/// until their command has gone to the controller.
-static EVENT_LENGTH: embassy_sync::mutex::Mutex<
-    embassy_sync::blocking_mutex::raw::ThreadModeRawMutex,
-    (),
-> = embassy_sync::mutex::Mutex::new(());
-
-/// Sets the event length for the next connection and holds it until the
-/// returned guard drops. A controller that refuses keeps its last length.
-pub async fn event_length(
-    stack: &BleStack<'_>,
-    us: u32,
-) -> embassy_sync::mutex::MutexGuard<
-    'static,
-    embassy_sync::blocking_mutex::raw::ThreadModeRawMutex,
-    (),
-> {
-    let guard = EVENT_LENGTH.lock().await;
-    let _ = stack
-        .command(nrf_sdc::vendor::NordicEventLengthSet::new(us))
-        .await;
-    guard
-}
-
-/// How long a connection attempt keeps the event length locked: ample time
-/// for the create-connection command to reach the controller, after which
-/// the setting no longer affects it.
-pub const EVENT_LENGTH_LATCH: embassy_time::Duration = embassy_time::Duration::from_millis(50);
+/// Event length every connection of the central half is created with.
+///
+/// Nordic's event length is one controller-wide setting, latched when a
+/// connection is created or a connectable advertiser starts (sdc_hci_vs.h).
+/// The central sets it once, before any of them, so split and host links
+/// can never race on it. 1.875 ms holds three to four encrypted 2M packet
+/// pairs, which covers a key batch, a HID report, a battery update or an
+/// RPC chunk; connection event extension lets a busier event run on while
+/// the radio is free.
+pub const CENTRAL_EVENT_LENGTH_US: u32 = 1_875;
+/// The peripheral half's only connection is the split link, which carries
+/// one short notification per event.
+pub const PERIPHERAL_EVENT_LENGTH_US: u32 = 1_250;
 
 /// Nordic reserves 7.5 ms per ACL event by default. A keyboard rarely
 /// needs that airtime; leave room for concurrent host links, the split
@@ -106,7 +88,7 @@ pub async fn prepare_multirole(stack: &BleStack<'_>) {
     };
     let _ = stack.command(NordicConnEventExtend::new(true)).await;
     let short = stack
-        .command(NordicEventLengthSet::new(HOST_EVENT_LENGTH_US))
+        .command(NordicEventLengthSet::new(CENTRAL_EVENT_LENGTH_US))
         .await
         .is_ok();
     let spaced = !cfg!(feature = "dongle")
@@ -122,7 +104,7 @@ pub async fn prepare_peripheral(stack: &BleStack<'_>) {
     use nrf_sdc::vendor::{NordicConnEventExtend, NordicEventLengthSet};
     let _ = stack.command(NordicConnEventExtend::new(true)).await;
     let _ = stack
-        .command(NordicEventLengthSet::new(SPLIT_EVENT_LENGTH_US))
+        .command(NordicEventLengthSet::new(PERIPHERAL_EVENT_LENGTH_US))
         .await;
 }
 

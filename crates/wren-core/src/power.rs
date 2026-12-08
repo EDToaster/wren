@@ -26,7 +26,10 @@
 //! A central with the split link up emits [`PowerCommand::SendSplitSleep`]
 //! and waits for [`PowerManager::on_sleep_ack`]. It emits
 //! [`PowerCommand::EnterSystemOff`] when the acknowledgement arrives, when
-//! the link drops, or after [`SLEEP_ACK_GRACE_MS`], whichever is first.
+//! the link drops, or after [`sleep_ack_grace_ms`], whichever is first.
+//! Entering coordinated sleep also commands subrate 1, so the peripheral
+//! hears the command and its acknowledgement goes out without waiting for
+//! subrated events.
 //! Without a split link `EnterSystemOff` follows immediately. Once
 //! `EnterSystemOff` was emitted the manager is finished: it emits nothing
 //! more and has no deadline. Waking from System OFF is a reset, so the
@@ -122,12 +125,30 @@ impl PowerResidency {
     }
 }
 
-/// How long the central waits for the peripheral's sleep acknowledgement
-/// before entering System OFF anyway, in milliseconds. A deep-idle split
-/// link with peripheral latency 4 at subrate 16 is listened to only every
-/// 600 ms (1.2 s at a dongle's 15 ms interval), and the command and its
-/// acknowledgement each wait for such an event.
+/// Shortest wait for the peripheral's sleep acknowledgement, in
+/// milliseconds; see [`sleep_ack_grace_ms`].
 pub const SLEEP_ACK_GRACE_MS: u64 = 2_500;
+/// Longest wait for the peripheral's sleep acknowledgement, in milliseconds.
+pub const MAX_SLEEP_ACK_GRACE_MS: u64 = 15_000;
+
+/// How long the central waits for the peripheral's sleep acknowledgement
+/// before entering System OFF anyway, in milliseconds.
+///
+/// A deep-idle split link is heard only every interval x
+/// `deep_idle_subrate` x (latency 4 + 1): 1.2 s at a 15 ms interval and
+/// subrate 16. The command may wait for such an event, and the subrate 1
+/// sent with it takes a few of them to apply, so the grace allows three,
+/// within [`SLEEP_ACK_GRACE_MS`]..=[`MAX_SLEEP_ACK_GRACE_MS`].
+pub const fn sleep_ack_grace_ms(policy: &PowerPolicy) -> u64 {
+    let windows = 3 * 15 * policy.deep_idle_subrate as u64 * 5;
+    if windows < SLEEP_ACK_GRACE_MS {
+        SLEEP_ACK_GRACE_MS
+    } else if windows > MAX_SLEEP_ACK_GRACE_MS {
+        MAX_SLEEP_ACK_GRACE_MS
+    } else {
+        windows
+    }
+}
 
 /// How long scanning stays [`ScanMode::Fast`] before it drops to
 /// [`ScanMode::Slow`], in milliseconds.
@@ -453,6 +474,8 @@ pub struct PowerManager {
     split_tx_power_dbm: Option<i8>,
     host_tx_power_dbm: Option<i8>,
     last_battery_ms: Option<u64>,
+    /// [`sleep_ack_grace_ms`] for the policy last seen.
+    ack_grace_ms: u64,
 }
 
 impl PowerManager {
@@ -483,6 +506,7 @@ impl PowerManager {
             split_tx_power_dbm: None,
             host_tx_power_dbm: None,
             last_battery_ms: None,
+            ack_grace_ms: SLEEP_ACK_GRACE_MS,
         }
     }
 
@@ -918,6 +942,7 @@ impl PowerManager {
             Phase::Starting => self.phase = Phase::Running,
             Phase::Running => {}
         }
+        self.ack_grace_ms = sleep_ack_grace_ms(policy);
 
         self.scan.advance(now_ms, SCAN_WINDOWS);
         self.adv.advance(now_ms, ADV_WINDOWS);
@@ -980,8 +1005,14 @@ impl PowerManager {
         self.emit_radio_duty(out);
         if self.role == PowerRole::Central && self.split_connected {
             self.phase = Phase::AwaitingSleepAck {
-                deadline_ms: now_ms.saturating_add(SLEEP_ACK_GRACE_MS),
+                deadline_ms: now_ms.saturating_add(self.ack_grace_ms),
             };
+            // Wake the link first: the peripheral must hear the command and
+            // answer it.
+            if self.split_subrate != Some(1) {
+                self.split_subrate = Some(1);
+                push(out, PowerCommand::SetSplitSubrate(1));
+            }
             push(out, PowerCommand::SendSplitSleep);
         } else {
             self.enter_system_off(out);

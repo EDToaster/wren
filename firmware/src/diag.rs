@@ -36,8 +36,17 @@ const SPLIT: SplitLinkDiag = SplitLinkDiag {
     seq_gaps: 0,
 };
 
-static DIAG: Mutex<ThreadModeRawMutex, RefCell<LinkDiagnostics>> =
-    Mutex::new(RefCell::new(LinkDiagnostics {
+/// The wire snapshot plus one split record per dongle satellite slot, so a
+/// link dropping in one slot cannot clobber the other's record. Halves with
+/// one split link only use slot 0.
+struct State {
+    diag: LinkDiagnostics,
+    splits: [SplitLinkDiag; 2],
+}
+
+static DIAG: Mutex<ThreadModeRawMutex, RefCell<State>> = Mutex::new(RefCell::new(State {
+    splits: [SPLIT; 2],
+    diag: LinkDiagnostics {
         active_slot: 0,
         hosts: [HOST; 4],
         split: SPLIT,
@@ -52,14 +61,26 @@ static DIAG: Mutex<ThreadModeRawMutex, RefCell<LinkDiagnostics>> =
         short_idle_ms: 0,
         deep_idle_ms: 0,
         matrix_wakes: 0,
-    }));
+    },
+}));
 
 pub fn update<R>(f: impl FnOnce(&mut LinkDiagnostics) -> R) -> R {
-    DIAG.lock(|cell| f(&mut cell.borrow_mut()))
+    DIAG.lock(|cell| f(&mut cell.borrow_mut().diag))
 }
 
+/// The snapshot reports split slot 0 while it is connected, else slot 1:
+/// on the dongle, the second satellite when the first is away.
 pub fn snapshot() -> LinkDiagnostics {
-    DIAG.lock(|cell| *cell.borrow())
+    DIAG.lock(|cell| {
+        let state = cell.borrow();
+        let mut diag = state.diag;
+        diag.split = if state.splits[0].connected || !state.splits[1].connected {
+            state.splits[0]
+        } else {
+            state.splits[1]
+        };
+        diag
+    })
 }
 
 /// Updates host slot `slot`; out-of-range slots are ignored.
@@ -76,13 +97,18 @@ pub fn host_down(slot: u8) {
     host(slot, |h| *h = HOST);
 }
 
-pub fn split(f: impl FnOnce(&mut SplitLinkDiag)) {
-    update(|d| f(&mut d.split));
+/// Updates split slot `slot`; out-of-range slots are ignored.
+pub fn split(slot: u8, f: impl FnOnce(&mut SplitLinkDiag)) {
+    DIAG.lock(|cell| {
+        if let Some(split) = cell.borrow_mut().splits.get_mut(usize::from(slot)) {
+            f(split);
+        }
+    });
 }
 
-/// Marks the split link down; counters that span links are kept.
-pub fn split_down() {
-    split(|s| {
+/// Marks split slot `slot` down; counters that span links are kept.
+pub fn split_down(slot: u8) {
+    split(slot, |s| {
         *s = SplitLinkDiag {
             subrate_retries: s.subrate_retries,
             seq_gaps: s.seq_gaps,

@@ -174,6 +174,11 @@ def reg_bytes(regs: str) -> int:
     return n
 
 
+STACK_METHOD = ("static lower-bound call-graph estimate, not a formal proof: direct "
+                "calls only; indirect calls, recursion depth and dynamic stack "
+                "allocation are not bounded")
+
+
 def stack_estimate(disasm: str, roots: dict[str, int]) -> dict:
     frames, calls, dyn, icalls, starts = {}, {}, set(), set(), {}
     cur = None
@@ -204,11 +209,16 @@ def stack_estimate(disasm: str, roots: dict[str, int]) -> dict:
             icalls.add(cur)
         elif m := CALL.match(line):
             calls[cur].add((m.group(1), int(m.group(2), 16)))
+    # A `b` to a function's own entry is a loop and needs no stack, but a
+    # direct `bl`/`blx` to it is recursion of unknown depth: it is recorded
+    # in `recursive`, never dropped silently. Its edge is left out of the
+    # graph only so the walk terminates, so the estimate counts one frame.
     graph = {f: {starts[a] for op, a in cs if a in starts and starts[a] != f}
              for f, cs in calls.items()}
     size = {f: sum(v) for f, v in frames.items()}
     memo: dict[str, tuple[int, list[str]]] = {}
-    cyclic: set[str] = set()
+    cyclic: set[str] = {f for f, cs in calls.items()
+                        if any(op in ("bl", "blx") and starts.get(a) == f for op, a in cs)}
 
     def depth(f: str, stack: set[str]) -> tuple[int, list[str]]:
         if f in memo:
@@ -238,8 +248,9 @@ def stack_estimate(disasm: str, roots: dict[str, int]) -> dict:
         if fn in size:
             d, path = depth(fn, set())
             out[label] = {"bytes": d, "path": [f"{p[:90]} [{size.get(p, 0)}]" for p in path[:12]]}
-    return {"roots": out, "dynamic_sp_functions": sorted(dyn)[:10],
-            "indirect_call_functions": len(icalls), "recursive": sorted(cyclic)[:10],
+    return {"method": STACK_METHOD,
+            "roots": out, "dynamic_sp_functions": sorted(dyn)[:10],
+            "indirect_call_functions": len(icalls), "recursive": sorted(cyclic)[:10], "recursive_count": len(cyclic),
             "largest_frames": [{"fn": f[:100], "bytes": b} for f, b in
                                sorted(size.items(), key=lambda kv: -kv[1])[:8]]}
 
@@ -408,7 +419,7 @@ def delta(cur: int, base: int | None) -> str:
 
 def markdown(reports: list[dict], baseline: dict[str, dict]) -> str:
     out = ["# Firmware analysis", "",
-           "| ELF | Flash used | Headroom | Static RAM | Gap | RAM off @reserve | µA saved | Stack est. | Safe RAM off | Safe µA | FP arith | IRQs |",
+           "| ELF | Flash used | Headroom | Static RAM | Gap | RAM off @reserve | µA saved | Stack lower bound | Safe RAM off | Safe µA | FP arith | IRQs |",
            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for r in reports:
         b = baseline.get(Path(r["elf"]).name)
@@ -439,7 +450,7 @@ def markdown(reports: list[dict], baseline: dict[str, dict]) -> str:
                 f"{r['fpu']['arith_by_mnemonic'] or ''} -> Errata 87 "
                 f"{'OK' if r['fpu']['errata87_ok'] else 'AT RISK: ' + str(r['fpu']['arith_by_function'])}"
                 f"; FP-register users: {', '.join(k[:40] for k in r['fpu']['move_by_function']) or 'none'}",
-                f"- Stack estimate (static call graph, direct calls): thread {r['stack']['thread_bytes']} B, "
+                f"- Stack ({r['stack']['method']}): thread {r['stack']['thread_bytes']} B, "
                 f"deepest ISR {r['stack']['max_isr_bytes']} B, worst case {r['stack']['worst_case_bytes']} B vs "
                 f"reserve {r['ram']['stack_reserve']} B -> {'OK' if r['stack']['fits_reserve'] else 'EXCEEDS RESERVE'}; "
                 f"recursion: {r['stack']['recursive'] or 'none'}",

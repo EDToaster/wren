@@ -174,6 +174,8 @@ config_dirty: bool               // true if RAM config has unsaved changes
 
 All records below are shown in exact wire order. Four host records are inline (no length prefix); disconnected/unobserved fields default to zero. `BlePhy` discriminants: 0 unknown, 1 LE 1M, 2 LE 2M, 3 LE Coded. `ParamTuneState`: 0 idle, 1 negotiating, 2 interval ≤15 ms with latency, 3 interval ≤15 ms without latency, 4 slow host override after fallbacks.
 
+A dongle keeps one `SplitLinkDiag` per satellite slot and reports slot 0 while it is connected, otherwise slot 1, so a link dropping in one slot does not clear the other's record; `subrate_retries` and `seq_gaps` count per slot. `att_mtu` is refreshed on the link events that follow an MTU exchange. A settled host link that keeps an interval of at most 15 ms but drops to latency 0 moves from state 2 to state 3.
+
 ```text
 HostLinkDiag
   connected: bool   // Whether this slot has a connection.
@@ -269,7 +271,11 @@ LinkDiagnostics
 1. `BatteryLevel { percent: u8, millivolts: u16 }`
 2. `SleepAck`
 3. `Pong(u16)`
-4. `KeyBatch { seq: u8, edges: Vec<SplitKeyEdge, 8> }`: wrapping sequence, then length and one byte per edge in capture order. Bits 0–2 are the row, 3–5 the column, 7 the pressed flag; send bit 6 as zero. Maximum length 11 bytes, no RPC framing. Track sequence per connection; the first batch establishes a baseline. Older central firmware understands individual `KeyEvent` only; update the central first.
+4. `KeyBatch { seq: u8, pressed_mask: u32, edges: Vec<SplitKeyEdge, 8> }`: wrapping sequence, then the varint mask, then length and one byte per edge in capture order. Bits 0–2 of an edge are the row, 3–5 the column, 7 the pressed flag; send bit 6 as zero. `pressed_mask` is every switch held on the sending half after the batch's edges, bit `row * 6 + col` (24 bits on a Corne half). Maximum length 16 bytes (15 with a 24-bit mask), inside the 20-byte value of a default-MTU notification; no RPC framing. Track sequence per connection; the first batch establishes a baseline.
+   - In sequence: apply the edges in order, ignoring a press of a held key or a release of a released one, then bring the half's held keys to `pressed_mask`.
+   - After a gap: count it, bring the held keys to the state before the batch (`pressed_mask` with the edges undone, newest first), apply the edges in order, and expect `seq + 1` next.
+   - An empty batch only confirms `pressed_mask`. The peripheral sends one 25 ms after a burst of several keys (or a backlog) ends with nothing held, unless another key changes first, so a lost final key-up cannot leave a key stuck.
+   - This layout replaced an 11-byte `KeyBatch` without `pressed_mask`; both halves must run firmware from the same release. Older central firmware understands individual `KeyEvent` only.
 
 ### `SplitCentralCommand` (Central -> Peripheral, postcard-encoded)
 0. `EnterSleep`

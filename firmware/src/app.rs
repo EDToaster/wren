@@ -108,7 +108,9 @@ async fn central_battery(_: Peri<'_, peripherals::SAADC>) -> ! {
 
 pub async fn central(spawner: Spawner) -> ! {
     let mut b = corne::init::<true>(spawner);
-    corne::guard_ram(CENTRAL_STACK_RESERVE);
+    // SAFETY: first thing after init, in thread mode; the reservation is
+    // sized from the analyzer's worst case (see the constants above).
+    unsafe { corne::guard_ram(CENTRAL_STACK_RESERVE) };
     // Kept out of this future: the config is the largest value at boot.
     static CONFIG: StaticCell<DynamicConfig> = StaticCell::new();
     let cfg = CONFIG.init_with(DynamicConfig::default);
@@ -145,7 +147,9 @@ pub async fn central(spawner: Spawner) -> ! {
 
 pub async fn peripheral(spawner: Spawner) -> ! {
     let mut b = corne::init::<false>(spawner);
-    corne::guard_ram(STACK_RESERVE_PERIPHERAL);
+    // SAFETY: first thing after init, in thread mode; the reservation is
+    // sized from the analyzer's worst case (see the constants above).
+    unsafe { corne::guard_ram(STACK_RESERVE_PERIPHERAL) };
     {
         let mut scanner = AsyncMatrix::new(&mut b.pins);
         let io = join3(

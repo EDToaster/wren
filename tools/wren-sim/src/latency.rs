@@ -8,7 +8,10 @@ use wren_core::{CorneMatrixMap, Debouncer, DynamicConfig, HidReport, KeymapEngin
 
 const BASE: u64 = 7_500;
 const DURATION: u64 = 4_000_000;
-const SLOTS: usize = 48;
+/// Host report queue depth, `bus::HID_QUEUE` in the firmware.
+const SLOTS: usize = 64;
+/// The baseline firmware's queue, which was cleared when full.
+const BASELINE_SLOTS: usize = 48;
 
 #[derive(Clone, Copy, Debug)]
 enum Pattern {
@@ -180,8 +183,8 @@ fn scan(physical: &[Edge], half: SplitHalf, optimized: bool, p: Profile) -> VecD
             } else {
                 match now - last_change {
                     0..50_000 => 1_000,
-                    50_000..300_000 => 4_000,
-                    _ => 10_000,
+                    50_000..300_000 => 3_000,
+                    _ => 6_000,
                 }
             };
             Some(resume + period)
@@ -195,6 +198,7 @@ fn scan(physical: &[Edge], half: SplitHalf, optimized: bool, p: Profile) -> VecD
 fn relay(mut input: VecDeque<Edge>, p: Profile, optimized: bool) -> Vec<Edge> {
     let mut result = Vec::new();
     let mut seq = 0_u8;
+    let mut held = 0_u32;
     let mut anchor = 3_000; // fixed phase relative to host and matrix
     let mut factor = p.idle_factor;
     let mut continuation = 0_u8;
@@ -215,8 +219,16 @@ fn relay(mut input: VecDeque<Edge>, p: Profile, optimized: bool) -> Vec<Edge> {
                 SplitKeyEdge::new(r as u8, c as u8, e.down)
             };
             let event = if optimized {
+                for e in batch.iter().map(pack) {
+                    if e.pressed() {
+                        held |= e.mask_bit();
+                    } else {
+                        held &= !e.mask_bit();
+                    }
+                }
                 let event = SplitPeripheralEvent::KeyBatch {
                     seq,
+                    pressed_mask: held,
                     edges: batch.iter().map(pack).collect(),
                 };
                 seq = seq.wrapping_add(1);
@@ -315,7 +327,8 @@ fn simulate(input: &[Edge], p: Profile, optimized: bool) -> Stats {
         }
     }
 
-    let mut queue = VecDeque::with_capacity(SLOTS);
+    let slots = if optimized { SLOTS } else { BASELINE_SLOTS };
+    let mut queue = VecDeque::with_capacity(slots);
     let mut latencies = vec![];
     let mut last = HidReport::EMPTY;
     let mut changes = std::array::from_fn(|_| Vec::new());
@@ -324,13 +337,16 @@ fn simulate(input: &[Edge], p: Profile, optimized: bool) -> Stats {
     let mut drops = input.len() - reports.len(); // physical transitions not captured during backpressure
     while !reports.is_empty() || !queue.is_empty() {
         while reports.front().is_some_and(|(e, _)| e.ready <= anchor) {
-            if optimized && queue.len() == SLOTS {
-                break;
-            } // bounded FIFO; producer waits
             let item = reports.pop_front().unwrap();
-            if queue.len() == SLOTS {
-                drops += queue.len();
-                queue.clear();
+            if queue.len() == slots {
+                if optimized {
+                    // `bus::push_report`: evict the single oldest report.
+                    drops += 1;
+                    queue.pop_front();
+                } else {
+                    drops += queue.len();
+                    queue.clear();
+                }
             }
             queue.push_back(item);
         }

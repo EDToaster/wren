@@ -5,9 +5,9 @@ use std::vec::Vec;
 use wren_protocol::{BATTERY_UNKNOWN, LiveStatus, OutputMode, PowerPolicy, PowerState};
 
 use super::{
-    ADV_FAST_WINDOW_MS, ADV_SLOW_WINDOW_MS, ActiveTransport, AdvMode, PowerCommand, PowerManager,
-    PowerRole, SCAN_FAST_WINDOW_MS, SCAN_SLOW_WINDOW_MS, SLEEP_ACK_GRACE_MS, ScanMode,
-    resolve_output_target,
+    ADV_FAST_WINDOW_MS, ADV_SLOW_WINDOW_MS, ActiveTransport, AdvMode, MAX_SLEEP_ACK_GRACE_MS,
+    PowerCommand, PowerManager, PowerRole, SCAN_FAST_WINDOW_MS, SCAN_SLOW_WINDOW_MS,
+    SLEEP_ACK_GRACE_MS, ScanMode, resolve_output_target, sleep_ack_grace_ms,
 };
 
 /// Explicit intervals for the simulated timelines below (independent of factory tuning).
@@ -16,6 +16,9 @@ const POLICY: PowerPolicy = PowerPolicy {
     deep_idle_ms: 60_000,
     ..PowerPolicy::DEFAULT
 };
+
+/// The sleep acknowledgement grace for [`POLICY`].
+const GRACE: u64 = sleep_ack_grace_ms(&POLICY);
 
 const HOUR_MS: u64 = 3_600_000;
 
@@ -190,14 +193,11 @@ fn full_lifecycle_from_active_to_system_off() {
     // DeepIdle -> CoordinatedSleep after 1 h: tell the peripheral first.
     assert_eq!(manager.next_deadline_ms(&POLICY), Some(HOUR_MS));
     let commands = manager.tick(HOUR_MS, &POLICY);
-    assert_eq!(commands.as_slice(), [SendSplitSleep]);
+    assert_eq!(commands.as_slice(), [SetSplitSubrate(1), SendSplitSleep]);
     assert_eq!(manager.state(), PowerState::CoordinatedSleep);
     assert!(manager.is_sleeping());
     assert!(!manager.is_off());
-    assert_eq!(
-        manager.next_deadline_ms(&POLICY),
-        Some(HOUR_MS + SLEEP_ACK_GRACE_MS)
-    );
+    assert_eq!(manager.next_deadline_ms(&POLICY), Some(HOUR_MS + GRACE));
 
     // SleepAck -> System OFF.
     let commands = manager.on_sleep_ack(HOUR_MS + 30);
@@ -244,6 +244,7 @@ fn sleep_stops_advertising_before_system_off() {
             (1_000, SetSplitSubrate(4)),
             (2_000, SetSplitSubrate(16)),
             (10_000, SetAdvDuty(AdvMode::Stopped)),
+            (10_000, SetSplitSubrate(1)),
             (10_000, SendSplitSleep),
         ]
     );
@@ -257,13 +258,13 @@ fn missing_sleep_ack_times_out_after_the_grace_period() {
     assert!(manager.is_sleeping());
 
     // Nothing happens before the grace period is over.
-    let almost = HOUR_MS + SLEEP_ACK_GRACE_MS - 1;
+    let almost = HOUR_MS + GRACE - 1;
     assert!(manager.tick(almost, &POLICY).is_empty());
     // Activity cannot cancel a sleep that the peripheral was told about.
     assert!(manager.on_activity(almost, &POLICY).is_empty());
     assert!(manager.is_sleeping());
 
-    let commands = manager.tick(HOUR_MS + SLEEP_ACK_GRACE_MS, &POLICY);
+    let commands = manager.tick(HOUR_MS + GRACE, &POLICY);
     assert_eq!(commands.as_slice(), [EnterSystemOff]);
     assert_eq!(manager.next_deadline_ms(&POLICY), None);
     // A late acknowledgement changes nothing.
@@ -345,7 +346,7 @@ fn activity_postpones_sleep() {
         ]
     );
     let commands = manager.tick(2 * HOUR_MS - 1, &POLICY);
-    assert_eq!(commands.as_slice(), [SendSplitSleep]);
+    assert_eq!(commands.as_slice(), [SetSplitSubrate(1), SendSplitSleep]);
 }
 
 #[test]
@@ -369,7 +370,7 @@ fn sleep_timeout_zero_disables_sleep() {
 
     // An explicit request still sleeps.
     let commands = manager.request_sleep_now(week_ms);
-    assert_eq!(commands.as_slice(), [SendSplitSleep]);
+    assert_eq!(commands.as_slice(), [SetSplitSubrate(1), SendSplitSleep]);
 }
 
 #[test]
@@ -399,10 +400,7 @@ fn request_sleep_now_sleeps_at_once() {
     let commands = manager.request_sleep_now(1_000);
     assert_eq!(commands.as_slice(), [SendSplitSleep]);
     assert_eq!(manager.state(), PowerState::CoordinatedSleep);
-    assert_eq!(
-        manager.next_deadline_ms(&POLICY),
-        Some(1_000 + SLEEP_ACK_GRACE_MS)
-    );
+    assert_eq!(manager.next_deadline_ms(&POLICY), Some(1_000 + GRACE));
     // Asking again while waiting does not repeat the command.
     assert!(manager.request_sleep_now(1_100).is_empty());
     let commands = manager.on_sleep_ack(1_200);
@@ -1096,7 +1094,7 @@ fn advertising_control_does_nothing_once_asleep() {
 
     // The grace period still ends on time, and afterwards nothing is
     // recorded any more.
-    let commands = manager.set_adv_suppressed(false, HOUR_MS + SLEEP_ACK_GRACE_MS, &POLICY);
+    let commands = manager.set_adv_suppressed(false, HOUR_MS + GRACE, &POLICY);
     assert_eq!(commands.as_slice(), [EnterSystemOff]);
     assert!(manager.is_off());
     assert!(!manager.adv_suppressed());
@@ -1136,6 +1134,7 @@ fn suppressed_advertising_stays_off_through_sleep_entry() {
         [
             (1_000, SetSplitSubrate(4)),
             (2_000, SetSplitSubrate(16)),
+            (10_000, SetSplitSubrate(1)),
             (10_000, SendSplitSleep),
         ]
     );
@@ -1180,10 +1179,7 @@ fn battery_is_sampled_every_interval_and_not_while_sleeping() {
             60_000, 120_000, 180_000, 240_000, 300_000, 360_000, 420_000, 480_000, 540_000
         ]
     );
-    assert_eq!(
-        log.last(),
-        Some(&(600_000 + SLEEP_ACK_GRACE_MS, EnterSystemOff))
-    );
+    assert_eq!(log.last(), Some(&(600_000 + GRACE, EnterSystemOff)));
 }
 
 #[test]
@@ -1438,4 +1434,37 @@ fn fill_status_reports_the_live_state() {
             config_dirty: true,
         }
     );
+}
+
+#[test]
+fn sleep_ack_grace_covers_three_deep_idle_windows_within_bounds() {
+    let with = |deep_idle_subrate| PowerPolicy {
+        deep_idle_subrate,
+        ..POLICY
+    };
+    // 15 ms x 16 x (latency 4 + 1) = 1.2 s per window.
+    assert_eq!(sleep_ack_grace_ms(&with(16)), 3_600);
+    assert_eq!(sleep_ack_grace_ms(&with(1)), SLEEP_ACK_GRACE_MS);
+    assert_eq!(sleep_ack_grace_ms(&with(500)), MAX_SLEEP_ACK_GRACE_MS);
+}
+
+#[test]
+fn entering_sleep_from_deep_idle_wakes_the_split_link_first() {
+    let mut manager = PowerManager::central(0);
+    manager.on_split_connected(true, 0, &POLICY);
+    manager.tick(0, &POLICY);
+    let deep = manager.next_deadline_ms(&POLICY).unwrap();
+    let mut now = deep;
+    let mut commands = Vec::new();
+    while commands.iter().all(|c| *c != PowerCommand::SendSplitSleep) {
+        commands = manager.tick(now, &POLICY).to_vec();
+        now = manager.next_deadline_ms(&POLICY).unwrap();
+    }
+    let wake = commands
+        .iter()
+        .position(|c| *c == PowerCommand::SetSplitSubrate(1));
+    let sleep = commands
+        .iter()
+        .position(|c| *c == PowerCommand::SendSplitSleep);
+    assert!(wake.is_some() && wake < sleep, "{commands:?}");
 }

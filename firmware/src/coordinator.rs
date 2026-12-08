@@ -16,18 +16,39 @@ use wren_core::{
 };
 use wren_protocol::{
     MAX_BT_PROFILES, PowerPolicy, PowerState, RpcRequest, RpcResponse,
-    SplitCentralCommand as Command, SplitKeyEdge, SplitPeripheralEvent as Remote,
+    SplitCentralCommand as Command, SplitKeyEdge, SplitPeripheralEvent as Remote, pressed_bit,
 };
 
 /// Edges per split batch, as `SplitPeripheralEvent::KeyBatch` carries them.
 const BATCH: usize = 8;
 type Edges = Vec<SplitKeyEdge, BATCH>;
 
-/// A batch of edges. The link stamps the sequence number when it sends the
-/// batch, so it counts what went on air, after any merging.
-fn key_batch(edges: Edges) -> Remote {
-    Remote::KeyBatch { seq: 0, edges }
+/// A batch of edges and the held keys once they have applied. The link
+/// stamps the sequence number when it sends the batch, so it counts what
+/// went on air, after any merging.
+fn key_batch(edges: Edges, held: &[[bool; 6]; 4]) -> Remote {
+    Remote::KeyBatch {
+        seq: 0,
+        pressed_mask: held_mask(held),
+        edges,
+    }
 }
+
+fn held_mask(held: &[[bool; 6]; 4]) -> u32 {
+    let mut mask = 0;
+    for (r, row) in held.iter().enumerate() {
+        for (c, down) in row.iter().enumerate() {
+            if *down {
+                mask |= pressed_bit(r as u8, c as u8);
+            }
+        }
+    }
+    mask
+}
+
+/// How long after the last key of a burst comes up the peripheral confirms
+/// that nothing is held, unless another key changes first.
+const RELEASE_CONFIRM_MS: u64 = 25;
 
 /// How long the peripheral waits for its `SleepAck` to be reported sent
 /// before sleeping anyway. Covers the link's own drain bound.
@@ -604,6 +625,12 @@ pub async fn peripheral() {
     let mut dirty_keys = 0u32;
     // An event taken off the queue while gathering a batch, handled next.
     let mut deferred: Option<Event> = None;
+    // Presses since nothing was last held, and whether the transition FIFO
+    // overflowed in that time: either makes the final release worth
+    // confirming once.
+    let mut burst_presses = 0u8;
+    let mut overflowed = false;
+    let mut confirm_at: Option<u64> = None;
     loop {
         if apply(p.tick(now(), &policy), [false; 2]) {
             break;
@@ -612,7 +639,7 @@ pub async fn peripheral() {
         let e = if let Some(e) = deferred.take() {
             e
         } else {
-            let due = [p.next_deadline_ms(&policy), ack_timeout]
+            let due = [p.next_deadline_ms(&policy), ack_timeout, confirm_at]
                 .into_iter()
                 .flatten()
                 .min();
@@ -627,6 +654,14 @@ pub async fn peripheral() {
                     if ack_timeout.is_some_and(|t| t <= now()) {
                         break;
                     }
+                    if confirm_at.is_some_and(|t| t <= now()) {
+                        confirm_at = None;
+                        if p.split_connected() && dirty_keys == 0 && held_mask(&held) == 0 {
+                            // Idempotent: a central that saw the last release
+                            // changes nothing. Lost, it is not retried.
+                            let _ = SPLIT_OUT.try_send(key_batch(Edges::new(), &held));
+                        }
+                    }
                     continue;
                 }
                 Either3::Second(()) => {
@@ -640,7 +675,7 @@ pub async fn peripheral() {
                         let _ = edges.push(SplitKeyEdge::new(row, col, pressed));
                         dirty_keys &= !(1 << i);
                     }
-                    let _ = SPLIT_OUT.try_send(key_batch(edges));
+                    let _ = SPLIT_OUT.try_send(key_batch(edges, &held));
                     continue;
                 }
                 Either3::Third(e) => e,
@@ -654,8 +689,10 @@ pub async fn peripheral() {
                 // timer is added to wait for more.
                 let mut edges = Edges::new();
                 let mut next = Some(first);
+                confirm_at = None;
                 while let Some(k) = next.take() {
                     held[usize::from(k.row)][usize::from(k.col)] = k.pressed;
+                    burst_presses = burst_presses.saturating_add(u8::from(k.pressed));
                     let _ = edges.push(SplitKeyEdge::new(k.row, k.col, k.pressed));
                     if edges.is_full() {
                         break;
@@ -671,31 +708,40 @@ pub async fn peripheral() {
                     let bits = edges
                         .iter()
                         .fold(0u32, |bits, e| bits | 1 << (e.row() * 6 + e.col()));
-                    if dirty_keys != 0 || SPLIT_OUT.try_send(key_batch(edges)).is_err() {
+                    if dirty_keys != 0 || SPLIT_OUT.try_send(key_batch(edges, &held)).is_err() {
                         dirty_keys |= bits;
+                        overflowed = true;
                     }
+                }
+                if held_mask(&held) == 0 {
+                    if burst_presses > 1 || overflowed {
+                        confirm_at = Some(t + RELEASE_CONFIRM_MS);
+                    }
+                    burst_presses = 0;
+                    overflowed = false;
                 }
                 p.on_activity(t, &policy)
             }
             Event::Split(_, up) => {
                 SPLIT_OUT.clear();
                 dirty_keys = 0;
+                confirm_at = None;
                 if up {
                     let mut edges = Edges::new();
                     for (r, row) in held.iter().enumerate() {
                         for (c, down) in row.iter().enumerate() {
                             if *down {
                                 if edges.is_full() {
-                                    let _ =
-                                        SPLIT_OUT.try_send(key_batch(core::mem::take(&mut edges)));
+                                    let _ = SPLIT_OUT
+                                        .try_send(key_batch(core::mem::take(&mut edges), &held));
                                 }
                                 let _ = edges.push(SplitKeyEdge::new(r as u8, c as u8, true));
                             }
                         }
                     }
-                    if !edges.is_empty() {
-                        let _ = SPLIT_OUT.try_send(key_batch(edges));
-                    }
+                    // Sent even with nothing held: the central learns the
+                    // state of the half at once.
+                    let _ = SPLIT_OUT.try_send(key_batch(edges, &held));
                     let _ = SPLIT_OUT.try_send(Remote::BatteryLevel {
                         percent: battery.0,
                         millivolts: battery.1,
@@ -718,6 +764,7 @@ pub async fn peripheral() {
             Event::Command(cmd) => match cmd {
                 Command::EnterSleep => {
                     SPLIT_OUT.clear();
+                    confirm_at = None;
                     let _ = SPLIT_OUT.try_send(Remote::SleepAck);
                     ack_timeout = Some(t + PERIPHERAL_ACK_TIMEOUT_MS);
                     continue;

@@ -74,9 +74,7 @@ use wren_protocol::{
 use super::split::{
     Conn, Guard, RETRY_BACKOFF, StateRx, Trust, UNTRUSTED_TIMEOUT, close, tx_completed, tx_flushed,
 };
-use crate::ble::{
-    BleStack, HOST_EVENT_LENGTH_US, event_length, notify_retrying, set_adv_tx_power, set_tx_power,
-};
+use crate::ble::{BleStack, notify_retrying, set_adv_tx_power, set_tx_power};
 use crate::board::corne::enter_bootloader;
 use crate::bus::{self, Bytes, Event, HostCmd, RpcReply, Transport};
 use crate::diag;
@@ -182,6 +180,11 @@ const TUNE_WAIT: Duration = Duration::from_secs(2);
 /// over the life of the link, before it is left at what it wants. The pause
 /// before each attempt doubles from `TUNE_DELAY`.
 const HOST_RECLAIM_ATTEMPTS: u8 = 3;
+/// Least time between the end of one ladder and the start of the next,
+/// T_GAP(conn_param_timeout) (Core v5.4, Vol 3, Part C, 9.3.9.2 and
+/// Appendix A), so a host that keeps slowing the link down is not sent a
+/// stream of L2CAP requests.
+const HOST_RECLAIM_COOLDOWN: Duration = Duration::from_secs(30);
 /// Longest connection interval a tuned link may have.
 const TUNE_MAX_INTERVAL: Duration = Duration::from_millis(15);
 /// Peripheral latency asked of every host.
@@ -193,8 +196,10 @@ const HOST_SUPERVISION: Duration = Duration::from_secs(6);
 /// always `TUNE_MAX_INTERVAL`. A host that turns down a wide range, or
 /// grants the interval but no latency, often takes a narrower one.
 const TUNE_RUNGS_US: [u64; 3] = [7_500, 11_250, 15_000];
-/// Pause before a report the packet pool refused is offered again.
-const NOTIFY_HOLD: Duration = Duration::from_millis(10);
+/// Pause before a report the packet pool refused is offered again; it
+/// doubles up to `NOTIFY_HOLD_MAX` while the pool stays full.
+const NOTIFY_HOLD_MIN: Duration = Duration::from_millis(5);
+const NOTIFY_HOLD_MAX: Duration = Duration::from_millis(50);
 /// Room for an encoded `RpcResponse::Error`, small enough for one chunk at
 /// the default MTU.
 const ERROR_RESPONSE_LEN: usize = 8;
@@ -362,8 +367,8 @@ async fn request_host_params(
                 h.tune_state = ParamTuneState::Negotiating;
                 h.tune_rung = rung_tried;
             });
-            let started = Instant::now();
             params_updated.reset();
+            let mut sent_at = Instant::now();
             let mut requested = gatt
                 .raw()
                 .update_connection_params(stack, &host_params(rung))
@@ -373,13 +378,15 @@ async fn request_host_params(
                 // The controller is still busy with an earlier procedure.
                 Timer::after(TUNE_DELAY).await;
                 params_updated.reset();
+                sent_at = Instant::now();
                 requested = gatt
                     .raw()
                     .update_connection_params(stack, &host_params(rung))
                     .await
                     .is_ok();
             }
-            let deadline = Instant::now().max(started + TUNE_WAIT);
+            // Rungs go out at least `TUNE_WAIT` apart.
+            let deadline = Instant::now().max(sent_at + TUNE_WAIT);
             if requested {
                 // The update may also complete without a word.
                 select(params_updated.wait(), Timer::at(deadline)).await;
@@ -418,6 +425,15 @@ fn params_diag(index: u8, params: ConnParams) {
         h.conn_interval_us = params.conn_interval.as_micros() as u32;
         h.peripheral_latency = params.peripheral_latency;
         h.supervision_timeout_ms = params.supervision_timeout.as_millis() as u16;
+        // A settled link whose host kept the short interval but changed the
+        // latency is re-graded; a slow interval is the reclaim loop's call.
+        let settled = matches!(
+            h.tune_state,
+            ParamTuneState::Optimal | ParamTuneState::IntervalOnlyNoLatency
+        );
+        if settled && interval_ok(params) {
+            h.tune_state = tune_state(params);
+        }
     });
 }
 
@@ -1078,8 +1094,6 @@ async fn advertise<'a>(
         ..Default::default()
     };
     set_adv_tx_power(stack, dbm).await;
-    // Host links get the longer event length, latched as advertising starts.
-    let lock = event_length(stack, HOST_EVENT_LENGTH_US).await;
     let advertiser = radio
         .advertise(
             &params,
@@ -1090,7 +1104,6 @@ async fn advertise<'a>(
         )
         .await
         .ok();
-    drop(lock);
     advertiser?.accept().await.ok()
 }
 
@@ -1333,6 +1346,12 @@ async fn serve<'a>(
             if trust == Trust::Failed {
                 break;
             }
+            if event.is_some() {
+                // The stack answers an MTU exchange on its own, without an
+                // event; the next event of any kind picks the new value up.
+                let mtu = gatt.raw().att_mtu();
+                diag::host(index, |h| h.att_mtu = mtu);
+            }
             let trusted = trust == Trust::Trusted;
             if trusted && !up.get() {
                 if guard.fresh() {
@@ -1447,39 +1466,42 @@ async fn serve<'a>(
         // The packet pool stayed full through every retry, so the host has
         // not seen `wanted` yet.
         let mut unsent = false;
+        let mut hold = NOTIFY_HOLD_MIN;
         loop {
-            if unsent && slot.active.get() && !slot.release_pending.get() {
-                // Offer the same state again shortly, or a newer one.
-                unsent = false;
-                Timer::after(NOTIFY_HOLD).await;
-                if let Ok(report) = slot.hid.try_receive() {
-                    wanted = report;
+            if unsent {
+                // Offer the state again after a growing pause, or a newer
+                // one. Never parks: a background slot owes its host an
+                // all-keys-up report until the pool takes it.
+                match select4(
+                    Timer::after(hold),
+                    slot.hid.receive(),
+                    resync.wait(),
+                    slot.reports_wake.wait(),
+                )
+                .await
+                {
+                    Either4::Second(report) => wanted = report,
+                    Either4::First(()) => hold = (hold * 2).min(NOTIFY_HOLD_MAX),
+                    _ => {}
                 }
-            } else if !slot.active.get() {
-                // In the background every key is released, at once.
-                slot.hid.clear();
-                slot.release_pending.set(false);
-                wanted = HidReport::EMPTY;
-            } else if slot.release_pending.get() {
-                // Switched away and back while a notify was in flight: flush
-                // all-keys-up first without discarding newer queued reports.
-                slot.release_pending.set(false);
-                wanted = HidReport::EMPTY;
-            } else {
+            } else if slot.active.get() && !slot.release_pending.get() {
                 // A host that subscribes late still gets the current state.
                 let woken = select3(slot.hid.receive(), resync.wait(), slot.reports_wake.wait());
                 if let Either3::First(report) = woken.await {
                     wanted = report;
                 }
+            }
+            // In the background, or switched away and back while a notify
+            // was in flight: all keys up first, without discarding newer
+            // queued reports of an active slot.
+            let releasing = !slot.active.get() || slot.release_pending.get();
+            if releasing {
                 if !slot.active.get() {
                     slot.hid.clear();
-                    slot.release_pending.set(false);
-                    wanted = HidReport::EMPTY;
-                } else if slot.release_pending.get() {
-                    slot.release_pending.set(false);
-                    wanted = HidReport::EMPTY;
                 }
+                wanted = HidReport::EMPTY;
             }
+            unsent = false;
             // Never stored in the table, which the other links can read.
             let next = wanted.keyboard_bytes();
             if next != keyboard_told && keyboard.should_notify(&gatt) {
@@ -1496,6 +1518,15 @@ async fn serve<'a>(
                     Err(trouble_host::Error::OutOfMemory) => unsent = true,
                     Err(_) => break,
                 }
+            }
+            if unsent {
+                continue;
+            }
+            hold = NOTIFY_HOLD_MIN;
+            if releasing {
+                // The host has been told all keys are up (or is not
+                // subscribed, and gets the current state when it does).
+                slot.release_pending.set(false);
             }
             if !slot.active.get() {
                 select(resync.wait(), slot.reports_wake.wait()).await;
@@ -1549,6 +1580,7 @@ async fn serve<'a>(
         // second one while the first is in flight, and the stack does not
         // pass a failed update on, so the outcome is read off the link.
         request_host_params(stack, &gatt, &params_updated, index).await;
+        let mut ladder_done = Instant::now();
         let had_fast = interval_ok(gatt.raw().params());
         // A request the host may turn down; retry once if the controller is
         // still finishing an earlier procedure after a timed-out update.
@@ -1582,7 +1614,7 @@ async fn serve<'a>(
                 reclaims -= 1;
                 // Gives the host a moment, in case it is about to change its
                 // mind on its own, and longer each time it insists.
-                Timer::after(pause).await;
+                Timer::at((Instant::now() + pause).max(ladder_done + HOST_RECLAIM_COOLDOWN)).await;
                 pause *= 2;
                 if interval_ok(gatt.raw().params()) {
                     let state = tune_state(gatt.raw().params());
@@ -1590,6 +1622,7 @@ async fn serve<'a>(
                     continue;
                 }
                 request_host_params(stack, &gatt, &params_updated, index).await;
+                ladder_done = Instant::now();
             }
         }
         pending::<()>().await;

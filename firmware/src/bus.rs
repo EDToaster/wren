@@ -64,7 +64,9 @@ pub static SPLIT_CMD: [Queue<SplitCentralCommand, 8>; 2] = [const { Queue::new()
 pub static SPLIT_OUT: Queue<SplitPeripheralEvent, 48> = Queue::new();
 /// Capture timestamps at the matrix or radio boundary. A flash save may
 /// suspend the coordinator without changing the order/timing of queued taps.
-pub struct EventQueue(Queue<(u64, Event), 32>);
+/// Deep enough that the split listener never waits on a busy coordinator
+/// for a burst of batches plus reconciliation edges.
+pub struct EventQueue(Queue<(u64, Event), 64>);
 impl EventQueue {
     pub async fn send(&self, event: Event) {
         self.0

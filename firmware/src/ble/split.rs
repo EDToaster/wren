@@ -30,19 +30,16 @@ use embassy_futures::select::{Either, Either3, Either4, select, select3, select4
 use embassy_sync::blocking_mutex::raw::{NoopRawMutex, ThreadModeRawMutex};
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Receiver;
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::Vec;
 use trouble_host::prelude::*;
 use wren_core::{AdvMode, ScanMode};
 use wren_protocol::{
     SplitCentralCommand, SplitPeripheralEvent, decode_split_command, decode_split_event,
-    encode_split_command, encode_split_event, uuid,
+    encode_split_command, encode_split_event, reconcile_key_batch, uuid,
 };
 
-use crate::ble::{
-    BleStack, EVENT_LENGTH_LATCH, SPLIT_EVENT_LENGTH_US, event_length, notify_retrying,
-    set_adv_tx_power, set_tx_power, split_interval,
-};
+use crate::ble::{BleStack, notify_retrying, set_adv_tx_power, set_tx_power, split_interval};
 use crate::bus::{self, Event};
 use crate::diag;
 use crate::storage::{SPLIT_BOND_BASE, SharedStore};
@@ -112,8 +109,15 @@ const BATCH: usize = 8;
 const SUBRATE_SETTLE_MARGIN: Duration = Duration::from_millis(100);
 /// Longest pause between attempts at a subrate the link has not reached.
 const MAX_SUBRATE_BACKOFF: Duration = Duration::from_secs(10);
-/// Unanswered requests at a nonzero latency before latency is given up.
-const LATENCY_ATTEMPTS: u8 = 3;
+/// Requests at one latency that the controller accepted but the link never
+/// reached (or that were refused) before moving on: from latency 4 to 0,
+/// then to backing off.
+const TIER_ATTEMPTS: u8 = 3;
+/// Pause before a request the controller turned down because another link
+/// layer procedure is still running.
+const SUBRATE_BUSY_RETRY: Duration = Duration::from_millis(50);
+/// Busy refusals in a row before one counts as a failed attempt.
+const SUBRATE_BUSY_LIMIT: u8 = 20;
 
 // ---------------------------------------------------------------------------
 // Host event hooks shared by every link.
@@ -564,7 +568,7 @@ async fn peripheral_link(
     };
     let to_central = &server.split.to_central;
     let to_peripheral = &server.split.to_peripheral;
-    link_diag(stack, gatt.raw()).await;
+    link_diag(stack, 0, gatt.raw()).await;
 
     let trusted = Cell::new(false);
     let up = Cell::new(false);
@@ -588,18 +592,25 @@ async fn peripheral_link(
                 GattConnectionEvent::RequestConnectionParams(request) => {
                     let _ = request.accept(None, stack).await;
                 }
-                GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => phy_diag(tx_phy, rx_phy),
+                GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
+                    phy_diag(0, tx_phy, rx_phy);
+                    mtu_diag(0, gatt.raw());
+                }
                 GattConnectionEvent::ConnectionParamsUpdated {
                     conn_interval,
                     peripheral_latency,
                     supervision_timeout,
-                } => params_diag(conn_interval, peripheral_latency, supervision_timeout),
+                } => {
+                    params_diag(0, conn_interval, peripheral_latency, supervision_timeout);
+                    mtu_diag(0, gatt.raw());
+                }
                 GattConnectionEvent::SubratingParamsUpdated {
                     subrate_factor,
                     peripheral_latency,
                     continuation_number,
                     supervision_timeout,
                 } => subrate_diag(
+                    0,
                     subrate_factor,
                     peripheral_latency,
                     continuation_number,
@@ -679,17 +690,26 @@ async fn peripheral_link(
                 (None, Some(event)) => (event, true),
                 (None, None) => (bus::SPLIT_OUT.receive().await, true),
             };
-            if let (true, SplitPeripheralEvent::KeyBatch { seq: stamp, edges }) =
-                (fresh, &mut event)
+            if let (
+                true,
+                SplitPeripheralEvent::KeyBatch {
+                    seq: stamp,
+                    pressed_mask,
+                    edges,
+                },
+            ) = (fresh, &mut event)
             {
                 // Batches that queued up while the radio was busy go out as
-                // one notification.
+                // one notification, carrying the newest mask.
                 while !edges.is_full() {
                     match bus::SPLIT_OUT.try_receive() {
-                        Ok(SplitPeripheralEvent::KeyBatch { edges: more, .. })
-                            if edges.len() + more.len() <= BATCH =>
-                        {
+                        Ok(SplitPeripheralEvent::KeyBatch {
+                            pressed_mask: mask,
+                            edges: more,
+                            ..
+                        }) if edges.len() + more.len() <= BATCH => {
                             let _ = edges.extend_from_slice(&more);
+                            *pressed_mask = mask;
                         }
                         Ok(other) => {
                             pending = Some(other);
@@ -747,7 +767,7 @@ async fn peripheral_link(
 
     select(select(events, outbound), select(tx_power, deadline)).await;
     close(gatt.raw()).await;
-    diag::split_down();
+    diag::split_down(0);
     if up.get() {
         bus::EVENTS.send(Event::Split(0, false)).await;
     }
@@ -755,39 +775,47 @@ async fn peripheral_link(
 }
 
 /// Records what the link starts with: parameters, PHY and ATT MTU.
-async fn link_diag(stack: &BleStack<'_>, conn: &Conn<'_>) {
+async fn link_diag(stack: &BleStack<'_>, slot: u8, conn: &Conn<'_>) {
     let params = conn.params();
     params_diag(
+        slot,
         params.conn_interval,
         params.peripheral_latency,
         params.supervision_timeout,
     );
     if let Ok((tx, rx)) = conn.read_phy(stack).await {
-        phy_diag(tx, rx);
+        phy_diag(slot, tx, rx);
     }
-    diag::split(|s| {
+    diag::split(slot, |s| {
         s.connected = true;
         s.att_mtu = conn.att_mtu();
     });
 }
 
-fn phy_diag(tx: PhyKind, rx: PhyKind) {
-    diag::split(|s| {
+/// The stack answers an MTU exchange without an event, so the value is
+/// refreshed on the link events that follow.
+fn mtu_diag(slot: u8, conn: &Conn<'_>) {
+    let mtu = conn.att_mtu();
+    diag::split(slot, |s| s.att_mtu = mtu);
+}
+
+fn phy_diag(slot: u8, tx: PhyKind, rx: PhyKind) {
+    diag::split(slot, |s| {
         s.tx_phy = diag::phy(tx);
         s.rx_phy = diag::phy(rx);
     });
 }
 
-fn params_diag(interval: Duration, latency: u16, supervision: Duration) {
-    diag::split(|s| {
+fn params_diag(slot: u8, interval: Duration, latency: u16, supervision: Duration) {
+    diag::split(slot, |s| {
         s.conn_interval_us = interval.as_micros() as u32;
         s.peripheral_latency = latency;
         s.supervision_timeout_ms = supervision.as_millis() as u16;
     });
 }
 
-fn subrate_diag(factor: u16, latency: u16, continuation: u16, supervision: Duration) {
-    diag::split(|s| {
+fn subrate_diag(slot: u8, factor: u16, latency: u16, continuation: u16, supervision: Duration) {
+    diag::split(slot, |s| {
         s.subrate_factor = factor;
         s.subrate_continuation = continuation;
         s.peripheral_latency = latency;
@@ -900,7 +928,7 @@ async fn connector<'a>(
                     },
                     connect_params: link_params(),
                 };
-                connect(stack, &mut radio, &config).await?
+                connect(&mut radio, &config).await?
             } else {
                 let found = discover(&mut radio, slots, wanted, interval, window).await?;
                 let config = ConnectConfig {
@@ -913,7 +941,7 @@ async fn connector<'a>(
                     },
                     connect_params: link_params(),
                 };
-                let conn = with_timeout(CONNECT_TIMEOUT, connect(stack, &mut radio, &config))
+                let conn = with_timeout(CONNECT_TIMEOUT, connect(&mut radio, &config))
                     .await
                     .ok()??;
                 if found.open {
@@ -954,24 +982,13 @@ async fn connector<'a>(
     }
 }
 
-/// Connects with the split link's event length, which is only held until the
-/// controller has latched it for this connection.
+/// Connects with the event length `prepare_multirole` set once for every
+/// connection.
 async fn connect<'a>(
-    stack: &BleStack<'_>,
     radio: &mut Central<'a, nrf_sdc::SoftdeviceController<'static>, DefaultPacketPool>,
     config: &ConnectConfig<'_>,
 ) -> Option<Conn<'a>> {
-    let lock = event_length(stack, SPLIT_EVENT_LENGTH_US).await;
-    let attempt = radio.connect(config);
-    let mut attempt = core::pin::pin!(attempt);
-    let conn = match select(attempt.as_mut(), Timer::after(EVENT_LENGTH_LATCH)).await {
-        Either::First(conn) => conn,
-        Either::Second(()) => {
-            drop(lock);
-            attempt.await
-        }
-    };
-    conn.ok()
+    radio.connect(config).await.ok()
 }
 
 /// Passive, duty-cycled scan for a half one of the idle slots can use.
@@ -1105,13 +1122,20 @@ async fn central_link(
                     let _ = request.reject(stack).await;
                 }
                 Either::First(ConnectionEvent::PhyUpdated { tx_phy, rx_phy }) => {
-                    phy_diag(tx_phy, rx_phy)
+                    phy_diag(id, tx_phy, rx_phy);
+                    mtu_diag(id, conn);
                 }
                 Either::First(ConnectionEvent::ConnectionParamsUpdated {
                     conn_interval,
                     peripheral_latency,
                     supervision_timeout,
-                }) => params_diag(conn_interval, peripheral_latency, supervision_timeout),
+                }) => {
+                    params_diag(id, conn_interval, peripheral_latency, supervision_timeout);
+                    mtu_diag(id, conn);
+                    // The stack resets its subrate factor to 1 on a
+                    // parameter change; let the reconciler look again.
+                    subrated.signal(());
+                }
                 Either::First(ConnectionEvent::SubratingParamsUpdated {
                     subrate_factor,
                     peripheral_latency,
@@ -1119,6 +1143,7 @@ async fn central_link(
                     supervision_timeout,
                 }) => {
                     subrate_diag(
+                        id,
                         subrate_factor,
                         peripheral_latency,
                         continuation_number,
@@ -1152,7 +1177,7 @@ async fn central_link(
         // Exchanges the MTU and, for a paired half, starts encryption with
         // the stored key.
         let client: Client<'_> = GattClient::new(stack, conn).await.ok()?;
-        link_diag(stack, conn).await;
+        link_diag(stack, id, conn).await;
         recheck.signal(());
         let work = async {
             if pairing {
@@ -1200,23 +1225,42 @@ async fn central_link(
                 // Sequence number the next batch should carry; the first
                 // batch of a link sets it.
                 let mut expected: Option<u8> = None;
+                // What the coordinator has been told is held on this half; a
+                // new link starts with nothing (the old one's keys were
+                // released when it went down).
+                let mut held = 0u32;
                 loop {
                     let notification = listener.next().await;
                     let Ok(event) = decode_split_event(notification.as_ref()) else {
                         continue;
                     };
                     match &event {
-                        SplitPeripheralEvent::KeyBatch { seq, edges } => {
+                        SplitPeripheralEvent::KeyBatch {
+                            seq,
+                            pressed_mask,
+                            edges,
+                        } => {
                             let gap = expected.is_some_and(|want| want != *seq);
                             expected = Some(seq.wrapping_add(1));
-                            let edges = edges.len() as u32;
+                            let count = edges.len() as u32;
                             diag::update(|d| {
                                 d.split_batches_rx = d.split_batches_rx.saturating_add(1);
-                                d.split_events_rx = d.split_events_rx.saturating_add(edges);
-                                if gap {
-                                    d.split.seq_gaps = d.split.seq_gaps.saturating_add(1);
-                                }
+                                d.split_events_rx = d.split_events_rx.saturating_add(count);
                             });
+                            if gap {
+                                diag::split(id, |s| s.seq_gaps = s.seq_gaps.saturating_add(1));
+                            }
+                            let out = reconcile_key_batch(&mut held, gap, *pressed_mask, edges);
+                            for chunk in out.chunks(BATCH) {
+                                let edges = Vec::from_slice(chunk).unwrap_or_default();
+                                let batch = SplitPeripheralEvent::KeyBatch {
+                                    seq: *seq,
+                                    pressed_mask: *pressed_mask,
+                                    edges,
+                                };
+                                bus::EVENTS.send(Event::Remote(id, batch)).await;
+                            }
+                            continue;
                         }
                         SplitPeripheralEvent::KeyEvent { .. } => diag::update(|d| {
                             d.split_events_rx = d.split_events_rx.saturating_add(1);
@@ -1244,7 +1288,7 @@ async fn central_link(
             let control = async {
                 let dbm = tx_rx.get().await;
                 set_tx_power(stack, conn.handle().raw(), dbm).await;
-                let mut subrate = Subrate::new(subrate_rx.get().await);
+                let mut subrate = Subrate::new(id, subrate_rx.get().await);
                 loop {
                     let wait = subrate.step(stack, conn).await;
                     let pause = async {
@@ -1278,7 +1322,7 @@ async fn central_link(
     };
 
     select(events, session).await;
-    diag::split_down();
+    diag::split_down(id);
     if up.get() {
         bus::EVENTS.send(Event::Split(id, false)).await;
     }
@@ -1290,69 +1334,85 @@ async fn central_link(
 /// `(factor, continuation, latency, supervision_ms)`.
 ///
 /// The factor is limited so that factor x (latency + 1) stays within 500 and
-/// two subrated latency windows fit in the longest supervision timeout. Up
-/// to three events follow each one with traffic, so a burst of key edges is
-/// not spread over subrated events. The supervision timeout allows three
-/// subrated latency windows, so one lost event does not drop the link.
+/// two subrated latency windows fit in the longest supervision timeout,
+/// both computed in microseconds so a fractional interval cannot round the
+/// bound up. Up to three events follow each one with traffic, so a burst of
+/// key edges is not spread over subrated events. The supervision timeout
+/// allows three subrated latency windows, so one lost event does not drop
+/// the link.
 pub const fn subrate_args(interval_us: u32, factor: u16, latency: u16) -> (u16, u16, u16, u32) {
-    let span = latency as u32 + 1;
-    let mut limit = (MAX_SUBRATE_SPAN as u32 / span) as u16;
-    let interval_ms = if interval_us < 1_000 {
+    let span = latency as u64 + 1;
+    let interval_us = if interval_us < 1 {
         1
     } else {
-        interval_us / 1_000
+        interval_us as u64
     };
-    // interval x factor x span x 2 < 32 s.
-    let fit = (MAX_SUPERVISION_MS - 1) / (2 * interval_ms * span);
-    if fit < limit as u32 {
-        limit = fit as u16;
+    let mut limit = MAX_SUBRATE_SPAN as u64 / span;
+    // 2 x interval x factor x span < 32 s.
+    let fit = (MAX_SUPERVISION_MS as u64 * 1_000 - 1) / (2 * interval_us * span);
+    if fit < limit {
+        limit = fit;
     }
+    let limit = if limit < 1 { 1 } else { limit as u16 };
     let f = if factor < 1 {
         1
     } else if factor > limit {
-        if limit < 1 { 1 } else { limit }
+        limit
     } else {
         factor
     };
     let continuation = if f - 1 < 3 { f - 1 } else { 3 };
-    let mut supervision = 3 * interval_us / 1_000 * f as u32 * span;
-    if supervision < MIN_SUBRATED_SUPERVISION_MS {
-        supervision = MIN_SUBRATED_SUPERVISION_MS;
+    let mut supervision = 3 * interval_us * f as u64 * span / 1_000;
+    if supervision < MIN_SUBRATED_SUPERVISION_MS as u64 {
+        supervision = MIN_SUBRATED_SUPERVISION_MS as u64;
     }
-    if supervision > MAX_SUPERVISION_MS {
-        supervision = MAX_SUPERVISION_MS;
+    if supervision > MAX_SUPERVISION_MS as u64 {
+        supervision = MAX_SUPERVISION_MS as u64;
     }
-    (f, continuation, latency, supervision)
+    (f, continuation, latency, supervision as u32)
 }
 
-fn count_retry() {
-    diag::split(|s| s.subrate_retries = s.subrate_retries.saturating_add(1));
+fn count_retry(slot: u8) {
+    diag::split(slot, |s| {
+        s.subrate_retries = s.subrate_retries.saturating_add(1)
+    });
 }
 
 /// Drives a link's subrate factor to the coordinator's wish and keeps it
 /// there. A request is only a proposal: the peer may take its time, refuse,
 /// or the controller may be busy with another procedure, so every outcome is
-/// checked against what the link reports.
+/// checked against what the link reports, and a request still in flight is
+/// never mistaken for convergence.
 struct Subrate {
+    /// Split slot, for diagnostics.
+    slot: u8,
     /// The factor the coordinator wants.
     desired: u16,
-    /// The factor last requested and not yet seen on the link.
-    in_flight: Option<u16>,
-    /// Peripheral latency requests carry; drops to 0 if 4 is refused.
+    /// The factor last requested, and when it should have been realized.
+    in_flight: Option<(u16, Instant)>,
+    /// Peripheral latency requests carry; drops to 0 if 4 does not work.
     latency: u16,
-    /// Consecutive attempts without reaching `desired`.
+    /// Attempts at the current latency without reaching `desired`.
     attempts: u8,
+    /// Consecutive requests turned down as busy.
+    busy: u8,
+    /// Every tier failed for a factor above 1; left alone until the wish
+    /// changes. Never set for factor 1, which the keyboard needs to wake.
+    exhausted: bool,
     /// The peer does not support subrating.
     unsupported: bool,
 }
 
 impl Subrate {
-    fn new(desired: u16) -> Self {
+    fn new(slot: u8, desired: u16) -> Self {
         Self {
+            slot,
             desired,
             in_flight: None,
             latency: SPLIT_LATENCY,
             attempts: 0,
+            busy: 0,
+            exhausted: false,
             unsupported: false,
         }
     }
@@ -1360,32 +1420,63 @@ impl Subrate {
     fn want(&mut self, factor: u16) {
         if factor != self.desired {
             self.desired = factor;
+            self.latency = SPLIT_LATENCY;
             self.attempts = 0;
+            self.exhausted = false;
         }
     }
 
-    /// Requests the desired factor if the link does not have it. Returns how
-    /// long to wait before checking again, or `None` once converged.
+    /// Requests the desired factor unless the link has it and nothing else
+    /// is in flight. Returns how long to wait before checking again, or
+    /// `None` once there is nothing left to do until a wish or link change.
     async fn step(&mut self, stack: &BleStack<'_>, conn: &Conn<'_>) -> Option<Duration> {
+        if self.unsupported || self.exhausted {
+            return None;
+        }
         // The link may run at a longer interval than was asked for.
         let interval = conn.params().conn_interval.max(split_interval());
         let interval_us = interval.as_micros() as u32;
-        let (factor, continuation, latency, supervision) =
-            subrate_args(interval_us, self.desired, self.latency);
         let current = conn.subrating_params().map_or(1, |p| p.subrate_factor);
-        if current == factor || self.unsupported {
-            self.in_flight = None;
+        let mut args = subrate_args(interval_us, self.desired, self.latency);
+        // Kept until a new request is accepted: a request the controller
+        // turns down as busy leaves the old one in flight.
+        let earlier = self.in_flight;
+        if let Some((requested, due)) = earlier {
+            let now = Instant::now();
+            if requested == args.0 && current == requested {
+                // Confirmed by the link.
+                self.in_flight = None;
+                self.attempts = 0;
+                return None;
+            }
+            if requested == args.0 && now < due {
+                return Some(due - now);
+            }
+            if requested == args.0 {
+                // Accepted, but never realized within its bound.
+                count_retry(self.slot);
+            }
+            // Otherwise the wish changed under it: ask for the new factor
+            // now, rather than waiting for the old one to land.
+        } else if current == args.0 {
             self.attempts = 0;
             return None;
         }
-        if self.in_flight.is_some() {
-            // The previous request went unanswered within its bound.
-            count_retry();
-            if self.latency > 0 && self.attempts >= LATENCY_ATTEMPTS {
+        if self.attempts >= TIER_ATTEMPTS {
+            if self.latency > 0 {
                 self.latency = 0;
                 self.attempts = 0;
+                args = subrate_args(interval_us, self.desired, 0);
+            } else if args.0 > 1 {
+                self.exhausted = true;
+                return None;
+            } else {
+                // Factor 1 is never given up on; it is retried slowly.
+                self.attempts = 0;
+                return Some(MAX_SUBRATE_BACKOFF);
             }
         }
+        let (factor, continuation, latency, supervision) = args;
         let result = stack
             .async_command(LeSubrateRequest::new(
                 conn.handle(),
@@ -1403,17 +1494,27 @@ impl Subrate {
         let settle = interval * 3 * slowest + SUBRATE_SETTLE_MARGIN;
         match result {
             Ok(()) => {
-                self.in_flight = Some(factor);
+                self.in_flight = Some((factor, Instant::now() + settle));
                 self.attempts = self.attempts.saturating_add(1);
+                self.busy = 0;
                 Some(settle)
             }
             Err(BleHostError::BleHost(trouble_host::Error::Hci(e))) => {
-                self.in_flight = None;
-                self.retried();
+                count_retry(self.slot);
                 if e == bt_hci::param::Error::UNSUPPORTED_REMOTE_FEATURE {
                     self.unsupported = true;
                     return None;
                 }
+                if e == bt_hci::param::Error::CMD_DISALLOWED && self.busy < SUBRATE_BUSY_LIMIT {
+                    // An earlier procedure is still running; not a refusal.
+                    // Whatever was in flight stays so, and is not taken
+                    // for convergence while this is retried.
+                    self.busy += 1;
+                    self.in_flight = earlier.map(|(requested, _)| (requested, Instant::now()));
+                    return Some(SUBRATE_BUSY_RETRY);
+                }
+                self.busy = 0;
+                self.in_flight = None;
                 let refused = e == bt_hci::param::Error::INVALID_HCI_PARAMETERS
                     || e == bt_hci::param::Error::UNSUPPORTED
                     || e == bt_hci::param::Error::UNSUPPORTED_LMP_LL_PARAMETER_VALUE;
@@ -1422,6 +1523,7 @@ impl Subrate {
                     self.attempts = 0;
                     return Some(Duration::from_ticks(0));
                 }
+                self.attempts = self.attempts.saturating_add(1);
                 Some(self.backoff(settle))
             }
             Err(_) => {
@@ -1434,7 +1536,7 @@ impl Subrate {
 
     fn retried(&mut self) {
         self.attempts = self.attempts.saturating_add(1);
-        count_retry();
+        count_retry(self.slot);
     }
 
     /// Doubles with every consecutive failure, up to a bound.
