@@ -243,6 +243,16 @@ describe("schema golden vectors", () => {
     expect(decodeSplitPeripheralEvent(fromHex(expected))).toEqual(ev);
   });
 
+  it("KeyBatch pressedMask is an unsigned u32", () => {
+    // JS bitwise results are signed: `1 << 31` must not be silently written as a different mask.
+    const batch = (pressedMask: number) => encodeSplitPeripheralEvent({ kind: "KeyBatch", seq: 1, pressedMask, edges: [] });
+    expect(() => batch(1 << 31)).toThrow(/u32/);
+    expect(() => batch(2 ** 32)).toThrow(/u32/);
+    expect(hex(batch((1 << 31) >>> 0))).toBe("04 01 80 80 80 80 08 00");
+    // The pre-mask layout (seq, then edges) no longer decodes.
+    expect(() => decodeSplitPeripheralEvent(fromHex("04 ff 08 b8 31 aa 23 9c 15 8e 07"))).toThrow();
+  });
+
   it.each(SPLIT_COMMAND_VECTORS)("SplitCentralCommand %s", (_name, cmd, expected) => {
     expect(hex(encodeSplitCentralCommand(cmd))).toBe(expected);
     expect(decodeSplitCentralCommand(fromHex(expected))).toEqual(cmd);

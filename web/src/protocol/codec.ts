@@ -570,6 +570,7 @@ export function writeSplitPeripheralEvent(w: W, e: SplitPeripheralEvent): void {
         throw new PostcardError(`key batch has ${e.edges.length} edges (max ${MAX_SPLIT_BATCH_EDGES})`);
       }
       w.u8(e.seq);
+      w.u32(e.pressedMask);
       w.seq(e.edges, writeSplitKeyEdge);
       return;
     default:
@@ -589,7 +590,7 @@ export function readSplitPeripheralEvent(r: R): SplitPeripheralEvent {
     case "Pong":
       return { kind, value: r.u16() };
     case "KeyBatch":
-      return { kind, seq: r.u8(), edges: r.seq(readSplitKeyEdge, MAX_SPLIT_BATCH_EDGES) };
+      return { kind, seq: r.u8(), pressedMask: r.u32(), edges: r.seq(readSplitKeyEdge, MAX_SPLIT_BATCH_EDGES) };
     default:
       return unreachable(kind);
   }

@@ -223,14 +223,28 @@ export const SPLIT_EVENT_VECTORS: [string, SplitPeripheralEvent, string][] = [
   ["BatteryLevel{87,3950}", { kind: "BatteryLevel", percent: 87, millivolts: 3950 }, "01 57 ee 1e"],
   ["SleepAck", { kind: "SleepAck" }, "02"],
   ["Pong(300)", { kind: "Pong", value: 300 }, "03 ac 02"],
+  // `pressedMask` sits between `seq` and the edge list as an unsigned LEB128 varint.
+  ["KeyBatch{0, mask 0, no edges}", { kind: "KeyBatch", seq: 0, pressedMask: 0, edges: [] }, "04 00 00 00"],
   [
-    "KeyBatch{255, 8 edges}",
+    "KeyBatch{255, mask 0x155555, 8 edges}",
     {
       kind: "KeyBatch",
       seq: 255,
+      pressedMask: 0x15_5555,
       edges: Array.from({ length: 8 }, (_, r) => ({ row: r, col: 7 - r, pressed: r % 2 === 0 })),
     },
-    "04 ff 08 b8 31 aa 23 9c 15 8e 07",
+    "04 ff d5 aa 55 08 b8 31 aa 23 9c 15 8e 07",
+  ],
+  // Worst case: a five-byte mask and eight edges make a 16-byte PDU.
+  [
+    "KeyBatch{7, mask u32::MAX, 8 edges}",
+    {
+      kind: "KeyBatch",
+      seq: 7,
+      pressedMask: 0xffff_ffff,
+      edges: Array.from({ length: 8 }, (_, r) => ({ row: r, col: 7 - r, pressed: r % 2 === 0 })),
+    },
+    "04 07 ff ff ff ff 0f 08 b8 31 aa 23 9c 15 8e 07",
   ],
 ];
 

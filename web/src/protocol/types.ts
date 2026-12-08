@@ -276,8 +276,12 @@ export type SplitPeripheralEvent =
   | { kind: "BatteryLevel"; percent: number; millivolts: number }
   | { kind: "SleepAck" }
   | { kind: "Pong"; value: number }
-  /** Sequenced batch of up to `MAX_SPLIT_BATCH_EDGES` matrix transitions, oldest first. */
-  | { kind: "KeyBatch"; seq: number; edges: SplitKeyEdge[] };
+  /**
+   * Sequenced batch of up to `MAX_SPLIT_BATCH_EDGES` matrix transitions, oldest first.
+   * `pressedMask` (u32) is the sender's full pressed-key bitmap, so a central that
+   * detects a sequence gap can resynchronise without leaving keys stuck.
+   */
+  | { kind: "KeyBatch"; seq: number; pressedMask: number; edges: SplitKeyEdge[] };
 
 /** One matrix edge of a `KeyBatch`; on the wire a single byte (row bits 0–2, column bits 3–5, pressed bit 7). */
 export interface SplitKeyEdge {
