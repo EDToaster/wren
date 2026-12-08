@@ -55,8 +55,8 @@ pub use corne::{CorneMatrixMap, SplitHalf};
 pub use debounce::{DebounceEvent, DebounceEvents, Debouncer};
 pub use keymap::{EngineOutputs, HidReport, KeymapEngine, SystemEvent};
 pub use power::{
-    ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerRole, ScanMode,
-    resolve_output_target,
+    ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerResidency, PowerRole,
+    ScanMode, resolve_output_target, sleep_ack_grace_ms,
 };
 pub use rpc_handler::{
     RpcRuntimeState, RpcSideEffect, encode_response_or_error, handle_rpc_payload,

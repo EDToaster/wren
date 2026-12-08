@@ -20,6 +20,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo check --workspace --target thumbv7em-none-eabihf
+      - run: cargo fmt --manifest-path tools/wren-sim/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path tools/wren-sim/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path tools/wren-sim/Cargo.toml
 
   firmware-nrf52840:
     name: Firmware build & UF2 (Corne nice!nano v2)

@@ -63,6 +63,7 @@
 
 use core::cell::Cell;
 use core::future::pending;
+use core::mem::MaybeUninit;
 use core::pin::pin;
 
 use embassy_futures::join::join4;
@@ -76,16 +77,17 @@ use trouble_host::prelude::*;
 use wren_core::{AdvMode, HidReport};
 use wren_protocol::framing::{self, BLE_MAX_CHUNK_SIZE, FrameReassembler};
 use wren_protocol::{
-    MAX_BT_PROFILES, MAX_RPC_PAYLOAD, RpcError, RpcResponse, USB_PID, USB_RAW_HID_REPORT_SIZE,
-    USB_VID, uuid,
+    MAX_BT_PROFILES, MAX_RPC_PAYLOAD, ParamTuneState, PowerState, RpcError, RpcResponse, USB_PID,
+    USB_RAW_HID_REPORT_SIZE, USB_VID, uuid,
 };
 
 use super::split::{
     Conn, Guard, RETRY_BACKOFF, StateRx, Trust, UNTRUSTED_TIMEOUT, close, tx_completed, tx_flushed,
 };
-use crate::ble::{BleStack, set_tx_power};
+use crate::ble::{BleStack, notify_retrying, set_adv_tx_power, set_tx_power};
 use crate::board::corne::enter_bootloader;
 use crate::bus::{self, Bytes, Event, HostCmd, RpcReply, Transport};
+use crate::diag;
 use crate::storage::SharedStore;
 use crate::usb::{
     BLE_HID_REPORT_MAP, CONSUMER_REPORT_ID, KEYBOARD_REPORT_ID, MANUFACTURER, PRODUCT,
@@ -185,14 +187,33 @@ const WRONG_HOST_BACKOFF: Duration = Duration::from_millis(500);
 /// Lets service discovery finish before link parameters are asked for, and
 /// a refused or failed request settle before the next one.
 const TUNE_DELAY: Duration = Duration::from_secs(1);
-/// How often link parameters are asked for before giving up.
-const TUNE_ATTEMPTS: u8 = 3;
 /// How long a granted request may take to show up as a completed link layer
 /// procedure. The controller confirms a request long before the update.
 const TUNE_WAIT: Duration = Duration::from_secs(2);
 /// How often a host that slows a tuned link down again is asked to undo it,
-/// over the life of the link, before it is left at what it wants.
+/// over the life of the link, before it is left at what it wants. The pause
+/// before each attempt doubles from `TUNE_DELAY`.
 const HOST_RECLAIM_ATTEMPTS: u8 = 3;
+/// Least time between the end of one ladder and the start of the next,
+/// T_GAP(conn_param_timeout) (Core v5.4, Vol 3, Part C, 9.3.9.2 and
+/// Appendix A), so a host that keeps slowing the link down is not sent a
+/// stream of L2CAP requests.
+const HOST_RECLAIM_COOLDOWN: Duration = Duration::from_secs(30);
+/// Longest connection interval a tuned link may have.
+const TUNE_MAX_INTERVAL: Duration = Duration::from_millis(15);
+/// Peripheral latency asked of every host.
+const HOST_LATENCY: u16 = 30;
+/// Supervision timeout asked of every host; it has to exceed
+/// (1 + latency) x interval x 2 = 930 ms at 15 ms.
+const HOST_SUPERVISION: Duration = Duration::from_secs(6);
+/// Minimum interval of each rung of the parameter ladder; the maximum is
+/// always `TUNE_MAX_INTERVAL`. A host that turns down a wide range, or
+/// grants the interval but no latency, often takes a narrower one.
+const TUNE_RUNGS_US: [u64; 3] = [7_500, 11_250, 15_000];
+/// Pause before a report the packet pool refused is offered again; it
+/// doubles up to `NOTIFY_HOLD_MAX` while the pool stays full.
+const NOTIFY_HOLD_MIN: Duration = Duration::from_millis(5);
+const NOTIFY_HOLD_MAX: Duration = Duration::from_millis(50);
 /// Room for an encoded `RpcResponse::Error`, small enough for one chunk at
 /// the default MTU.
 const ERROR_RESPONSE_LEN: usize = 8;
@@ -305,7 +326,16 @@ mod server {
     /// The attribute permissions make the stack demand encryption; [`Guard`]
     /// decides on top of that whether the peer is the bonded host. One table
     /// of subscriptions per host profile.
-    #[gatt_server(connections_max = 4)]
+    #[gatt_server(
+        connections_max = 4,
+        attribute_table_size = trouble_host::gap::GAP_SERVICE_ATTRIBUTE_COUNT
+            + crate::ble::PPCP_ATTRIBUTES
+            + DeviceInformation::ATTRIBUTE_COUNT
+            + Battery::ATTRIBUTE_COUNT
+            + PeripheralBattery::ATTRIBUTE_COUNT
+            + Hid::ATTRIBUTE_COUNT
+            + Config::ATTRIBUTE_COUNT
+    )]
     pub(super) struct HostServer {
         pub(super) device: DeviceInformation,
         pub(super) battery: Battery,
@@ -325,60 +355,142 @@ use server::HostServer;
 /// latency to idle cheaply. A background link sends no reports, so it
 /// already sleeps through up to 30 intervals at a time, and switching
 /// profiles needs no renegotiation that a host may take seconds over.
-fn host_params() -> RequestedConnParams {
+/// `rung` indexes [`TUNE_RUNGS_US`].
+fn host_params(rung: usize) -> RequestedConnParams {
     RequestedConnParams {
-        min_connection_interval: Duration::from_micros(7_500),
-        // Leaves hosts that do not go below 15 ms something to accept.
-        max_connection_interval: Duration::from_millis(15),
-        max_latency: 30,
+        min_connection_interval: Duration::from_micros(TUNE_RUNGS_US[rung]),
+        max_connection_interval: TUNE_MAX_INTERVAL,
+        max_latency: HOST_LATENCY,
         min_event_length: Duration::from_micros(0),
         max_event_length: Duration::from_micros(0),
-        supervision_timeout: Duration::from_secs(4),
+        supervision_timeout: HOST_SUPERVISION,
     }
 }
 
-/// The link runs at an interval `host_params` asks for.
+/// The link runs at an interval the ladder asks for.
 fn interval_ok(params: ConnParams) -> bool {
-    params.conn_interval <= host_params().max_connection_interval
+    params.conn_interval <= TUNE_MAX_INTERVAL
 }
 
-/// The link runs as `host_params` asks for, idling included.
+/// The link runs as the ladder asks for, idling included.
 fn params_ok(params: ConnParams) -> bool {
     interval_ok(params) && params.peripheral_latency > 0
 }
 
-/// Asks the host for `host_params`, until it shows up on the link or
-/// `TUNE_ATTEMPTS` requests were made. `params_updated` is signalled for
-/// every completed update of the link parameters.
-async fn request_host_params(stack: &BleStack<'_>, gatt: &Gatt<'_, '_>, params_updated: &Wake) {
-    let params = host_params();
-    if params_ok(gatt.raw().params()) {
-        return;
+/// How a finished negotiation left the link.
+fn tune_state(params: ConnParams) -> ParamTuneState {
+    if params_ok(params) {
+        ParamTuneState::Optimal
+    } else if interval_ok(params) {
+        ParamTuneState::IntervalOnlyNoLatency
+    } else {
+        ParamTuneState::HostSlowOverride
     }
-    for _ in 0..TUNE_ATTEMPTS {
-        params_updated.reset();
-        match gatt.raw().update_connection_params(stack, &params).await {
-            Ok(()) => match select(params_updated.wait(), Timer::after(TUNE_WAIT)).await {
-                Either::First(()) => {
-                    // A host that grants the interval but no peripheral
-                    // latency, such as macOS, is not asked again.
-                    if interval_ok(gatt.raw().params()) {
-                        return;
-                    }
-                    // Turned down; let the host settle first.
-                    Timer::after(TUNE_DELAY).await;
-                }
-                Either::Second(()) => {
-                    // The update may have completed without a word.
-                    if params_ok(gatt.raw().params()) {
-                        return;
-                    }
-                }
-            },
-            // The controller is still busy with an earlier procedure.
-            Err(_) => Timer::after(TUNE_DELAY).await,
+}
+
+/// Climbs the parameter ladder until the link has a short interval and
+/// nonzero latency, or every rung was tried. A rung that only gets the
+/// interval does not end the climb: the next, narrower one may get the
+/// latency too. Rungs are at least `TUNE_WAIT` apart. `params_updated` is
+/// signalled for every completed update of the link parameters.
+async fn request_host_params(
+    stack: &BleStack<'_>,
+    gatt: &Gatt<'_, '_>,
+    params_updated: &Wake,
+    index: u8,
+) {
+    let mut rung_tried = 0;
+    if !params_ok(gatt.raw().params()) {
+        for rung in 0..TUNE_RUNGS_US.len() {
+            rung_tried = rung as u8 + 1;
+            diag::host(index, |h| {
+                h.tune_state = ParamTuneState::Negotiating;
+                h.tune_rung = rung_tried;
+            });
+            params_updated.reset();
+            let mut sent_at = Instant::now();
+            let mut requested = gatt
+                .raw()
+                .update_connection_params(stack, &host_params(rung))
+                .await
+                .is_ok();
+            if !requested {
+                // The controller is still busy with an earlier procedure.
+                Timer::after(TUNE_DELAY).await;
+                params_updated.reset();
+                sent_at = Instant::now();
+                requested = gatt
+                    .raw()
+                    .update_connection_params(stack, &host_params(rung))
+                    .await
+                    .is_ok();
+            }
+            // Rungs go out at least `TUNE_WAIT` apart.
+            let deadline = Instant::now().max(sent_at + TUNE_WAIT);
+            if requested {
+                // The update may also complete without a word.
+                select(params_updated.wait(), Timer::at(deadline)).await;
+            }
+            if params_ok(gatt.raw().params()) {
+                break;
+            }
+            Timer::at(deadline).await;
         }
     }
+    let state = tune_state(gatt.raw().params());
+    diag::host(index, |h| {
+        h.tune_state = state;
+        h.tune_rung = rung_tried;
+    });
+}
+
+/// Records what a host link starts with: parameters, PHY and ATT MTU.
+async fn link_diag(stack: &BleStack<'_>, gatt: &Gatt<'_, '_>, index: u8) {
+    let conn = gatt.raw();
+    params_diag(index, conn.params());
+    let phy = conn.read_phy(stack).await.ok();
+    let mtu = conn.att_mtu();
+    diag::host(index, |h| {
+        h.connected = true;
+        h.att_mtu = mtu;
+        if let Some((tx, rx)) = phy {
+            h.tx_phy = diag::phy(tx);
+            h.rx_phy = diag::phy(rx);
+        }
+    });
+}
+
+fn params_diag(index: u8, params: ConnParams) {
+    diag::host(index, |h| {
+        h.conn_interval_us = params.conn_interval.as_micros() as u32;
+        h.peripheral_latency = params.peripheral_latency;
+        h.supervision_timeout_ms = params.supervision_timeout.as_millis() as u16;
+        // A settled link whose host kept the short interval but changed the
+        // latency is re-graded; a slow interval is the reclaim loop's call.
+        let settled = matches!(
+            h.tune_state,
+            ParamTuneState::Optimal | ParamTuneState::IntervalOnlyNoLatency
+        );
+        if settled && interval_ok(params) {
+            h.tune_state = tune_state(params);
+        }
+    });
+}
+
+/// Notifies one HID report, timing it for the diagnostics.
+async fn notify_report<F: core::future::Future<Output = Result<(), trouble_host::Error>>>(
+    send: impl FnMut() -> F,
+) -> Result<(), trouble_host::Error> {
+    let started = Instant::now();
+    let result = notify_retrying(send).await;
+    let took = started.elapsed().as_micros() as u32;
+    diag::update(|d| {
+        d.max_notify_us = d.max_notify_us.max(took);
+        if result.is_ok() {
+            d.hid_reports_sent = d.hid_reports_sent.saturating_add(1);
+        }
+    });
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -421,11 +533,20 @@ struct Rpc {
 }
 
 impl Rpc {
-    fn new() -> Self {
-        Self {
-            requests: Channel::new(),
-            responses: core::array::from_fn(|_| Channel::new()),
-            live: core::array::from_fn(|_| Cell::new(0)),
+    /// Initializes an `Rpc` at `place`, one field at a time, so the
+    /// response buffers are never assembled on the stack.
+    ///
+    /// # Safety
+    ///
+    /// `place` must be valid for writes and properly aligned.
+    unsafe fn init(place: *mut Self) {
+        // SAFETY: the caller guarantees `place`; every field is written once.
+        unsafe {
+            (&raw mut (*place).requests).write(Channel::new());
+            for i in 0..HOST_SLOTS {
+                (&raw mut (*place).responses[i]).write(Channel::new());
+                (&raw mut (*place).live[i]).write(Cell::new(0));
+            }
         }
     }
 
@@ -510,7 +631,7 @@ struct HostSlot<'a> {
     /// Reports for the host, while the profile is active and its link up.
     /// As deep as `bus::BLE_HID`, so that a burst of typing or a few radio
     /// retries do not overflow it.
-    hid: Channel<NoopRawMutex, HidReport, 48>,
+    hid: Channel<NoopRawMutex, HidReport, { bus::HID_QUEUE }>,
     /// A pairing on another link replaced this slot's bond in the stack.
     mend: Wake,
     // One per waiter, so that a change wakes each of them. Every waiter
@@ -566,6 +687,8 @@ impl HostSlot<'_> {
         self.active.set(active);
         // Reports are meant for whoever was active when they were made.
         self.hid.clear();
+        // A battery update held back while in the background goes out now.
+        self.battery_wake.signal(());
         if !active {
             // Latched so a rapid switch away and back still flushes all-keys-up
             // before sending reports from the new session.
@@ -597,6 +720,10 @@ struct Hosts<'a> {
     battery: Cell<Option<u8>>,
     /// Last valid battery level of the other half, if there was one.
     peripheral_battery: Cell<Option<u8>>,
+    /// The keyboard is in use (`PowerState::Active`): background links keep
+    /// their battery updates until it idles, so as not to take radio time
+    /// from the active host's reports.
+    typing: Cell<bool>,
     /// Something the advertiser decides on has changed.
     adv_wake: Wake,
     /// Number of the latest link. Never 0 once there was one.
@@ -605,19 +732,32 @@ struct Hosts<'a> {
 }
 
 impl<'a> Hosts<'a> {
-    fn new(active: u8, tx_dbm: i8) -> Self {
-        let hosts = Self {
-            slots: core::array::from_fn(|_| HostSlot::new()),
-            active: Cell::new(active),
-            tx_dbm: Cell::new(tx_dbm),
-            battery: Cell::new(None),
-            peripheral_battery: Cell::new(None),
-            adv_wake: Signal::new(),
-            links: Cell::new(0),
-            rpc: Rpc::new(),
-        };
-        hosts.active_slot().active.set(true);
-        hosts
+    /// Builds the hosts in `place`, field by field. Built by value, the
+    /// 6.5 KB struct and its parts went through three stack temporaries on
+    /// the deepest path of the central's stack.
+    ///
+    /// `place` is never dropped. Nothing in `Hosts` needs to be: a link left
+    /// in a slot's `link` signal is closed by the controller with the stack.
+    fn init(place: &mut MaybeUninit<Self>, active: u8, tx_dbm: i8) -> &Self {
+        let p = place.as_mut_ptr();
+        // SAFETY: `p` comes from a live `MaybeUninit<Self>`, and every field
+        // is written exactly once before the reference is formed.
+        unsafe {
+            for i in 0..HOST_SLOTS {
+                (&raw mut (*p).slots[i]).write(HostSlot::new());
+            }
+            (&raw mut (*p).active).write(Cell::new(active));
+            (&raw mut (*p).tx_dbm).write(Cell::new(tx_dbm));
+            (&raw mut (*p).battery).write(Cell::new(None));
+            (&raw mut (*p).peripheral_battery).write(Cell::new(None));
+            (&raw mut (*p).typing).write(Cell::new(true));
+            (&raw mut (*p).adv_wake).write(Signal::new());
+            (&raw mut (*p).links).write(Cell::new(0));
+            Rpc::init(&raw mut (*p).rpc);
+            let hosts = place.assume_init_ref();
+            hosts.active_slot().active.set(true);
+            hosts
+        }
     }
 
     fn active_slot(&self) -> &HostSlot<'a> {
@@ -644,11 +784,15 @@ impl<'a> Hosts<'a> {
         if !slot.up.get() {
             return;
         }
-        if let Err(TrySendError::Full(report)) = slot.hid.try_send(report) {
-            // The link does not keep up. A report holds the whole state, so
-            // the latest one alone leaves no key stuck.
-            slot.hid.clear();
-            let _ = slot.hid.try_send(report);
+        // The link does not keep up: at most the oldest report goes. A
+        // report holds the whole state, so no key is left stuck.
+        bus::push_report(&slot.hid, report);
+    }
+
+    fn set_power_state(&self, state: PowerState) {
+        self.typing.set(state == PowerState::Active);
+        for slot in &self.slots {
+            slot.battery_wake.signal(());
         }
     }
 
@@ -707,25 +851,34 @@ struct Ctx<'a, 's, 'h> {
 
 /// Runs the BLE host links of the central half. Never returns unless the
 /// GATT table cannot be built.
-pub async fn run(stack: &BleStack<'_>, store: &SharedStore) {
-    let Ok(server) = HostServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: PRODUCT,
-        appearance: &appearance::human_interface_device::KEYBOARD,
-    })) else {
+pub async fn run(stack: &BleStack<'static>, store: &SharedStore) {
+    // Static rather than in this future: the central runs this once per
+    // boot, and building it here put the 3 KB table through the deepest
+    // stack frame.
+    static SERVER: static_cell::StaticCell<HostServer<'static>> = static_cell::StaticCell::new();
+    let Some(server) = SERVER.try_init_with(|| {
+        HostServer::new(crate::ble::gap_table(
+            PRODUCT,
+            &appearance::human_interface_device::KEYBOARD,
+        ))
+    }) else {
         return;
     };
+    let server = &*server;
     let (
         Some(adv),
         Some(mut profile),
         Some(mut tx_power),
         Some(mut battery),
         Some(mut peripheral_battery),
+        Some(power),
     ) = (
         bus::ADV.receiver(),
         bus::PROFILE.receiver(),
         bus::HOST_TX.receiver(),
         bus::BATTERY.receiver(),
         bus::PERIPHERAL_BATTERY.receiver(),
+        bus::POWER_STATE.receiver(),
     )
     else {
         return;
@@ -749,24 +902,26 @@ pub async fn run(stack: &BleStack<'_>, store: &SharedStore) {
         .try_get()
         .filter(|slot| usize::from(*slot) < HOST_SLOTS)
         .unwrap_or(0);
-    let hosts = Hosts::new(active, tx_power.try_get().unwrap_or(0));
+    let mut place = MaybeUninit::uninit();
+    let hosts = Hosts::init(&mut place, active, tx_power.try_get().unwrap_or(0));
     if let Some(level) = battery.try_get() {
-        hosts.set_battery(&server, level);
+        hosts.set_battery(server, level);
     }
     if let Some(level) = peripheral_battery.try_get() {
-        hosts.set_peripheral_battery(&server, level);
+        hosts.set_peripheral_battery(server, level);
     }
     let ctx = Ctx {
         stack,
         store,
-        server: &server,
-        hosts: &hosts,
+        server,
+        hosts,
     };
     let inputs = Inputs {
         profile,
         tx_power,
         battery,
         peripheral_battery,
+        power,
     };
     let [guard0, guard1, guard2, guard3] = guards;
     let slots = join4(
@@ -800,6 +955,7 @@ struct Inputs {
     tx_power: StateRx<i8>,
     battery: StateRx<u8>,
     peripheral_battery: StateRx<u8>,
+    power: StateRx<PowerState>,
 }
 
 /// Passes what arrives on the bus on to the slots it is meant for. Nothing
@@ -807,10 +963,11 @@ struct Inputs {
 async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
     let hosts = ctx.hosts;
     loop {
-        let levels = select3(
+        let levels = select4(
             inputs.tx_power.changed(),
             inputs.battery.changed(),
             inputs.peripheral_battery.changed(),
+            inputs.power.changed(),
         );
         // A profile switch comes first: the reports queued behind it are
         // meant for the new profile.
@@ -827,11 +984,12 @@ async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
                 hosts.command(slot, SlotCmd::Disconnect);
             }
             Either4::Third(report) => hosts.route(report),
-            Either4::Fourth(Either3::First(dbm)) => hosts.set_tx_power(dbm),
-            Either4::Fourth(Either3::Second(level)) => hosts.set_battery(ctx.server, level),
-            Either4::Fourth(Either3::Third(level)) => {
+            Either4::Fourth(Either4::First(dbm)) => hosts.set_tx_power(dbm),
+            Either4::Fourth(Either4::Second(level)) => hosts.set_battery(ctx.server, level),
+            Either4::Fourth(Either4::Third(level)) => {
                 hosts.set_peripheral_battery(ctx.server, level);
             }
+            Either4::Fourth(Either4::Fourth(state)) => hosts.set_power_state(state),
         }
     }
 }
@@ -876,7 +1034,13 @@ async fn advertiser<'a>(ctx: &Ctx<'a, '_, '_>, mut adv: StateRx<AdvMode>) {
             continue;
         };
         let connected = {
-            let mut advertising = pin!(advertise(&mut radio, current.interval, current.open));
+            let mut advertising = pin!(advertise(
+                ctx.stack,
+                hosts.tx_dbm.get(),
+                &mut radio,
+                current.interval,
+                current.open
+            ));
             loop {
                 let woken = select3(&mut advertising, adv.changed(), hosts.adv_wake.wait());
                 match woken.await {
@@ -942,6 +1106,8 @@ async fn admit<'a>(ctx: &Ctx<'a, '_, '_>, conn: Conn<'a>) -> bool {
 
 /// Advertises until a host connects. `None` if the controller refused.
 async fn advertise<'a>(
+    stack: &BleStack<'_>,
+    dbm: i8,
     radio: &mut Peripheral<'a, nrf_sdc::SoftdeviceController<'static>, DefaultPacketPool>,
     interval: Duration,
     open: bool,
@@ -985,6 +1151,7 @@ async fn advertise<'a>(
         interval_max: interval,
         ..Default::default()
     };
+    set_adv_tx_power(stack, dbm).await;
     let advertiser = radio
         .advertise(
             &params,
@@ -994,8 +1161,8 @@ async fn advertise<'a>(
             },
         )
         .await
-        .ok()?;
-    advertiser.accept().await.ok()
+        .ok();
+    advertiser?.accept().await.ok()
 }
 
 type Gatt<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
@@ -1175,6 +1342,7 @@ async fn serve<'a>(
     let Ok(gatt) = conn.with_attribute_server(&server.server) else {
         return End::Dropped { usable: false };
     };
+    link_diag(stack, &gatt, index).await;
     // Everything from the Battery Service on is for the bonded host only.
     let protected = server.battery.handle_range().start;
     let rx = &server.config.rx;
@@ -1242,6 +1410,12 @@ async fn serve<'a>(
             if trust == Trust::Failed {
                 break;
             }
+            if event.is_some() {
+                // The stack answers an MTU exchange on its own, without an
+                // event; the next event of any kind picks the new value up.
+                let mtu = gatt.raw().att_mtu();
+                diag::host(index, |h| h.att_mtu = mtu);
+            }
             let trusted = trust == Trust::Trusted;
             if trusted && !up.get() {
                 if guard.fresh() {
@@ -1265,9 +1439,16 @@ async fn serve<'a>(
                     let _ = request.accept(None, stack).await;
                 }
                 Some(GattConnectionEvent::ConnectionParamsUpdated { .. }) => {
+                    params_diag(index, gatt.raw().params());
                     params_updated.signal(())
                 }
-                Some(GattConnectionEvent::PhyUpdated { .. }) => phy_updated.signal(()),
+                Some(GattConnectionEvent::PhyUpdated { tx_phy, rx_phy }) => {
+                    diag::host(index, |h| {
+                        h.tx_phy = diag::phy(tx_phy);
+                        h.rx_phy = diag::phy(rx_phy);
+                    });
+                    phy_updated.signal(())
+                }
                 Some(GattConnectionEvent::Gatt { event }) if gated && !trusted => {
                     if let Ok(reply) = event.reject(AttErrorCode::INSUFFICIENT_AUTHENTICATION) {
                         reply.send().await;
@@ -1283,11 +1464,16 @@ async fn serve<'a>(
                     };
                     // Malformed and out-of-order chunks are dropped; the
                     // host starts over with a first chunk. A Raw HID report
-                    // is at most 64 bytes; its padding is ignored.
+                    // is at most 64 bytes; its padding is ignored. A link
+                    // whose MTU cannot carry a whole Raw HID response gets
+                    // none, so its requests are dropped before they run:
+                    // a host that retries after the timeout must not apply
+                    // a change twice.
+                    let raw_hid_fits = gatt.raw().att_mtu() >= RAW_HID_MIN_ATT_MTU;
                     let request = write.with_data(|offset, data| {
                         if offset != 0
                             || (channel == RpcChannel::RawHid
-                                && data.len() > USB_RAW_HID_REPORT_SIZE)
+                                && (data.len() > USB_RAW_HID_REPORT_SIZE || !raw_hid_fits))
                         {
                             return None;
                         }
@@ -1357,46 +1543,70 @@ async fn serve<'a>(
         let mut wanted = HidReport::EMPTY;
         let mut keyboard_told = wanted.keyboard_bytes();
         let mut consumer_told = wanted.consumer_bytes();
+        // The packet pool stayed full through every retry, so the host has
+        // not seen `wanted` yet.
+        let mut unsent = false;
+        let mut hold = NOTIFY_HOLD_MIN;
         loop {
-            if !slot.active.get() {
-                // In the background every key is released, at once.
-                slot.hid.clear();
-                slot.release_pending.set(false);
-                wanted = HidReport::EMPTY;
-            } else if slot.release_pending.get() {
-                // Switched away and back while a notify was in flight: flush
-                // all-keys-up first without discarding newer queued reports.
-                slot.release_pending.set(false);
-                wanted = HidReport::EMPTY;
-            } else {
+            if unsent {
+                // Offer the state again after a growing pause, or a newer
+                // one. Never parks: a background slot owes its host an
+                // all-keys-up report until the pool takes it.
+                match select4(
+                    Timer::after(hold),
+                    slot.hid.receive(),
+                    resync.wait(),
+                    slot.reports_wake.wait(),
+                )
+                .await
+                {
+                    Either4::Second(report) => wanted = report,
+                    Either4::First(()) => hold = (hold * 2).min(NOTIFY_HOLD_MAX),
+                    _ => {}
+                }
+            } else if slot.active.get() && !slot.release_pending.get() {
                 // A host that subscribes late still gets the current state.
                 let woken = select3(slot.hid.receive(), resync.wait(), slot.reports_wake.wait());
                 if let Either3::First(report) = woken.await {
                     wanted = report;
                 }
+            }
+            // In the background, or switched away and back while a notify
+            // was in flight: all keys up first, without discarding newer
+            // queued reports of an active slot.
+            let releasing = !slot.active.get() || slot.release_pending.get();
+            if releasing {
                 if !slot.active.get() {
                     slot.hid.clear();
-                    slot.release_pending.set(false);
-                    wanted = HidReport::EMPTY;
-                } else if slot.release_pending.get() {
-                    slot.release_pending.set(false);
-                    wanted = HidReport::EMPTY;
                 }
+                wanted = HidReport::EMPTY;
             }
+            unsent = false;
             // Never stored in the table, which the other links can read.
             let next = wanted.keyboard_bytes();
             if next != keyboard_told && keyboard.should_notify(&gatt) {
-                if keyboard.notify(&gatt, &next, false).await.is_err() {
-                    break;
+                match notify_report(|| keyboard.notify(&gatt, &next, false)).await {
+                    Ok(()) => keyboard_told = next,
+                    Err(trouble_host::Error::OutOfMemory) => unsent = true,
+                    Err(_) => break,
                 }
-                keyboard_told = next;
             }
             let next = wanted.consumer_bytes();
             if next != consumer_told && consumer.should_notify(&gatt) {
-                if consumer.notify(&gatt, &next, false).await.is_err() {
-                    break;
+                match notify_report(|| consumer.notify(&gatt, &next, false)).await {
+                    Ok(()) => consumer_told = next,
+                    Err(trouble_host::Error::OutOfMemory) => unsent = true,
+                    Err(_) => break,
                 }
-                consumer_told = next;
+            }
+            if unsent {
+                continue;
+            }
+            hold = NOTIFY_HOLD_MIN;
+            if releasing {
+                // The host has been told all keys are up (or is not
+                // subscribed, and gets the current state when it does).
+                slot.release_pending.set(false);
             }
             if !slot.active.get() {
                 select(resync.wait(), slot.reports_wake.wait()).await;
@@ -1412,6 +1622,12 @@ async fn serve<'a>(
         let mut central_told = None;
         let mut peripheral_told = None;
         loop {
+            // A background host waits for the keyboard to idle (or for its
+            // profile to be selected): its levels can be a few seconds late,
+            // the active host's reports cannot.
+            while !slot.active.get() && hosts.typing.get() {
+                slot.battery_wake.wait().await;
+            }
             // The table already holds both levels, for every link.
             let now = hosts.battery.get();
             if let Some(percent) = now
@@ -1443,7 +1659,8 @@ async fn serve<'a>(
         // One link layer procedure at a time: the controller turns down a
         // second one while the first is in flight, and the stack does not
         // pass a failed update on, so the outcome is read off the link.
-        request_host_params(stack, &gatt, &params_updated).await;
+        request_host_params(stack, &gatt, &params_updated, index).await;
+        let mut ladder_done = Instant::now();
         let had_fast = interval_ok(gatt.raw().params());
         // A request the host may turn down; retry once if the controller is
         // still finishing an earlier procedure after a timed-out update.
@@ -1464,6 +1681,7 @@ async fn serve<'a>(
             let mut reclaims = HOST_RECLAIM_ATTEMPTS;
             // A slowdown may have come in while the PHY was being updated.
             let mut check_now = !interval_ok(gatt.raw().params());
+            let mut pause = TUNE_DELAY;
             while reclaims > 0 {
                 if !check_now {
                     params_updated.wait().await;
@@ -1472,14 +1690,19 @@ async fn serve<'a>(
                 if interval_ok(gatt.raw().params()) {
                     continue;
                 }
+                diag::host(index, |h| h.tune_state = ParamTuneState::HostSlowOverride);
                 reclaims -= 1;
                 // Gives the host a moment, in case it is about to change its
-                // mind on its own.
-                Timer::after(TUNE_DELAY).await;
+                // mind on its own, and longer each time it insists.
+                Timer::at((Instant::now() + pause).max(ladder_done + HOST_RECLAIM_COOLDOWN)).await;
+                pause *= 2;
                 if interval_ok(gatt.raw().params()) {
+                    let state = tune_state(gatt.raw().params());
+                    diag::host(index, |h| h.tune_state = state);
                     continue;
                 }
-                request_host_params(stack, &gatt, &params_updated).await;
+                request_host_params(stack, &gatt, &params_updated, index).await;
+                ladder_done = Instant::now();
             }
         }
         pending::<()>().await;
@@ -1518,8 +1741,13 @@ async fn serve<'a>(
                             framing::hid_reports(response.msg_id, payload)
                         });
                     for report in reports.into_iter().flatten() {
-                        // Never stored, like the other input reports.
-                        if raw_hid_in.notify(&gatt, &report, false).await.is_err() {
+                        // Never stored, like the other input reports. A
+                        // momentarily full packet pool is waited out, so the
+                        // response is not cut short.
+                        if notify_retrying(|| raw_hid_in.notify(&gatt, &report, false))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         sent += 1;
@@ -1543,7 +1771,10 @@ async fn serve<'a>(
                     let Ok(len) = chunk.write_to(&mut buf) else {
                         break;
                     };
-                    if tx.notify_raw(&gatt, &buf[..len], false).await.is_err() {
+                    if notify_retrying(|| tx.notify_raw(&gatt, &buf[..len], false))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                     sent += 1;
@@ -1588,6 +1819,7 @@ async fn serve<'a>(
     let usable = up.replace(false);
     slot.hid.clear();
     close(gatt.raw()).await;
+    diag::host_down(index);
     if usable {
         bus::EVENTS.send(Event::Host(index, false)).await;
     }

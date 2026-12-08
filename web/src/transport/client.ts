@@ -4,6 +4,7 @@ import type {
   ComboDef,
   DeviceInfo,
   HoldTapProfile,
+  LinkDiagnostics,
   LiveStatus,
   OutputMode,
   PowerPolicy,
@@ -87,5 +88,19 @@ export class WrenClient {
   }
   async enterBootloader(): Promise<void> {
     await this.call({ kind: "EnterBootloader" }, "Ok");
+  }
+
+  /**
+   * Snapshot of link, queue and power diagnostics, or `null` when the firmware
+   * predates the RPC: older builds cannot decode request discriminant 15 and
+   * answer `Error(CodecError)`; builds without a diagnostics source answer
+   * `Error(Unsupported)`. Neither is a fault, so neither throws.
+   */
+  async getDiagnostics(): Promise<LinkDiagnostics | null> {
+    const res = await this.transport.request({ kind: "GetDiagnostics" });
+    if (res.kind === "Diagnostics") return res.diagnostics;
+    if (res.kind !== "Error") throw new UnexpectedResponseError("Diagnostics", res.kind);
+    if (res.error === "CodecError" || res.error === "Unsupported") return null;
+    throw new RpcRemoteError(res.error, "GetDiagnostics");
   }
 }

@@ -35,8 +35,8 @@ pub struct PowerPolicy {
 impl PowerPolicy {
     /// The documented factory defaults.
     pub const DEFAULT: Self = Self {
-        short_idle_ms: 5_000,
-        deep_idle_ms: 60_000,
+        short_idle_ms: 2_000,
+        deep_idle_ms: 15_000,
         sleep_timeout_ms: 3_600_000,
         short_idle_subrate: 4,
         deep_idle_subrate: 16,
@@ -95,8 +95,8 @@ mod tests {
     #[test]
     fn default_policy_matches_protocol_doc() {
         let policy = PowerPolicy::default();
-        assert_eq!(policy.short_idle_ms, 5_000);
-        assert_eq!(policy.deep_idle_ms, 60_000);
+        assert_eq!(policy.short_idle_ms, 2_000);
+        assert_eq!(policy.deep_idle_ms, 15_000);
         assert_eq!(policy.sleep_timeout_ms, 3_600_000);
         assert_eq!(policy.short_idle_subrate, 4);
         assert_eq!(policy.deep_idle_subrate, 16);

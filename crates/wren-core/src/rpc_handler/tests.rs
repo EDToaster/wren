@@ -41,6 +41,21 @@ fn assert_rejected(req: RpcRequest, error: RpcError) {
 // ---------------------------------------------------------------------
 
 #[test]
+fn diagnostics_distinguish_unsupported_from_a_real_snapshot() {
+    assert_rejected(RpcRequest::GetDiagnostics, RpcError::Unsupported);
+    let (mut config, mut state) = setup();
+    let diag = wren_protocol::LinkDiagnostics {
+        matrix_wakes: 500,
+        ..Default::default()
+    };
+    state.diagnostics = Some(diag);
+    assert_eq!(
+        handle_rpc_request(RpcRequest::GetDiagnostics, &mut config, &mut state),
+        (RpcResponse::Diagnostics(diag), RpcSideEffect::None)
+    );
+}
+
+#[test]
 fn ping_echoes_its_value() {
     let (mut config, mut state) = setup();
     let before = (config.clone(), state);

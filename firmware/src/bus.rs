@@ -4,6 +4,7 @@ use embassy_sync::{
     blocking_mutex::raw::ThreadModeRawMutex as M, channel::Channel, signal::Signal, watch::Watch,
 };
 use wren_core::{AdvMode, DebounceEvent, HidReport, ScanMode};
+use wren_protocol::PowerState;
 use wren_protocol::{
     MAX_RPC_PAYLOAD, RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
 };
@@ -16,6 +17,8 @@ pub static SCAN: State<ScanMode> = State::new_with(ScanMode::Fast);
 pub static HOST_TX: State<i8> = State::new_with(0);
 pub static SPLIT_TX: State<i8> = State::new_with(-4);
 pub static SUBRATE: State<u16> = State::new_with(1);
+/// The local power tier, as the coordinator last computed it.
+pub static POWER_STATE: State<PowerState> = State::new_with(PowerState::Active);
 pub static BATTERY: State<u8> = State::new_with(255);
 /// Right (split peripheral) half's battery percentage; 255 while unknown.
 /// A BLE host is told 0 once that half disconnects, as ZMK does.
@@ -32,13 +35,38 @@ pub enum HostCmd {
 pub static HOST_CMD: Queue<HostCmd, 8> = Queue::new();
 pub static DEBOUNCE: State<(u8, u8)> = State::new_with((1, 10));
 pub static SAMPLE: Signal<M, ()> = Signal::new();
-pub static USB_HID: Queue<HidReport, 48> = Queue::new();
-pub static BLE_HID: Queue<HidReport, 48> = Queue::new();
+/// Depth of every HID report queue between the coordinator and a host link.
+pub const HID_QUEUE: usize = 64;
+pub static USB_HID: Queue<HidReport, HID_QUEUE> = Queue::new();
+pub static BLE_HID: Queue<HidReport, HID_QUEUE> = Queue::new();
+
+/// Queues `report` without blocking. A full queue means the host stopped
+/// draining (suspended, or a link at its slowest); every report holds the
+/// whole key state, so dropping the single oldest one loses at most an
+/// intermediate state, never the in-flight keystrokes behind it. Returns
+/// whether a report was dropped.
+pub fn push_report<M2: embassy_sync::blocking_mutex::raw::RawMutex, const N: usize>(
+    queue: &Channel<M2, HidReport, N>,
+    report: HidReport,
+) -> bool {
+    let dropped = match queue.try_send(report) {
+        Ok(()) => false,
+        Err(embassy_sync::channel::TrySendError::Full(report)) => {
+            let _ = queue.try_receive();
+            let _ = queue.try_send(report);
+            true
+        }
+    };
+    crate::diag::hid_queue(queue.len(), dropped);
+    dropped
+}
 pub static SPLIT_CMD: [Queue<SplitCentralCommand, 8>; 2] = [const { Queue::new() }; 2];
 pub static SPLIT_OUT: Queue<SplitPeripheralEvent, 48> = Queue::new();
 /// Capture timestamps at the matrix or radio boundary. A flash save may
 /// suspend the coordinator without changing the order/timing of queued taps.
-pub struct EventQueue(Queue<(u64, Event), 32>);
+/// Deep enough that the split listener never waits on a busy coordinator
+/// for a burst of batches plus reconciliation edges.
+pub struct EventQueue(Queue<(u64, Event), 64>);
 impl EventQueue {
     pub async fn send(&self, event: Event) {
         self.0
@@ -53,6 +81,10 @@ impl EventQueue {
     }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+    /// The next event if one is already queued, without waiting.
+    pub fn try_receive(&self) -> Option<Event> {
+        self.0.try_receive().ok().map(|(_, event)| event)
     }
 }
 pub static EVENTS: EventQueue = EventQueue(Queue::new());

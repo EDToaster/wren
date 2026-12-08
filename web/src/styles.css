@@ -1782,10 +1782,10 @@ input[type="range"] {
 }
 
 .estimate-inputs {
-  display: grid;
-  grid-template-columns: repeat(3, auto);
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px 14px;
-  align-items: center;
+  align-items: flex-end;
 }
 
 .estimate-inputs label {
@@ -1794,10 +1794,6 @@ input[type="range"] {
   gap: 4px;
   font-size: 12px;
   color: var(--text-2);
-}
-
-.estimate-inputs .toggle-row {
-  grid-column: 1 / -1;
 }
 
 .estimate-result {
@@ -1838,6 +1834,409 @@ input[type="range"] {
   flex-wrap: wrap;
   font-size: 12px;
   color: var(--text-2);
+}
+
+.estimate-soc {
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.estimate-table {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+/* Two-line table cell: the figure, then what it is made of. */
+.stacked {
+  display: inline-flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.stacked-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+/* What the estimate is based on, and where each input came from. */
+.basis-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.basis {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1.5px solid var(--border);
+}
+
+.basis-head,
+.diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.basis-head h3,
+.diag-head h3 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+.basis-head .badge,
+.diag-head .badge {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.basis-value {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.basis-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.basis .toggle-row {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.daybar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Proportional bar of time per power tier, printed in the tier inks. */
+.residency-bar {
+  display: flex;
+  gap: 2px;
+  height: 14px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-3);
+  box-shadow: inset 0 1.5px 0 rgb(30 26 23 / 0.08);
+}
+
+.residency-seg {
+  flex: 1 1 0;
+  min-width: 3px;
+}
+
+.residency-none {
+  flex: 1;
+}
+
+.residency-seg.state-Active {
+  background: var(--accent);
+}
+
+.residency-seg.state-ActiveTail {
+  background: rgb(61 105 84 / 0.5);
+}
+
+.residency-seg.state-ShortIdle {
+  background: var(--info);
+}
+
+.residency-seg.state-DeepIdle {
+  background: var(--violet);
+}
+
+.residency-seg.state-CoordinatedSleep {
+  background: var(--surface-4);
+}
+
+.residency-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+}
+
+.residency-legend li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto 52px;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.residency-legend .state-dot {
+  margin-right: 0;
+}
+
+.residency-legend .state-dot.state-Active {
+  background: var(--accent);
+}
+
+.residency-legend .state-dot.state-ShortIdle {
+  background: var(--info);
+}
+
+.residency-legend .state-dot.state-DeepIdle {
+  background: var(--violet);
+}
+
+.residency-time,
+.residency-pct {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.residency-pct {
+  text-align: right;
+  color: var(--text-2);
+}
+
+.residency-model {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+/* ---- Live diagnostics --------------------------------------------------- */
+.diag {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.diag-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.diag-head {
+  justify-content: flex-start;
+}
+
+.diag-head .badge {
+  margin-left: auto;
+}
+
+.diag-note {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.diag-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.diag-panel {
+  min-width: 0;
+}
+
+.diag-captured {
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.diag-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.diag-error {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: rgb(156 91 22 / 0.07);
+  border: 1.5px solid rgb(156 91 22 / 0.35);
+  color: var(--warn);
+  font-size: 12.5px;
+}
+
+.diag-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: center;
+}
+
+.diag-empty strong {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.diag-empty span {
+  max-width: 62ch;
+}
+
+.diag-empty code {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+.diag-hosts td {
+  vertical-align: middle;
+}
+
+.diag-hosts td:first-child,
+.diag-hosts td:last-child {
+  white-space: nowrap;
+}
+
+.diag-hosts .badge {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.diag-off td {
+  color: var(--text-3);
+}
+
+.diag-slot {
+  display: inline-block;
+  min-width: 14px;
+  margin-right: 8px;
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+.diag-rung {
+  margin-left: 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.link-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+}
+
+.link-dot.on {
+  background: var(--accent);
+  border-color: var(--accent-strong);
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.stat-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+.stat-value {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.stat-good {
+  color: var(--accent-strong);
+}
+
+.stat-warn {
+  color: var(--warn);
+}
+
+.stat-bad {
+  color: var(--bad);
+}
+
+.stat-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.batching {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.batching-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.meter {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-3);
+  box-shadow: inset 0 1.5px 0 rgb(30 26 23 / 0.08);
+}
+
+.meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
 }
 
 /* ---- Welcome ------------------------------------------------------------ */
@@ -2190,10 +2589,17 @@ input[type="range"] {
 }
 
 /* ---- Responsive --------------------------------------------------------- */
+@media (max-width: 1100px) {
+  .basis-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 980px) {
   .split-layout,
   .estimate-layout,
-  .power-grid {
+  .power-grid,
+  .diag-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -2292,7 +2698,88 @@ input[type="range"] {
   }
 }
 
+/* Host slots become one labelled card each once eight columns no longer fit. */
+@media (max-width: 760px) {
+  .diag-hosts,
+  .diag-hosts tbody {
+    display: block;
+  }
+
+  .diag-hosts thead {
+    display: none;
+  }
+
+  .diag-hosts tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
+    padding: 12px;
+    margin-bottom: 8px;
+    border: 1.5px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+  }
+
+  .diag-hosts tr.live-row {
+    border-color: var(--accent);
+  }
+
+  .diag-hosts td,
+  .diag-hosts .live-row td {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    align-content: flex-start;
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    white-space: normal;
+  }
+
+  .diag-hosts td::before {
+    content: attr(data-label);
+    flex: 0 0 100%;
+    margin-bottom: 2px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-3);
+  }
+}
+
+/* Phones: the host column is the one the hint above the table already states. */
+@media (max-width: 520px) {
+  .estimate-table .col-host {
+    display: none;
+  }
+
+  .estimate-table .table {
+    font-size: 12px;
+  }
+
+  .estimate-table .table th,
+  .estimate-table .table td {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+
+  .estimate-table .table th {
+    font-size: 10.5px;
+    letter-spacing: 0.04em;
+  }
+
+  .estimate-table .stacked-sub {
+    font-size: 11px;
+  }
+}
+
 @media (max-width: 640px) {
+  .basis-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .field-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;

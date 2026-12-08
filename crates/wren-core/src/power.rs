@@ -26,7 +26,10 @@
 //! A central with the split link up emits [`PowerCommand::SendSplitSleep`]
 //! and waits for [`PowerManager::on_sleep_ack`]. It emits
 //! [`PowerCommand::EnterSystemOff`] when the acknowledgement arrives, when
-//! the link drops, or after [`SLEEP_ACK_GRACE_MS`], whichever is first.
+//! the link drops, or after [`sleep_ack_grace_ms`], whichever is first.
+//! Entering coordinated sleep also commands subrate 1, so the peripheral
+//! hears the command and its acknowledgement goes out without waiting for
+//! subrated events.
 //! Without a split link `EnterSystemOff` follows immediately. Once
 //! `EnterSystemOff` was emitted the manager is finished: it emits nothing
 //! more and has no deadline. Waking from System OFF is a reset, so the
@@ -42,8 +45,9 @@
 //! Looking for a missing peer is bounded: scanning and advertising start
 //! [`Fast`](ScanMode::Fast), drop to [`Slow`](ScanMode::Slow) after
 //! [`SCAN_FAST_WINDOW_MS`] / [`ADV_FAST_WINDOW_MS`], and stop after a further
-//! [`SCAN_SLOW_WINDOW_MS`] / [`ADV_SLOW_WINDOW_MS`]. Activity starts them
-//! again from `Fast`.
+//! [`SCAN_SLOW_WINDOW_MS`] / [`ADV_SLOW_WINDOW_MS`]. Activity re-arms
+//! advertising from `Fast`. A missing split peer gets only a short low-duty
+//! scan after a cooldown, so typing cannot sustain the high-duty scan.
 //!
 //! - The central scans while the split link is down, and advertises while
 //!   no BLE host is connected.
@@ -71,9 +75,80 @@
 use heapless::Vec;
 use wren_protocol::{LiveStatus, OutputMode, PowerPolicy, PowerState};
 
+/// Lazy time accounting. No wakeup or periodic sampling is needed.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerResidency {
+    active_ms: u32,
+    short_idle_ms: u32,
+    deep_idle_ms: u32,
+    last_state: PowerState,
+    last_ms: u64,
+}
+
+impl PowerResidency {
+    /// Begin accounting at boot or after a reset.
+    pub const fn new(state: PowerState, now_ms: u64) -> Self {
+        Self {
+            active_ms: 0,
+            short_idle_ms: 0,
+            deep_idle_ms: 0,
+            last_state: state,
+            last_ms: now_ms,
+        }
+    }
+
+    /// Charge the elapsed interval to the previous state. Sleep is not an awake tier.
+    pub fn on_state_change(&mut self, state: PowerState, now_ms: u64) {
+        let delta = u32::try_from(now_ms.saturating_sub(self.last_ms)).unwrap_or(u32::MAX);
+        let counter = match self.last_state {
+            PowerState::Active => Some(&mut self.active_ms),
+            PowerState::ShortIdle => Some(&mut self.short_idle_ms),
+            PowerState::DeepIdle => Some(&mut self.deep_idle_ms),
+            PowerState::CoordinatedSleep => None,
+        };
+        if let Some(counter) = counter {
+            *counter = counter.saturating_add(delta);
+        }
+        self.last_state = state;
+        self.last_ms = self.last_ms.max(now_ms);
+    }
+
+    /// Cumulative active, short-idle and deep-idle milliseconds as of `now_ms`.
+    pub fn snapshot(&self, now_ms: u64) -> (u32, u32, u32) {
+        let mut current = *self;
+        current.on_state_change(self.last_state, now_ms);
+        (
+            current.active_ms,
+            current.short_idle_ms,
+            current.deep_idle_ms,
+        )
+    }
+}
+
+/// Shortest wait for the peripheral's sleep acknowledgement, in
+/// milliseconds; see [`sleep_ack_grace_ms`].
+pub const SLEEP_ACK_GRACE_MS: u64 = 2_500;
+/// Longest wait for the peripheral's sleep acknowledgement, in milliseconds.
+pub const MAX_SLEEP_ACK_GRACE_MS: u64 = 15_000;
+
 /// How long the central waits for the peripheral's sleep acknowledgement
 /// before entering System OFF anyway, in milliseconds.
-pub const SLEEP_ACK_GRACE_MS: u64 = 500;
+///
+/// A deep-idle split link is heard only every interval x
+/// `deep_idle_subrate` x (latency 4 + 1): 1.2 s at a 15 ms interval and
+/// subrate 16. The command may wait for such an event, and the subrate 1
+/// sent with it takes a few of them to apply, so the grace allows three,
+/// within [`SLEEP_ACK_GRACE_MS`]..=[`MAX_SLEEP_ACK_GRACE_MS`].
+pub const fn sleep_ack_grace_ms(policy: &PowerPolicy) -> u64 {
+    let windows = 3 * 15 * policy.deep_idle_subrate as u64 * 5;
+    if windows < SLEEP_ACK_GRACE_MS {
+        SLEEP_ACK_GRACE_MS
+    } else if windows > MAX_SLEEP_ACK_GRACE_MS {
+        MAX_SLEEP_ACK_GRACE_MS
+    } else {
+        windows
+    }
+}
 
 /// How long scanning stays [`ScanMode::Fast`] before it drops to
 /// [`ScanMode::Slow`], in milliseconds.
@@ -82,6 +157,11 @@ pub const SCAN_FAST_WINDOW_MS: u64 = 30_000;
 /// How long scanning stays [`ScanMode::Slow`] before it stops, in
 /// milliseconds.
 pub const SCAN_SLOW_WINDOW_MS: u64 = 300_000;
+
+/// Minimum time with scanning stopped before a keystroke can start a probe.
+pub const SCAN_REARM_COOLDOWN_MS: u64 = 300_000;
+/// Length of a low-duty probe for an absent split peer.
+pub const SCAN_PROBE_WINDOW_MS: u64 = 30_000;
 
 /// How long advertising stays [`AdvMode::Fast`] before it drops to
 /// [`AdvMode::Slow`], in milliseconds.
@@ -236,6 +316,7 @@ pub enum PowerRole {
 enum Stage {
     Fast,
     Slow,
+    Probe,
     Stopped,
 }
 
@@ -243,7 +324,7 @@ impl From<Stage> for ScanMode {
     fn from(stage: Stage) -> Self {
         match stage {
             Stage::Fast => Self::Fast,
-            Stage::Slow => Self::Slow,
+            Stage::Slow | Stage::Probe => Self::Slow,
             Stage::Stopped => Self::Stopped,
         }
     }
@@ -253,7 +334,7 @@ impl From<Stage> for AdvMode {
     fn from(stage: Stage) -> Self {
         match stage {
             Stage::Fast => Self::Fast,
-            Stage::Slow => Self::Slow,
+            Stage::Slow | Stage::Probe => Self::Slow,
             Stage::Stopped => Self::Stopped,
         }
     }
@@ -329,6 +410,7 @@ impl Backoff {
         let window_ms = match self.stage {
             Stage::Fast => windows.fast_ms,
             Stage::Slow => windows.slow_ms,
+            Stage::Probe => SCAN_PROBE_WINDOW_MS,
             Stage::Stopped => return None,
         };
         Some(self.since_ms.saturating_add(window_ms))
@@ -341,7 +423,7 @@ impl Backoff {
         {
             self.stage = match self.stage {
                 Stage::Fast => Stage::Slow,
-                Stage::Slow | Stage::Stopped => Stage::Stopped,
+                Stage::Slow | Stage::Probe | Stage::Stopped => Stage::Stopped,
             };
             self.since_ms = deadline_ms;
         }
@@ -392,6 +474,8 @@ pub struct PowerManager {
     split_tx_power_dbm: Option<i8>,
     host_tx_power_dbm: Option<i8>,
     last_battery_ms: Option<u64>,
+    /// [`sleep_ack_grace_ms`] for the policy last seen.
+    ack_grace_ms: u64,
 }
 
 impl PowerManager {
@@ -422,6 +506,7 @@ impl PowerManager {
             split_tx_power_dbm: None,
             host_tx_power_dbm: None,
             last_battery_ms: None,
+            ack_grace_ms: SLEEP_ACK_GRACE_MS,
         }
     }
 
@@ -443,8 +528,8 @@ impl PowerManager {
 
     /// Reports a key press or release on either half.
     ///
-    /// Returns to [`PowerState::Active`] and restarts scanning and
-    /// advertising that had slowed down or stopped; the central's host
+    /// Returns to [`PowerState::Active`] and resumes advertising. A
+    /// stopped split scan can start a bounded probe after its cooldown; the central's host
     /// advertising stays off while it is
     /// [suppressed](PowerManager::set_adv_suppressed). Ignored once sleep
     /// has begun.
@@ -526,6 +611,9 @@ impl PowerManager {
                 }
             }
             if usb_changed && self.is_awake() {
+                if usb_connected && self.role == PowerRole::Central && !self.split_connected {
+                    self.scan.arm(now_ms);
+                }
                 self.note_activity(now_ms);
             }
         }
@@ -828,7 +916,13 @@ impl PowerManager {
     fn note_activity(&mut self, now_ms: u64) {
         self.last_activity_ms = self.last_activity_ms.max(now_ms);
         if self.role == PowerRole::Central && !self.split_connected {
-            self.scan.rearm(now_ms);
+            self.scan.advance(now_ms, SCAN_WINDOWS);
+            if self.scan.stage == Stage::Stopped
+                && now_ms.saturating_sub(self.scan.since_ms) >= SCAN_REARM_COOLDOWN_MS
+            {
+                self.scan.stage = Stage::Probe;
+                self.scan.since_ms = now_ms;
+            }
         }
         if self.adv_wanted() {
             self.adv.rearm(now_ms);
@@ -848,6 +942,7 @@ impl PowerManager {
             Phase::Starting => self.phase = Phase::Running,
             Phase::Running => {}
         }
+        self.ack_grace_ms = sleep_ack_grace_ms(policy);
 
         self.scan.advance(now_ms, SCAN_WINDOWS);
         self.adv.advance(now_ms, ADV_WINDOWS);
@@ -910,8 +1005,14 @@ impl PowerManager {
         self.emit_radio_duty(out);
         if self.role == PowerRole::Central && self.split_connected {
             self.phase = Phase::AwaitingSleepAck {
-                deadline_ms: now_ms.saturating_add(SLEEP_ACK_GRACE_MS),
+                deadline_ms: now_ms.saturating_add(self.ack_grace_ms),
             };
+            // Wake the link first: the peripheral must hear the command and
+            // answer it.
+            if self.split_subrate != Some(1) {
+                self.split_subrate = Some(1);
+                push(out, PowerCommand::SetSplitSubrate(1));
+            }
             push(out, PowerCommand::SendSplitSleep);
         } else {
             self.enter_system_off(out);

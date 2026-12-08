@@ -1,95 +1,494 @@
 /**
- * Rough nRF52840 power model used for the "estimated power profile" readout.
- * Numbers are order-of-magnitude estimates (3.0 V, DC/DC on) — not a substitute
- * for measuring with a PPK2.
+ * Calibrated nRF52840 current model behind the Power tab. It is the same model
+ * as `tools/wren-sim/src/power.rs`, in closed form so it can react to a draft
+ * policy and to the link parameters a host actually granted.
+ *
+ * Calibration sources:
+ *  - Radio currents: nRF52840 Product Specification, RADIO electrical
+ *    specification, DC/DC enabled at 3 V.
+ *    https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/radio.html
+ *  - Per-event overhead (HFXO start, radio ramp, SoftDevice/CPU work) and the
+ *    nice!nano v2 regulator: ZMK power profiler measurements.
+ *    https://github.com/zmkfirmware/zmk/blob/main/docs/src/data/power.js
+ *
+ * The firmware cannot measure its own current, so every microamp here is a
+ * projection. What can be measured are the inputs: `LinkDiagnostics` reports
+ * the connection parameters each link really negotiated and how long the board
+ * spent in each power tier.
  */
-import { SPLIT_BASE_INTERVAL_MS, type PowerPolicy } from "../protocol";
+import { SPLIT_BASE_INTERVAL_MS, type BlePhy, type LinkDiagnostics, type PowerPolicy, type PowerState } from "../protocol";
 
-/** Approximate TX current (mA) per nRF52840 TXPOWER level. */
-const TX_CURRENT_MA: Record<number, number> = {
-  [-40]: 2.3, [-20]: 2.9, [-16]: 3.0, [-12]: 3.1, [-8]: 3.3, [-4]: 3.4,
-  0: 6.4, 2: 7.6, 3: 8.6, 4: 9.6, 5: 11.2, 6: 12.4, 7: 14.0, 8: 16.4,
-};
+// ---- Radio currents (nRF52840 PS, DC/DC, 3 V) -------------------------------
 
-export const txCurrentMa = (dbm: number): number => TX_CURRENT_MA[dbm] ?? 6.4;
+/** TX current (mA) at the output powers the product specification lists. */
+const TX_CURRENT_SPEC_MA: readonly (readonly [dbm: number, ma: number])[] = [
+  [-40, 2.3],
+  [-20, 2.7],
+  [-16, 2.8],
+  [-12, 3.0],
+  [-8, 3.3],
+  [-4, 3.1],
+  [0, 4.8],
+  [4, 9.6],
+  [8, 14.8],
+];
 
-/** System ON idle with RTC + RAM retention. */
-const SLEEP_FLOOR_UA = 3.0;
+/** Whether Nordic publishes a TX current for this level (others are interpolated). */
+export const isSpecifiedTxPower = (dbm: number): boolean => TX_CURRENT_SPEC_MA.some(([d]) => d === dbm);
+
+/**
+ * TX current (mA) for an nRF52840 `TXPOWER` level. Levels the specification
+ * does not list (+2, +3, +5, +6, +7 dBm) are interpolated between neighbours.
+ */
+export function txCurrentMa(dbm: number): number {
+  const table = TX_CURRENT_SPEC_MA;
+  const first = table[0]!;
+  const last = table[table.length - 1]!;
+  if (dbm <= first[0]) return first[1];
+  if (dbm >= last[0]) return last[1];
+  for (let i = 1; i < table.length; i++) {
+    const [hiDbm, hiMa] = table[i]!;
+    if (dbm > hiDbm) continue;
+    const [loDbm, loMa] = table[i - 1]!;
+    const ma = loMa + ((hiMa - loMa) * (dbm - loDbm)) / (hiDbm - loDbm);
+    return Math.round(ma * 10) / 10;
+  }
+  return last[1];
+}
+
+export const RX_CURRENT_1M_MA = 4.6;
+export const RX_CURRENT_2M_MA = 5.2;
+
+/** PHYs the model distinguishes. `Unknown` readings fall back to an assumption. */
+export type ModelPhy = Exclude<BlePhy, "Unknown">;
+
+/** Coded PHY shares the 1 Msym/s receiver, so it draws the 1M RX current. */
+const rxCurrentMa = (phy: ModelPhy): number => (phy === "Le2M" ? RX_CURRENT_2M_MA : RX_CURRENT_1M_MA);
+
+/** Airtime (ms) of one empty data PDU: 80 bits at 1M, 88 at 2M, S=8 coding on Coded. */
+const EMPTY_PDU_AIR_MS: Record<ModelPhy, number> = { Le1M: 0.08, Le2M: 0.044, LeCoded: 0.72 };
+
+// ---- SoC and board floors ---------------------------------------------------
+
+/** System ON idle, full RAM retention, RTC running; LF clock source added separately. */
+const SYSTEM_ON_FLOOR_UA = 2.77;
 /** System OFF with GPIO SENSE wake. */
-const SYSTEM_OFF_UA = 0.6;
-/** Radio-on time per empty connection event on 2M PHY (TX + RX + ramp), ms. */
-const EVENT_RADIO_MS = 0.28;
-/** CPU + HFXO startup overhead per connection event (µC). */
-const EVENT_OVERHEAD_UC = 0.6;
-const RX_CURRENT_MA = 6.3;
-/** Host link: 7.5 ms interval with peripheral latency 30 when idle. */
-const HOST_IDLE_INTERVAL_MS = 7.5 * 31;
-const HOST_ACTIVE_INTERVAL_MS = 7.5;
+const SYSTEM_OFF_FLOOR_UA = 1.0;
+const LF_XTAL_UA = 0.23;
+/** LFRC oscillator plus its periodic calibration (HFXO run for 7.82 µC every 8 s). */
+const LF_RC_UA = 0.7 + 7.82 / 8;
+/** Sleep clock accuracy each oscillator can advertise. */
+const LF_XTAL_PPM = 20;
+const LF_RC_PPM = 500;
+/** Sleep clock accuracy assumed for a phone or laptop central. */
+const HOST_PEER_PPM = 50;
 
-function eventChargeUc(dbm: number): number {
-  // Half the radio time in TX, half in RX.
-  return (txCurrentMa(dbm) * EVENT_RADIO_MS) / 2 + (RX_CURRENT_MA * EVENT_RADIO_MS) / 2 + EVENT_OVERHEAD_UC;
+/**
+ * nice!nano v2 quiescent draw outside the SoC: 15 µA LDO plus about 3 µA of
+ * other leakage (ZMK power profiler). It never sleeps, so it sets the ceiling
+ * on battery life once the radio is quiet.
+ */
+export const NICE_NANO_V2_QUIESCENT_UA = 18;
+
+// ---- Per-event calibration (ZMK power profiler) -----------------------------
+
+export type LinkRole = "host" | "splitCentral" | "splitPeripheral";
+
+/**
+ * Charge (µC) of one connection event at the reference point ZMK measured:
+ * 0 dBm, 1M PHY, empty PDUs. Each is ZMK's idle current times the event
+ * spacing it was measured at (7.5 ms, with 30 events skipped where the role is
+ * a peripheral that may use latency).
+ */
+const REFERENCE_EVENT_UC: Record<LinkRole, number> = {
+  host: (23 * 7.5 * 31) / 1000,
+  splitCentral: (490 * 7.5) / 1000,
+  splitPeripheral: (20 * 7.5 * 31) / 1000,
+};
+const REFERENCE_TX_MA = 4.8;
+const REFERENCE_AIR_MS = EMPTY_PDU_AIR_MS.Le1M;
+
+/** A peripheral opens its receiver early to cover both clocks' drift; a central does not. */
+const LISTENS_EARLY: Record<LinkRole, boolean> = { host: true, splitCentral: false, splitPeripheral: true };
+
+export interface LinkCurrentInput {
+  role: LinkRole;
+  /** Spacing between the events this device actually attends, ms. */
+  intervalMs: number;
+  txDbm: number;
+  /** PHY this device transmits on. */
+  txPhy: ModelPhy;
+  /** PHY this device receives on. */
+  rxPhy: ModelPhy;
+  rcClock: boolean;
 }
 
-/** Average current (µA) for a link with the given connection event interval. */
-function linkUa(intervalMs: number, dbm: number): number {
-  return (eventChargeUc(dbm) / intervalMs) * 1000;
+/** Average current (µA) one BLE connection adds at the given attended-event spacing. */
+export function linkCurrentUa(link: LinkCurrentInput): number {
+  const { role, intervalMs } = link;
+  if (!(intervalMs > 0)) return 0;
+  const rxMa = rxCurrentMa(link.rxPhy);
+  // Everything in the reference event that is not airtime: this part does not
+  // change with TX power or PHY.
+  const overheadUc = REFERENCE_EVENT_UC[role] - REFERENCE_AIR_MS * (REFERENCE_TX_MA + RX_CURRENT_1M_MA);
+  let chargeUc =
+    overheadUc + EMPTY_PDU_AIR_MS[link.txPhy] * txCurrentMa(link.txDbm) + EMPTY_PDU_AIR_MS[link.rxPhy] * rxMa;
+  if (LISTENS_EARLY[role]) {
+    const localPpm = link.rcClock ? LF_RC_PPM : LF_XTAL_PPM;
+    // The other half runs the same build, so it has the same LF clock.
+    const peerPpm = role === "host" ? HOST_PEER_PPM : localPpm;
+    chargeUc += rxMa * intervalMs * (peerPpm + localPpm) * 1e-6;
+  }
+  return (chargeUc * 1000) / intervalMs;
 }
 
-export interface StateEstimate {
-  state: "Active" | "ShortIdle" | "DeepIdle" | "CoordinatedSleep";
-  splitIntervalMs: number | null;
-  peripheralUa: number;
-  centralUa: number;
+// ---- Typing workload --------------------------------------------------------
+
+/** Charge (µC) of one full matrix scan: GPIO reads, timer and executor wake. */
+const SCAN_UC = 0.45;
+/** `wren-sim` workload: 5 taps/s alternating hands, each key held 35 ms. */
+const TAPS_PER_SECOND_PER_HAND = 2.5;
+const TAP_HELD_MS = 35;
+/** One scan on the press edge, eleven while the 10 ms release debounce settles. */
+const EDGE_SCANS_PER_TAP = 12;
+/** The 1 kHz scan runs for as long as a key is held. */
+const HELD_SCAN_UA = SCAN_UC * 1000;
+const TYPING_SCAN_UA =
+  TAPS_PER_SECOND_PER_HAND * (EDGE_SCANS_PER_TAP * SCAN_UC + (HELD_SCAN_UA * TAP_HELD_MS) / 1000);
+/**
+ * The right half attends every 7.5 ms anchor for 30 ms after each edge (the
+ * packet plus three continuation events), so 65 ms per 35 ms tap.
+ */
+const RIGHT_BUSY_FRACTION = (TAPS_PER_SECOND_PER_HAND * (TAP_HELD_MS + 30)) / 1000;
+
+// ---- Inputs -----------------------------------------------------------------
+
+export interface HostLinkModel {
+  intervalMs: number;
+  /** Connection events the keyboard may skip while it has nothing to send. */
+  latency: number;
+  /** Keyboard → host. */
+  txPhy: ModelPhy;
+  /** Host → keyboard. */
+  rxPhy: ModelPhy;
 }
 
-export function estimateStates(p: PowerPolicy, hostOverBle = true): StateEstimate[] {
-  const split = (sub: number) => SPLIT_BASE_INTERVAL_MS * Math.max(1, sub);
-  const host = (active: boolean) => (hostOverBle ? linkUa(active ? HOST_ACTIVE_INTERVAL_MS : HOST_IDLE_INTERVAL_MS, p.host_tx_power_dbm) : 0);
-  const row = (state: StateEstimate["state"], sub: number, active: boolean): StateEstimate => {
-    const s = linkUa(split(sub), p.split_tx_power_dbm);
-    return { state, splitIntervalMs: split(sub), peripheralUa: SLEEP_FLOOR_UA + s, centralUa: SLEEP_FLOOR_UA + s + host(active) };
-  };
-  return [
-    row("Active", 1, true),
-    row("ShortIdle", p.short_idle_subrate, false),
-    row("DeepIdle", p.deep_idle_subrate, false),
-    { state: "CoordinatedSleep", splitIntervalMs: null, peripheralUa: SYSTEM_OFF_UA, centralUa: SYSTEM_OFF_UA },
-  ];
+export interface SplitLinkModel {
+  /** Base connection interval before subrating, ms. */
+  intervalMs: number;
+  /** Subrated events the right half may skip while idle. The left half cannot skip. */
+  peripheralLatency: number;
+  /** Left (central) → right. */
+  centralTxPhy: ModelPhy;
+  /** Right → left (central). */
+  centralRxPhy: ModelPhy;
 }
 
-export interface DailyProfile {
-  /** Hours per day spent actively typing (keys within short_idle_ms). */
-  typingHours: number;
-  /** Hours per day the keyboard sits idle but within the sleep timeout window. */
-  idleHours: number;
-}
-
-export interface BatteryEstimate {
-  centralUaAvg: number;
-  peripheralUaAvg: number;
-  centralDays: number;
-  peripheralDays: number;
+export interface PowerModelInputs {
+  /** LFRC instead of a 32.768 kHz crystal (`rc-clock` firmware feature). */
+  rcClock: boolean;
+  /** False when the left half is on USB: no BLE host link to pay for. */
+  hostOverBle: boolean;
+  host: HostLinkModel;
+  /** Other bonded hosts that stay connected while not selected. */
+  backgroundHosts: HostLinkModel[];
+  split: SplitLinkModel;
+  /** Regulator and board leakage added to every SoC figure, µA. */
+  boardQuiescentUa: number;
 }
 
 /**
- * Splits each idle gap into ShortIdle (until deep_idle_ms) then DeepIdle; the
- * remaining hours are CoordinatedSleep if a sleep timeout is set.
+ * What the firmware asks for and a cooperative host grants: 7.5–15 ms with
+ * peripheral latency 30 on the host link, and a 2M split link whose right half
+ * may skip four subrated events.
  */
-export function estimateBattery(p: PowerPolicy, capacityMah: number, day: DailyProfile, hostOverBle = true): BatteryEstimate {
-  const [active, short, deep, sleep] = estimateStates(p, hostOverBle) as [StateEstimate, StateEstimate, StateEstimate, StateEstimate];
-  const shortFrac = Math.min(1, Math.max(0, (p.deep_idle_ms - p.short_idle_ms) / Math.max(1, p.sleep_timeout_ms || 3_600_000)));
-  const idleShortH = day.idleHours * Math.min(0.5, shortFrac + 0.1);
-  const idleDeepH = day.idleHours - idleShortH;
-  const restH = Math.max(0, 24 - day.typingHours - day.idleHours);
-  const restState = p.sleep_timeout_ms === 0 ? deep : sleep;
-  const avg = (k: "centralUa" | "peripheralUa") =>
-    (active[k] * day.typingHours + short[k] * idleShortH + deep[k] * idleDeepH + restState[k] * restH) / 24;
-  const c = avg("centralUa");
-  const per = avg("peripheralUa");
-  const days = (ua: number) => (capacityMah * 1000) / ua / 24;
-  return { centralUaAvg: c, peripheralUaAvg: per, centralDays: days(c), peripheralDays: days(per) };
+export const DEFAULT_MODEL_INPUTS: PowerModelInputs = {
+  rcClock: false,
+  hostOverBle: true,
+  host: { intervalMs: 15, latency: 30, txPhy: "Le1M", rxPhy: "Le1M" },
+  backgroundHosts: [],
+  split: { intervalMs: SPLIT_BASE_INTERVAL_MS, peripheralLatency: 4, centralTxPhy: "Le2M", centralRxPhy: "Le2M" },
+  boardQuiescentUa: NICE_NANO_V2_QUIESCENT_UA,
+};
+
+/** Where a link's parameters came from. */
+export type ParameterSource = "negotiated" | "modeled";
+
+export interface AppliedDiagnostics {
+  inputs: PowerModelInputs;
+  /** `negotiated` when the firmware reported the link, `modeled` when the assumption stands. */
+  source: { host: ParameterSource; split: ParameterSource };
 }
+
+const phyOr = (observed: BlePhy, assumed: ModelPhy): ModelPhy => (observed === "Unknown" ? assumed : observed);
+
+/**
+ * Replaces assumed link parameters with the ones the firmware observed. A link
+ * that is down keeps its assumption, because a disconnected link says nothing
+ * about what will be negotiated next time.
+ */
+export function applyDiagnostics(assumed: PowerModelInputs, diag: LinkDiagnostics | null): AppliedDiagnostics {
+  if (!diag) return { inputs: assumed, source: { host: "modeled", split: "modeled" } };
+  const toHost = (h: LinkDiagnostics["hosts"][number]): HostLinkModel => ({
+    intervalMs: h.conn_interval_us / 1000,
+    latency: h.peripheral_latency,
+    txPhy: phyOr(h.tx_phy, assumed.host.txPhy),
+    rxPhy: phyOr(h.rx_phy, assumed.host.rxPhy),
+  });
+  const live = (h: { connected: boolean; conn_interval_us: number }) => h.connected && h.conn_interval_us > 0;
+  const active = diag.hosts[diag.active_slot];
+  const hostSeen = !!active && live(active);
+  const splitSeen = live(diag.split);
+  return {
+    inputs: {
+      ...assumed,
+      host: hostSeen ? toHost(active) : assumed.host,
+      backgroundHosts: hostSeen
+        ? diag.hosts.filter((h, slot) => slot !== diag.active_slot && live(h)).map(toHost)
+        : assumed.backgroundHosts,
+      split: splitSeen
+        ? {
+            intervalMs: diag.split.conn_interval_us / 1000,
+            peripheralLatency: diag.split.peripheral_latency,
+            centralTxPhy: phyOr(diag.split.tx_phy, assumed.split.centralTxPhy),
+            centralRxPhy: phyOr(diag.split.rx_phy, assumed.split.centralRxPhy),
+          }
+        : assumed.split,
+    },
+    source: { host: hostSeen ? "negotiated" : "modeled", split: splitSeen ? "negotiated" : "modeled" },
+  };
+}
+
+// ---- Per-tier estimates -----------------------------------------------------
+
+export interface HalfCurrent {
+  /** nRF52840 only. */
+  socUa: number;
+  /** SoC plus regulator and board leakage: what the battery sees. */
+  boardUa: number;
+}
+
+export interface StateEstimate {
+  state: PowerState;
+  /** Spacing of split events the left half attends; null when the link is down. */
+  splitIntervalMs: number | null;
+  /** Spacing of split events the right half attends once latency is applied. */
+  peripheralIntervalMs: number | null;
+  /** Spacing of host events the left half attends; null without a BLE host. */
+  hostIntervalMs: number | null;
+  peripheral: HalfCurrent;
+  central: HalfCurrent;
+}
+
+interface Tier {
+  state: PowerState;
+  subrate: number;
+  /** Keys are going down: scan current, and both links attend every event. */
+  typing: boolean;
+}
+
+function half(socUa: number, boardUa: number): HalfCurrent {
+  return { socUa, boardUa: socUa + boardUa };
+}
+
+function tierEstimate(p: PowerPolicy, m: PowerModelInputs, tier: Tier): StateEstimate {
+  const floor = SYSTEM_ON_FLOOR_UA + (m.rcClock ? LF_RC_UA : LF_XTAL_UA);
+  const scan = tier.typing ? TYPING_SCAN_UA : 0;
+  const centralSplitMs = m.split.intervalMs * Math.max(1, tier.subrate);
+  const peripheralIdleMs = centralSplitMs * (1 + Math.max(0, m.split.peripheralLatency));
+  const splitLink = (role: "splitCentral" | "splitPeripheral", intervalMs: number) =>
+    linkCurrentUa({
+      role,
+      intervalMs,
+      txDbm: p.split_tx_power_dbm,
+      txPhy: role === "splitCentral" ? m.split.centralTxPhy : m.split.centralRxPhy,
+      rxPhy: role === "splitCentral" ? m.split.centralRxPhy : m.split.centralTxPhy,
+      rcClock: m.rcClock,
+    });
+  const hostLink = (h: HostLinkModel, attendEvery: boolean) =>
+    linkCurrentUa({
+      role: "host",
+      intervalMs: h.intervalMs * (attendEvery ? 1 : 1 + Math.max(0, h.latency)),
+      txDbm: p.host_tx_power_dbm,
+      txPhy: h.txPhy,
+      rxPhy: h.rxPhy,
+      rcClock: m.rcClock,
+    });
+
+  // The firmware attends every host event for the whole Active tier, not only
+  // while keys are moving. Hosts that are connected but not selected carry no
+  // reports, so they always ride their latency.
+  const hostEveryEvent = tier.state === "Active";
+  const hostUa = m.hostOverBle
+    ? hostLink(m.host, hostEveryEvent) + m.backgroundHosts.reduce((ua, h) => ua + hostLink(h, false), 0)
+    : 0;
+  const peripheralSplitUa = tier.typing
+    ? RIGHT_BUSY_FRACTION * splitLink("splitPeripheral", m.split.intervalMs) +
+      (1 - RIGHT_BUSY_FRACTION) * splitLink("splitPeripheral", peripheralIdleMs)
+    : splitLink("splitPeripheral", peripheralIdleMs);
+
+  return {
+    state: tier.state,
+    splitIntervalMs: centralSplitMs,
+    peripheralIntervalMs: peripheralIdleMs,
+    hostIntervalMs: m.hostOverBle ? m.host.intervalMs * (hostEveryEvent ? 1 : 1 + Math.max(0, m.host.latency)) : null,
+    peripheral: half(floor + scan + peripheralSplitUa, m.boardQuiescentUa),
+    central: half(floor + scan + splitLink("splitCentral", centralSplitMs) + hostUa, m.boardQuiescentUa),
+  };
+}
+
+function sleepEstimate(m: PowerModelInputs): StateEstimate {
+  const off = half(SYSTEM_OFF_FLOOR_UA, m.boardQuiescentUa);
+  return {
+    state: "CoordinatedSleep",
+    splitIntervalMs: null,
+    peripheralIntervalMs: null,
+    hostIntervalMs: null,
+    peripheral: off,
+    central: off,
+  };
+}
+
+interface TierEstimates {
+  typing: StateEstimate;
+  /** Active tier after the last key: links still fast, nothing to scan. */
+  activeTail: StateEstimate;
+  shortIdle: StateEstimate;
+  deepIdle: StateEstimate;
+  sleep: StateEstimate;
+}
+
+function estimateTiers(p: PowerPolicy, m: PowerModelInputs): TierEstimates {
+  return {
+    typing: tierEstimate(p, m, { state: "Active", subrate: 1, typing: true }),
+    activeTail: tierEstimate(p, m, { state: "Active", subrate: 1, typing: false }),
+    shortIdle: tierEstimate(p, m, { state: "ShortIdle", subrate: p.short_idle_subrate, typing: false }),
+    deepIdle: tierEstimate(p, m, { state: "DeepIdle", subrate: p.deep_idle_subrate, typing: false }),
+    sleep: sleepEstimate(m),
+  };
+}
+
+/** One row per power state. The Active row is the draw while typing. */
+export function estimateStates(p: PowerPolicy, m: PowerModelInputs = DEFAULT_MODEL_INPUTS): StateEstimate[] {
+  const t = estimateTiers(p, m);
+  return [t.typing, t.shortIdle, t.deepIdle, t.sleep];
+}
+
+// ---- Daily projection -------------------------------------------------------
+
+export interface DailyProfile {
+  /** Hours per day with keys moving. */
+  typingHours: number;
+  /** Hours per day at the desk but not typing, made of pauses of `pauseSeconds`. */
+  idleHours: number;
+  /** Typical gap between bursts of typing. */
+  pauseSeconds: number;
+}
+
+export const DEFAULT_DAILY_PROFILE: DailyProfile = { typingHours: 3, idleHours: 5, pauseSeconds: 60 };
+
+/** Times a day the keyboard is left alone long enough to reach the sleep timeout. */
+const AWAY_SESSIONS_PER_DAY = 2;
+
+export interface DayHours {
+  typing: number;
+  activeTail: number;
+  shortIdle: number;
+  deepIdle: number;
+  sleep: number;
+}
+
+export interface HalfBattery extends HalfCurrent {
+  /** Days on the given cell, counting the board's quiescent draw. */
+  boardDays: number;
+  /** Days if only the SoC drew current: the gap to `boardDays` is the regulator. */
+  socDays: number;
+}
+
+export interface BatteryEstimate {
+  central: HalfBattery;
+  peripheral: HalfBattery;
+  hours: DayHours;
+}
+
+/** How a day divides across the tiers under this policy. */
+export function dayHours(p: PowerPolicy, day: DailyProfile): DayHours {
+  const typing = Math.min(24, Math.max(0, day.typingHours));
+  const idle = Math.min(24 - typing, Math.max(0, day.idleHours));
+  const pauseMs = Math.max(1, day.pauseSeconds) * 1000;
+  // Each pause starts in Active, drops to ShortIdle, then DeepIdle.
+  const tailShare = Math.min(pauseMs, p.short_idle_ms) / pauseMs;
+  const shortShare = Math.max(0, Math.min(pauseMs, p.deep_idle_ms) - p.short_idle_ms) / pauseMs;
+  const away = 24 - typing - idle;
+  // Away from the desk the board idles in DeepIdle until the sleep timeout,
+  // once per absence. With the timeout disabled it never powers off.
+  const awayDeep =
+    p.sleep_timeout_ms === 0 ? away : Math.min(away, (AWAY_SESSIONS_PER_DAY * p.sleep_timeout_ms) / 3_600_000);
+  return {
+    typing,
+    activeTail: idle * tailShare,
+    shortIdle: idle * shortShare,
+    deepIdle: idle * (1 - tailShare - shortShare) + awayDeep,
+    sleep: away - awayDeep,
+  };
+}
+
+export function estimateBattery(
+  p: PowerPolicy,
+  capacityMah: number,
+  day: DailyProfile,
+  m: PowerModelInputs = DEFAULT_MODEL_INPUTS,
+): BatteryEstimate {
+  const t = estimateTiers(p, m);
+  const hours = dayHours(p, day);
+  const days = (ua: number) => (capacityMah * 1000) / ua / 24;
+  const side = (k: "central" | "peripheral"): HalfBattery => {
+    const socUa =
+      (t.typing[k].socUa * hours.typing +
+        t.activeTail[k].socUa * hours.activeTail +
+        t.shortIdle[k].socUa * hours.shortIdle +
+        t.deepIdle[k].socUa * hours.deepIdle +
+        t.sleep[k].socUa * hours.sleep) /
+      24;
+    const boardUa = socUa + m.boardQuiescentUa;
+    return { socUa, boardUa, socDays: days(socUa), boardDays: days(boardUa) };
+  };
+  return { central: side("central"), peripheral: side("peripheral"), hours };
+}
+
+// ---- Measured residency -----------------------------------------------------
+
+export type Residency = Pick<LinkDiagnostics, "active_ms" | "short_idle_ms" | "deep_idle_ms">;
+
+export interface ResidencyEstimate {
+  central: HalfCurrent;
+  peripheral: HalfCurrent;
+  totalMs: number;
+}
+
+/**
+ * Average draw over the awake time the firmware has counted since boot:
+ * measured residency weighted by modeled per-tier current. Active time is
+ * charged at the typing rate, so this errs high.
+ */
+export function estimateFromResidency(
+  p: PowerPolicy,
+  m: PowerModelInputs,
+  r: Residency,
+): ResidencyEstimate | null {
+  const totalMs = r.active_ms + r.short_idle_ms + r.deep_idle_ms;
+  if (totalMs <= 0) return null;
+  const t = estimateTiers(p, m);
+  const side = (k: "central" | "peripheral"): HalfCurrent => {
+    const socUa =
+      (t.typing[k].socUa * r.active_ms + t.shortIdle[k].socUa * r.short_idle_ms + t.deepIdle[k].socUa * r.deep_idle_ms) /
+      totalMs;
+    return half(socUa, m.boardQuiescentUa);
+  };
+  return { central: side("central"), peripheral: side("peripheral"), totalMs };
+}
+
+// ---- Formatting -------------------------------------------------------------
 
 export function formatDuration(ms: number): string {
   if (ms === 0) return "disabled";
@@ -103,4 +502,9 @@ export function formatDuration(ms: number): string {
 
 export function formatCurrent(ua: number): string {
   return ua >= 1000 ? `${(ua / 1000).toFixed(2)} mA` : `${ua.toFixed(ua < 10 ? 1 : 0)} µA`;
+}
+
+export function formatDays(days: number): string {
+  if (!Number.isFinite(days)) return "—";
+  return days >= 365 ? `${(days / 365).toFixed(1)} yr` : `${days.toFixed(days < 10 ? 1 : 0)} days`;
 }

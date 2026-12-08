@@ -632,11 +632,11 @@ fn power_policy_ranges_are_enforced() {
         },
         // short_idle_ms < deep_idle_ms
         PowerPolicy {
-            short_idle_ms: 60_000,
+            short_idle_ms: default.deep_idle_ms,
             ..default
         },
         PowerPolicy {
-            short_idle_ms: 60_001,
+            short_idle_ms: default.deep_idle_ms + 1,
             ..default
         },
         PowerPolicy {
@@ -647,7 +647,7 @@ fn power_policy_ranges_are_enforced() {
         },
         // deep_idle_ms < sleep_timeout_ms when sleep is enabled
         PowerPolicy {
-            sleep_timeout_ms: 60_000,
+            sleep_timeout_ms: default.deep_idle_ms,
             ..default
         },
         PowerPolicy {

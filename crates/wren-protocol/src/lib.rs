@@ -56,7 +56,10 @@ pub use codec::{
     encode_rpc_request, encode_rpc_response, encode_split_command, encode_split_event,
 };
 pub use constants::*;
-pub use device::{BATTERY_UNKNOWN, DeviceInfo, LiveStatus};
+pub use device::{
+    BATTERY_UNKNOWN, BlePhy, DeviceInfo, HostLinkDiag, LinkDiagnostics, LiveStatus, ParamTuneState,
+    SplitLinkDiag,
+};
 pub use framing::{
     CHUNK_HEADER_SIZE, Chunk, ChunkHeader, Chunks, FrameError, FrameReassembler, HidReports,
     MAX_CHUNKS, encode_chunks, encode_hid_reports,
@@ -65,4 +68,7 @@ pub use keycode::KeyCode;
 pub use modifiers::Modifiers;
 pub use power::{OutputMode, PowerPolicy, PowerState};
 pub use rpc::{LayerKeys, RpcError, RpcRequest, RpcResponse};
-pub use split::{SplitCentralCommand, SplitPeripheralEvent};
+pub use split::{
+    MAX_RECONCILED_EDGES, SplitCentralCommand, SplitKeyEdge, SplitPeripheralEvent, pressed_bit,
+    reconcile_key_batch,
+};

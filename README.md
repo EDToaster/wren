@@ -21,6 +21,7 @@ Battery-first split wireless keyboard firmware written in Rust on [Embassy](http
 - `firmware`: Embassy nRF52840 firmware (`corne_left` central and `corne_right` peripheral binaries, XTAL and `rc-clock` variants, optional `dongle` mode).
 - `web`: Vite + React + TypeScript WebHID / WebBluetooth configurator (with built-in mock transport for offline testing).
 - `tools/elf2uf2.py`: Zero-dependency ELF-to-UF2 converter with flash partition bounds checking.
+- [`tools/wren-sim`](tools/wren-sim/README.md): Deterministic host-only BLE latency and 24-hour battery model, with source data, trace assumptions and limitations.
 - `docs/architecture.md` and `docs/protocol.md`: System architecture and byte-level wire specification.
 
 ## Quick Start

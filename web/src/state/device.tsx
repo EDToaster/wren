@@ -7,6 +7,7 @@ import {
   type ComboDef,
   type DeviceInfo,
   type HoldTapProfile,
+  type LinkDiagnostics,
   type LiveStatus,
   type OutputMode,
   type PowerPolicy,
@@ -40,6 +41,20 @@ export interface DeviceConfig {
   power: PowerPolicy;
 }
 
+export interface DiagnosticsState {
+  /** Most recent snapshot, kept while a newer capture is in flight. */
+  snapshot: LinkDiagnostics | null;
+  /** `null` until the keyboard has answered once; `false` for firmware without the RPC. */
+  supported: boolean | null;
+  /** Wall-clock time the snapshot was taken (ms since epoch). */
+  capturedAt: number | null;
+  busy: boolean;
+  /** Last capture failure. Shown inline: a failed read is not worth a toast. */
+  error: string | null;
+}
+
+const NO_DIAGNOSTICS: DiagnosticsState = { snapshot: null, supported: null, capturedAt: null, busy: false, error: null };
+
 export interface DeviceState {
   phase: Phase;
   progress: number;
@@ -48,6 +63,7 @@ export interface DeviceState {
   connectError: string | null;
   config: DeviceConfig | null;
   status: LiveStatus | null;
+  diagnostics: DiagnosticsState;
   traffic: TrafficEvent[];
   toasts: Toast[];
   busy: boolean;
@@ -64,6 +80,12 @@ export interface DeviceState {
   resetDefaults(): Promise<void>;
   enterBootloader(): Promise<void>;
   refresh(): Promise<void>;
+  /**
+   * Captures one `GetDiagnostics` snapshot. The provider never calls this on a
+   * timer: every read is traffic on the link whose idle behaviour it reports,
+   * so only the Power tab asks, and only when the user is looking.
+   */
+  refreshDiagnostics(): Promise<void>;
   dismissToast(id: number): void;
   dismissConnectError(): void;
   clearTraffic(): void;
@@ -134,6 +156,8 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
   const [connectError, setConnectError] = useState<string | null>(null);
   const [config, setConfig] = useState<DeviceConfig | null>(null);
   const [status, setStatus] = useState<LiveStatus | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsState>(NO_DIAGNOSTICS);
+  const diagnosticsInFlight = useRef(false);
   const [traffic, setTraffic] = useState<TrafficEvent[]>([]);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [busy, setBusy] = useState(false);
@@ -155,6 +179,8 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     setConnection(null);
     setConfig(null);
     setStatus(null);
+    setDiagnostics(NO_DIAGNOSTICS);
+    diagnosticsInFlight.current = false;
     setProgress(0);
   }, []);
 
@@ -165,6 +191,29 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
       setStatus(await c.status());
     } catch {
       /* transient — next poll retries */
+    }
+  }, []);
+
+  const refreshDiagnostics = useCallback(async () => {
+    const c = clientRef.current;
+    if (!c || diagnosticsInFlight.current) return;
+    diagnosticsInFlight.current = true;
+    setDiagnostics((d) => ({ ...d, busy: true }));
+    // A reply that lands after a disconnect or reconnect belongs to a dead link.
+    const stillCurrent = () => clientRef.current === c;
+    try {
+      const snapshot = await c.getDiagnostics();
+      if (!stillCurrent()) return;
+      setDiagnostics(
+        snapshot
+          ? { snapshot, supported: true, capturedAt: Date.now(), busy: false, error: null }
+          : { ...NO_DIAGNOSTICS, supported: false },
+      );
+    } catch (e) {
+      if (!stillCurrent()) return;
+      setDiagnostics((d) => ({ ...d, busy: false, error: errorText(e) }));
+    } finally {
+      if (stillCurrent()) diagnosticsInFlight.current = false;
     }
   }, []);
 
@@ -347,6 +396,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     connectError,
     config,
     status,
+    diagnostics,
     traffic,
     toasts,
     busy,
@@ -363,6 +413,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     resetDefaults,
     enterBootloader,
     refresh,
+    refreshDiagnostics,
     dismissToast: (id) => setToasts((t) => t.filter((x) => x.id !== id)),
     dismissConnectError: () => setConnectError(null),
     clearTraffic: () => setTraffic([]),

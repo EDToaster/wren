@@ -137,8 +137,8 @@ action: Action
 
 ### `PowerPolicy` (struct)
 ```text
-short_idle_ms: u32               // default 5_000 (5 s)
-deep_idle_ms: u32                // default 60_000 (60 s)
+short_idle_ms: u32               // default 2_000 (2 s)
+deep_idle_ms: u32                // default 15_000 (15 s)
 sleep_timeout_ms: u32            // default 3_600_000 (1 h, 0 = disabled)
 short_idle_subrate: u16          // default 4 (30 ms effective split interval)
 deep_idle_subrate: u16           // default 16 (120 ms effective split interval)
@@ -188,6 +188,58 @@ split_subrate_factor: u16        // currently active BLE subrate factor
 config_dirty: bool               // true if RAM config has unsaved changes
 ```
 
+### `LinkDiagnostics` and nested records
+
+All records below are shown in exact wire order. Four host records are inline (no length prefix); disconnected/unobserved fields default to zero. `BlePhy` discriminants: 0 unknown, 1 LE 1M, 2 LE 2M, 3 LE Coded. `ParamTuneState`: 0 idle, 1 negotiating, 2 interval ≤15 ms with latency, 3 interval ≤15 ms without latency, 4 slow host override after fallbacks.
+
+A dongle keeps one `SplitLinkDiag` per satellite slot and reports slot 0 while it is connected, otherwise slot 1, so a link dropping in one slot does not clear the other's record; `subrate_retries` and `seq_gaps` count per slot. `att_mtu` is refreshed on the link events that follow an MTU exchange. A settled host link that keeps an interval of at most 15 ms but drops to latency 0 moves from state 2 to state 3.
+
+```text
+HostLinkDiag
+  connected: bool   // Whether this slot has a connection.
+  conn_interval_us: u32   // Negotiated connection interval in microseconds (zero if disconnected).
+  peripheral_latency: u16   // Negotiated peripheral latency in connection events.
+  supervision_timeout_ms: u16   // Negotiated supervision timeout in milliseconds.
+  tx_phy: BlePhy   // Negotiated TX PHY.
+  rx_phy: BlePhy   // Negotiated RX PHY.
+  att_mtu: u16   // Negotiated ATT MTU in bytes.
+  tune_state: ParamTuneState   // Parameter negotiation status.
+  tune_rung: u8   // Last rung attempted: 0 none, 1 7.5–15 ms, 2 11.25–15 ms, 3 15–15 ms.
+```
+
+```text
+SplitLinkDiag
+  connected: bool   // Whether the split is connected.
+  conn_interval_us: u32   // Negotiated base connection interval in microseconds.
+  peripheral_latency: u16   // Negotiated peripheral latency in connection events.
+  supervision_timeout_ms: u16   // Negotiated supervision timeout in milliseconds.
+  subrate_factor: u16   // Current observed subrate factor.
+  subrate_continuation: u16   // Current observed number of continuation events.
+  tx_phy: BlePhy   // Negotiated TX PHY.
+  rx_phy: BlePhy   // Negotiated RX PHY.
+  att_mtu: u16   // Negotiated ATT MTU in bytes.
+  subrate_retries: u16   // Subrate retries/reconciliations since boot.
+  seq_gaps: u16   // Detected split batch sequence gaps since boot.
+```
+
+```text
+LinkDiagnostics
+  active_slot: u8   // Currently selected host slot (0..4).
+  hosts: [HostLinkDiag;4]   // Observed host slots in slot order.
+  split: SplitLinkDiag   // Observed split state.
+  hid_queue_peak: u16   // Highest observed host HID queue depth.
+  hid_queue_drops: u16   // Reports dropped due to queue overflow (saturating).
+  hid_reports_sent: u32   // BLE HID notifications successfully submitted (wrapping).
+  ble_notify_errors: u16   // Transient BLE notification errors recovered without disconnecting.
+  max_notify_us: u32   // Longest observed notification submission time in microseconds.
+  split_events_rx: u32   // Split key transitions received since boot (wrapping).
+  split_batches_rx: u32   // Split batches received since boot (wrapping).
+  active_ms: u32   // Milliseconds in the active power tier (saturating).
+  short_idle_ms: u32   // Milliseconds in short idle (saturating).
+  deep_idle_ms: u32   // Milliseconds in deep idle (saturating).
+  matrix_wakes: u32   // Matrix wake events since boot (saturating).
+```
+
 ## RPC Messages
 
 ### `RpcRequest` (enum)
@@ -206,6 +258,7 @@ config_dirty: bool               // true if RAM config has unsaved changes
 12. `ResetDefaults` — restore factory Corne defaults (RAM + flash)
 13. `SetOutputMode(OutputMode)`
 14. `EnterBootloader`
+15. `GetDiagnostics` — optional; existing firmware can reject this with `CodecError` or `Unsupported`. Do not change the v1 status or identity layouts.
 
 ### `RpcError` (enum)
 0. `InvalidLayer`
@@ -227,6 +280,7 @@ config_dirty: bool               // true if RAM config has unsaved changes
 6. `Combo(ComboDef)`
 7. `PowerPolicy(PowerPolicy)`
 8. `Error(RpcError)`
+9. `Diagnostics(LinkDiagnostics)` — at most 156 bytes, or 10 chunks at ATT MTU 23 (16 data bytes per chunk).
 
 ## Split Link PDUs
 
@@ -235,6 +289,11 @@ config_dirty: bool               // true if RAM config has unsaved changes
 1. `BatteryLevel { percent: u8, millivolts: u16 }`
 2. `SleepAck`
 3. `Pong(u16)`
+4. `KeyBatch { seq: u8, pressed_mask: u32, edges: Vec<SplitKeyEdge, 8> }`: wrapping sequence, then the varint mask, then length and one byte per edge in capture order. Bits 0–2 of an edge are the row, 3–5 the column, 7 the pressed flag; send bit 6 as zero. `pressed_mask` is every switch held on the sending half after the batch's edges, bit `row * 6 + col` (24 bits on a Corne half). Maximum length 16 bytes (15 with a 24-bit mask), inside the 20-byte value of a default-MTU notification; no RPC framing. Track sequence per connection; the first batch establishes a baseline.
+   - In sequence: apply the edges in order, ignoring a press of a held key or a release of a released one, then bring the half's held keys to `pressed_mask`.
+   - After a gap: count it, bring the held keys to the state before the batch (`pressed_mask` with the edges undone, newest first), apply the edges in order, and expect `seq + 1` next.
+   - An empty batch only confirms `pressed_mask`. The peripheral sends one 25 ms after a burst of several keys (or a backlog) ends with nothing held, unless another key changes first, so a lost final key-up cannot leave a key stuck.
+   - This layout replaced an 11-byte `KeyBatch` without `pressed_mask`; both halves must run firmware from the same release. Older central firmware understands individual `KeyEvent` only.
 
 ### `SplitCentralCommand` (Central -> Peripheral, postcard-encoded)
 0. `EnterSleep`

@@ -237,6 +237,15 @@ impl Store {
         self.stored_config().await.unwrap_or_default()
     }
 
+    /// [`Store::load_config`] into `cfg`, which keeps the factory default
+    /// when nothing valid is stored. Leaves the config where the caller
+    /// keeps it rather than returning it through the caller's stack.
+    pub async fn load_config_into(&mut self, cfg: &mut DynamicConfig) {
+        if let Some(stored) = self.stored_config().await {
+            *cfg = stored;
+        }
+    }
+
     /// The saved config, if a valid one is stored.
     pub async fn stored_config(&mut self) -> Option<DynamicConfig> {
         let manifest = self.manifest().await.ok()??;

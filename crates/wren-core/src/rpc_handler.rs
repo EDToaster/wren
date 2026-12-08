@@ -96,6 +96,9 @@ pub struct RpcRuntimeState {
     /// [`KeymapEngine::active_layer_mask`](crate::KeymapEngine::active_layer_mask).
     /// The handler itself maintains `config_dirty` and `output_mode`.
     pub status: LiveStatus,
+    /// Controller-observed snapshot populated by the firmware on a diagnostics request.
+    /// `None` denotes a runtime without diagnostics support, not all links disconnected.
+    pub diagnostics: Option<wren_protocol::LinkDiagnostics>,
 }
 
 impl RpcRuntimeState {
@@ -108,6 +111,7 @@ impl RpcRuntimeState {
             firmware_minor: minor,
             firmware_patch: patch,
             has_rc_clock,
+            diagnostics: None,
             status: LiveStatus {
                 power_state: PowerState::Active,
                 output_mode: OutputMode::Auto,
@@ -163,6 +167,7 @@ impl RpcRuntimeState {
 /// | `Ping(n)` | `Pong(n)` | `None` |
 /// | `GetDeviceInfo` | `DeviceInfo` | `None` |
 /// | `GetStatus` | `Status` | `None` |
+/// | `GetDiagnostics` | `Diagnostics` or `Unsupported` | `None` |
 /// | `GetLayer` | `Layer` with `key_count` actions | `None` |
 /// | `SetKey` | `Ok` | `None` |
 /// | `GetHoldTapProfile` | `HoldTapProfile` | `None` |
@@ -202,6 +207,9 @@ fn try_handle(
         RpcRequest::Ping(value) => RpcResponse::Pong(value),
         RpcRequest::GetDeviceInfo => RpcResponse::DeviceInfo(state.device_info(config)),
         RpcRequest::GetStatus => RpcResponse::Status(state.status),
+        RpcRequest::GetDiagnostics => {
+            RpcResponse::Diagnostics(state.diagnostics.ok_or(RpcError::Unsupported)?)
+        }
         RpcRequest::GetLayer { layer } => RpcResponse::Layer {
             layer,
             keys: config.layer_keys(layer)?,
