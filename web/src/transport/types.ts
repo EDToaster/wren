@@ -1,9 +1,20 @@
 import type { RpcRequest, RpcResponse } from "../protocol";
 
-export type TransportKind = "usb" | "ble" | "mock";
+/**
+ * How the configurator reaches the keyboard:
+ * - `hid`  — WebHID Raw HID, over wired USB *or* an OS-paired Bluetooth (HOGP) keyboard.
+ * - `ble`  — Web Bluetooth straight to the Wren Config GATT service (unpaired BLE / Android).
+ * - `mock` — in-browser simulated firmware (demo mode and tests).
+ */
+export type TransportKind = "hid" | "ble" | "mock";
+
+/** Physical link underneath a `hid` connection. */
+export type HidLink = "usb" | "bluetooth";
 
 export interface ConnectionInfo {
   kind: TransportKind;
+  /** Set for `hid` connections: wired USB or paired Bluetooth. */
+  link?: HidLink;
   /** Product / device name reported by the browser. */
   name: string;
   /** Framed packet size used for outgoing packets (64 for HID). */
@@ -42,9 +53,29 @@ export interface WrenTransport {
 }
 
 export class TransportError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "TransportError";
+  }
+}
+
+/** The user closed the browser's device picker without choosing a device. */
+export class NoDeviceSelectedError extends TransportError {
+  constructor(message = "No device selected.") {
+    super(message);
+    this.name = "NoDeviceSelectedError";
+  }
+}
+
+/** Short badge label for a connection ("USB", "BLUETOOTH", "BLE GATT", "DEMO"). */
+export function connectionLabel(info: Pick<ConnectionInfo, "kind" | "link">): string {
+  switch (info.kind) {
+    case "hid":
+      return info.link === "bluetooth" ? "BLUETOOTH" : "USB";
+    case "ble":
+      return "BLE GATT";
+    case "mock":
+      return "DEMO";
   }
 }
 

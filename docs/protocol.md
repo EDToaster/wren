@@ -35,9 +35,27 @@ Custom 128-bit UUID base: `5752454e-XXXX-4000-8000-00805f9b34fb` (`5752454E` = A
 | Split Peripheral -> Central | `5752454e-0101-4000-8000-00805f9b34fb` | Notify (key events, battery, sleep ack) |
 | Split Central -> Peripheral | `5752454e-0102-4000-8000-00805f9b34fb` | Write Without Response (sleep cmd, hints) |
 
+### BLE HID Service (HOGP `0x1812`) and Raw HID RPC
+
+The BLE HID service's Report Map is the USB interface 0 keyboard + consumer descriptor followed by the USB Raw HID vendor collection with a report ID added. USB keeps the two separate interfaces (Raw HID without a report ID), so USB hosts never enumerate two `0xFF60 / 0x61` collections.
+
+| Report ID | Usage Page / Usage | Direction | Size | Report Reference (`0x2908`) |
+| --- | --- | --- | --- | --- |
+| `1` | Generic Desktop `0x01` / Keyboard `0x06` | Input / Output (LEDs) | 8 B / 1 B | `[1, 1]` / `[1, 2]` |
+| `2` | Consumer `0x0C` / Consumer Control `0x01` | Input | 2 B | `[2, 1]` |
+| `3` | Vendor `0xFF60` / `0x61` (input usage `0x62`, output usage `0x63`) | Input (Notify) / Output (Write, Write Without Response) | 64 B / 64 B | `[3, 1]` / `[3, 2]` |
+
+All HID characteristics and descriptors require an encrypted link with the profile's bonded host. Report ID 3 carries the same 64-byte chunked RPC framing as USB Raw HID (one chunk per report, zero padded to 64 bytes): WebHID hosts use `sendReport(3, ...)` and receive `inputreport` events with `reportId = 3` over BLE, versus `reportId = 0` over USB. Output writes shorter than 64 bytes are accepted (trailing padding is optional); writes are never stored in the shared GATT table. Responses go back on the channel the request arrived on (Raw HID report ID 3 or the Config service), and the two channels are reassembled independently. Raw HID responses are only sent when the link's ATT MTU is at least 67 (`3 + 64`), so a whole report fits in one notification.
+
+### Advertising
+
+The advertising data carries Flags, the 16-bit HID service UUID `0x1812`, Appearance (Keyboard `0x03C1`) and, when it fits, the Complete Local Name (otherwise the name moves to the scan response). The scan response carries the 128-bit Wren Config Service UUID (`5752454e-0001-4000-8000-00805f9b34fb`) whenever it fits in the 31-byte scan response, so Web Bluetooth choosers filtering on it find the keyboard. The Config GATT service remains fully supported for Web Bluetooth hosts (e.g. Android, ChromeOS); WebHID over BLE (report ID 3) is the path for hosts such as macOS whose Web Bluetooth cannot open an already-bonded HID keyboard.
+
+Bonded hosts upgrading from firmware without Report ID 3 must Forget and re-pair the keyboard once, so the host refreshes its cached GATT table and HID Report Map.
+
 ## Chunked RPC Transport Framing
 
-Both USB Raw HID (64-byte reports) and BLE GATT Config RX/TX notifications use the exact same 4-byte chunk header so large messages split cleanly across packets:
+USB Raw HID (64-byte reports), BLE HID Raw HID report ID 3 (64-byte reports) and BLE GATT Config RX/TX notifications all use the exact same 4-byte chunk header so large messages split cleanly across packets:
 
 ```text
 Byte 0: msg_id       (u8) - caller correlation ID echoed in response
@@ -47,7 +65,7 @@ Byte 3: payload_len  (u8) - valid payload bytes in this chunk (0..=mtu-4)
 Byte 4..4+payload_len: slice of postcard-encoded RpcRequest or RpcResponse
 ```
 
-For USB Raw HID, each report is padded with `0x00` bytes to exactly 64 bytes (`mtu = 64`, max 60 payload bytes per chunk). For BLE GATT, chunk size is `min(att_mtu - 3, 244)`.
+For USB Raw HID and BLE HID report ID 3, each report is padded with `0x00` bytes to exactly 64 bytes (`mtu = 64`, max 60 payload bytes per chunk). For BLE GATT, chunk size is `min(att_mtu - 3, 244)`.
 
 ## Core Schema Types (Exact Field & Discriminant Order)
 

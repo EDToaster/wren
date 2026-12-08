@@ -1,7 +1,7 @@
 import { BATTERY_UNKNOWN, SPLIT_BASE_INTERVAL_MS, type LiveStatus, type OutputMode, type PowerState } from "../protocol";
-import { isWebBluetoothSupported, isWebHidSupported } from "../transport";
+import { connectionLabel, isWebBluetoothSupported, isWebHidSupported } from "../transport";
 import { useDevice } from "../state/device";
-import { Badge, Button, Segmented } from "./ui";
+import { Badge, Button, Segmented, cx } from "./ui";
 import wrenLogo from "../assets/wren-logo.webp";
 
 const POWER_TONE: Record<PowerState, "good" | "info" | "accent" | "neutral"> = {
@@ -79,7 +79,7 @@ export function TopBar() {
       {ready && connection ? (
         <>
           <div className="conn" title={connection.detail}>
-            <span className={`conn-kind conn-${connection.kind}`}>{connection.kind === "mock" ? "DEMO" : connection.kind.toUpperCase()}</span>
+            <span className={cx("conn-kind", `conn-${connection.kind}`, connection.link && `conn-link-${connection.link}`)}>{connectionLabel(connection)}</span>
             <span className="conn-name">{connection.name}</span>
           </div>
           {status && <StatusBadges status={status} />}
@@ -126,13 +126,23 @@ export function TopBar() {
         </>
       ) : (
         <div className="topbar-actions">
-          <Button onClick={() => void connect("usb")} disabled={!hid || phase !== "idle"} title={hid ? "Connect over USB Raw HID" : "WebHID is not supported in this browser"}>
-            Connect USB
+          <Button
+            variant={hid ? "primary" : "secondary"}
+            onClick={() => void connect("hid")}
+            disabled={!hid || phase !== "idle"}
+            title={hid ? "Connect over wired USB or to a paired Bluetooth keyboard (WebHID)" : "WebHID is not supported in this browser"}
+          >
+            Connect
           </Button>
-          <Button onClick={() => void connect("ble")} disabled={!ble || phase !== "idle"} title={ble ? "Connect over Bluetooth LE" : "Web Bluetooth is not supported in this browser"}>
-            Connect BLE
+          <Button
+            variant={!hid && ble ? "primary" : "secondary"}
+            onClick={() => void connect("ble")}
+            disabled={!ble || phase !== "idle"}
+            title={ble ? "Direct BLE (GATT) — for Android or a keyboard that isn't paired with this computer" : "Web Bluetooth is not supported in this browser"}
+          >
+            Direct BLE
           </Button>
-          <Button variant="primary" onClick={() => void connect("mock")} disabled={phase !== "idle"}>
+          <Button variant={!hid && !ble ? "primary" : "secondary"} onClick={() => void connect("mock")} disabled={phase !== "idle"}>
             Demo mode
           </Button>
         </div>

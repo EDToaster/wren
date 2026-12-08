@@ -1,4 +1,13 @@
-/** BLE GATT transport (Web Bluetooth, Chromium-based browsers). */
+/**
+ * Direct BLE GATT transport (Web Bluetooth, Chromium-based browsers).
+ *
+ * This talks straight to the Wren Config GATT service, so it only suits a
+ * keyboard the browser can discover by its advertisement: one that is not
+ * already paired with this computer, or Chrome on Android. A keyboard paired
+ * with a desktop OS should use `WebHidTransport` instead — on macOS Chromium
+ * cannot scan for an already-connected BLE keyboard, and the system's own
+ * entry for it is not GATT-connectable ("Unsupported device.").
+ */
 import {
   BLE_CONFIG_RPC_RX_UUID,
   BLE_CONFIG_RPC_TX_UUID,
@@ -10,6 +19,7 @@ import {
 } from "../protocol";
 import { Emitter, RpcChannel } from "./channel";
 import {
+  NoDeviceSelectedError,
   TransportError,
   TransportUnsupportedError,
   type ConnectionInfo,
@@ -20,6 +30,33 @@ import {
 
 export function isWebBluetoothSupported(): boolean {
   return typeof navigator !== "undefined" && "bluetooth" in navigator && !!navigator.bluetooth;
+}
+
+/**
+ * Discover strictly by the advertised Wren Config service. Name-prefix filters
+ * would also match the OS's entry for an already-paired keyboard, which shows
+ * up in the picker but can never be opened over GATT.
+ */
+export const WREN_BLE_REQUEST_OPTIONS: RequestDeviceOptions = {
+  filters: [{ services: [BLE_CONFIG_SERVICE_UUID] }],
+  optionalServices: [BLE_CONFIG_SERVICE_UUID],
+};
+
+const GATT_CONNECT_REJECTIONS = new Set(["NotSupportedError", "NetworkError"]);
+
+/** Explains a `gatt.connect()` rejection that points at the wrong connection path. */
+function describeGattConnectFailure(cause: unknown): unknown {
+  const name = cause instanceof Error ? cause.name : "";
+  const detail = cause instanceof Error ? cause.message.trim() : String(cause);
+  if (!GATT_CONNECT_REJECTIONS.has(name) && !/unsupported device/i.test(detail)) return cause;
+  return new TransportError(
+    [
+      `Couldn't connect over direct BLE${detail ? ` (${detail.replace(/\.$/, "")})` : ""}.`,
+      "On macOS and other desktops, a keyboard that is already paired with the computer connects through USB / Bluetooth (HID) instead.",
+      "Direct BLE (GATT) is for a keyboard that isn't paired here, or for Android.",
+    ].join("\n"),
+    { cause },
+  );
 }
 
 export interface WebBleOptions {
@@ -54,12 +91,21 @@ export class WebBleTransport implements WrenTransport {
         "Web Bluetooth is not available in this browser. Use Chrome or Edge (desktop / Android) over HTTPS.",
       );
     }
-    const device = await navigator.bluetooth.requestDevice({
-      filters: [{ services: [BLE_CONFIG_SERVICE_UUID] }, { namePrefix: "Wren" }, { namePrefix: "Corne" }],
-      optionalServices: [BLE_CONFIG_SERVICE_UUID],
-    });
+    let device: BluetoothDevice;
+    try {
+      device = await navigator.bluetooth.requestDevice(WREN_BLE_REQUEST_OPTIONS);
+    } catch (e) {
+      // Chromium rejects with NotFoundError when the chooser is dismissed.
+      if (e instanceof Error && e.name === "NotFoundError") throw new NoDeviceSelectedError();
+      throw e;
+    }
     if (!device.gatt) throw new TransportError("Selected device has no GATT server.");
-    const server = await device.gatt.connect();
+    let server: BluetoothRemoteGATTServer;
+    try {
+      server = await device.gatt.connect();
+    } catch (e) {
+      throw describeGattConnectFailure(e);
+    }
     const service = await server.getPrimaryService(BLE_CONFIG_SERVICE_UUID);
     const rx = await service.getCharacteristic(BLE_CONFIG_RPC_RX_UUID);
     const tx = await service.getCharacteristic(BLE_CONFIG_RPC_TX_UUID);

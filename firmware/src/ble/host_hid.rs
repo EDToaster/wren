@@ -35,7 +35,17 @@
 //!
 //! The values of the report characteristics stay all zeros. They are shared
 //! by all links, so reports are only ever notified, never stored where a
-//! host in the background could read them.
+//! host in the background could read them. That includes the Raw HID output
+//! report, whose writes are taken apart without being stored.
+//!
+//! # Configuration RPC
+//!
+//! The same chunked RPC reaches the coordinator two ways: the Wren `Config`
+//! service, for Web Bluetooth, and report ID 3 of the HID service, the
+//! vendor Raw HID collection that USB has on an interface of its own, for
+//! WebHID on hosts whose Web Bluetooth cannot reach a bonded keyboard. Each
+//! link reassembles the two separately and answers on the channel that was
+//! asked.
 //!
 //! # Subscriptions
 //!
@@ -66,7 +76,8 @@ use trouble_host::prelude::*;
 use wren_core::{AdvMode, HidReport};
 use wren_protocol::framing::{self, BLE_MAX_CHUNK_SIZE, FrameReassembler};
 use wren_protocol::{
-    MAX_BT_PROFILES, MAX_RPC_PAYLOAD, RpcError, RpcResponse, USB_PID, USB_VID, uuid,
+    MAX_BT_PROFILES, MAX_RPC_PAYLOAD, RpcError, RpcResponse, USB_PID, USB_RAW_HID_REPORT_SIZE,
+    USB_VID, uuid,
 };
 
 use super::split::{
@@ -76,7 +87,10 @@ use crate::ble::{BleStack, set_tx_power};
 use crate::board::corne::enter_bootloader;
 use crate::bus::{self, Bytes, Event, HostCmd, RpcReply, Transport};
 use crate::storage::SharedStore;
-use crate::usb::{CONSUMER_REPORT_ID, HID_REPORT_MAP, KEYBOARD_REPORT_ID, MANUFACTURER, PRODUCT};
+use crate::usb::{
+    BLE_HID_REPORT_MAP, CONSUMER_REPORT_ID, KEYBOARD_REPORT_ID, MANUFACTURER, PRODUCT,
+    RAW_HID_REPORT_ID,
+};
 
 /// Host profiles. Each has a bond slot of the same number, and may have a
 /// link of its own.
@@ -123,6 +137,7 @@ const SUB_CONSUMER: u8 = 1 << 1;
 const SUB_BATTERY: u8 = 1 << 2;
 const SUB_CONFIG: u8 = 1 << 3;
 const SUB_PERIPHERAL_BATTERY: u8 = 1 << 4;
+const SUB_RAW_HID: u8 = 1 << 5;
 /// Subscriptions that want the current battery levels as soon as they are
 /// enabled.
 const SUB_BATTERIES: u8 = SUB_BATTERY | SUB_PERIPHERAL_BATTERY;
@@ -181,6 +196,9 @@ const HOST_RECLAIM_ATTEMPTS: u8 = 3;
 /// Room for an encoded `RpcResponse::Error`, small enough for one chunk at
 /// the default MTU.
 const ERROR_RESPONSE_LEN: usize = 8;
+/// Smallest ATT MTU that carries a whole Raw HID input report in one
+/// notification: the stack cuts longer ones short instead of failing.
+const RAW_HID_MIN_ATT_MTU: u16 = 3 + USB_RAW_HID_REPORT_SIZE as u16;
 /// How long the last response may take to leave the radio before a reset
 /// into the bootloader, and a margin for the host to act on it.
 const BOOTLOADER_FLUSH: Duration = Duration::from_secs(1);
@@ -223,19 +241,21 @@ mod server {
     }
 
     /// Report ID 1 is the keyboard (8-byte input, 1-byte LED output), report
-    /// ID 2 the 2-byte consumer input, as described by `HID_REPORT_MAP`.
+    /// ID 2 the 2-byte consumer input, report ID 3 the 64-byte vendor Raw
+    /// HID input and output carrying the configuration RPC, as described by
+    /// `BLE_HID_REPORT_MAP`.
     #[gatt_service(uuid = "1812")]
     pub(super) struct Hid {
         #[characteristic(uuid = "2a4a", read, value = HID_INFORMATION, permissions(encrypted))]
         information: [u8; 4],
-        #[characteristic(uuid = "2a4b", read, value = HID_REPORT_MAP, permissions(encrypted))]
+        #[characteristic(uuid = "2a4b", read, value = BLE_HID_REPORT_MAP, permissions(encrypted))]
         report_map: &'static [u8],
         #[characteristic(uuid = "2a4c", write_without_response, permissions(encrypted))]
         pub(super) control_point: u8,
         #[characteristic(uuid = "2a4e", read, write_without_response, value = REPORT_PROTOCOL, permissions(encrypted))]
         pub(super) protocol_mode: u8,
-        // The two input reports are notified, never stored: a read returns
-        // the initial all-zero value on every link.
+        // The input reports are notified, never stored: a read returns the
+        // initial all-zero value on every link.
         #[descriptor(uuid = "2908", read = encrypted, value = [KEYBOARD_REPORT_ID, INPUT_REPORT])]
         #[characteristic(uuid = "2a4d", read, notify, permissions(encrypted))]
         pub(super) keyboard: [u8; HidReport::KEYBOARD_REPORT_LEN],
@@ -251,6 +271,27 @@ mod server {
         #[descriptor(uuid = "2908", read = encrypted, value = [CONSUMER_REPORT_ID, INPUT_REPORT])]
         #[characteristic(uuid = "2a4d", read, notify, permissions(encrypted))]
         pub(super) consumer: [u8; HidReport::CONSUMER_REPORT_LEN],
+        // RPC chunks, one per report, the same as on USB Raw HID. The output
+        // report is never stored either: writes are reassembled per link.
+        #[descriptor(uuid = "2908", read = encrypted, value = [RAW_HID_REPORT_ID, INPUT_REPORT])]
+        #[characteristic(
+            uuid = "2a4d",
+            read,
+            notify,
+            value = [0; USB_RAW_HID_REPORT_SIZE],
+            permissions(encrypted)
+        )]
+        pub(super) raw_hid_in: [u8; USB_RAW_HID_REPORT_SIZE],
+        #[descriptor(uuid = "2908", read = encrypted, value = [RAW_HID_REPORT_ID, OUTPUT_REPORT])]
+        #[characteristic(
+            uuid = "2a4d",
+            read,
+            write,
+            write_without_response,
+            value = [0; USB_RAW_HID_REPORT_SIZE],
+            permissions(encrypted)
+        )]
+        pub(super) raw_hid_out: [u8; USB_RAW_HID_REPORT_SIZE],
     }
 
     #[gatt_service(uuid = CONFIG_SERVICE)]
@@ -344,15 +385,26 @@ async fn request_host_params(stack: &BleStack<'_>, gatt: &Gatt<'_, '_>, params_u
 // Configuration RPC plumbing.
 // ---------------------------------------------------------------------------
 
+/// Where a request came in, and so where its response goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RpcChannel {
+    /// The `Config` service: chunks sized to the link's MTU.
+    ConfigGatt,
+    /// HID report ID 3: one 64-byte chunk per report, as on USB.
+    RawHid,
+}
+
 struct Request {
     slot: u8,
     link: u32,
+    channel: RpcChannel,
     msg_id: u8,
     payload: Bytes,
 }
 
 struct Response {
     link: u32,
+    channel: RpcChannel,
     msg_id: u8,
     reply: RpcReply,
 }
@@ -389,6 +441,7 @@ impl Rpc {
             let reply = bus::rpc(Transport::Ble, &request.payload).await;
             let response = Response {
                 link: request.link,
+                channel: request.channel,
                 msg_id: request.msg_id,
                 reply,
             };
@@ -909,6 +962,7 @@ async fn advertise<'a>(
         },
     ];
     let name = [AdStructure::CompleteLocalName(PRODUCT.as_bytes())];
+    let config = [AdStructure::CompleteServiceUuids128(&[CONFIG_SERVICE])];
     let mut adv = [0; 31];
     let mut scan = [0; 31];
     let adv_len = AdStructure::encode_slice(&identity, &mut adv).ok()?;
@@ -921,6 +975,11 @@ async fn advertise<'a>(
             AdStructure::encode_slice(&name, &mut scan).unwrap_or(0),
         ),
     };
+    // Active scanners, such as a Web Bluetooth chooser filtering on the
+    // configuration service, find it in the scan response. Left out when a
+    // longer name leaves no room.
+    let scan_len =
+        scan_len + AdStructure::encode_slice(&config, &mut scan[scan_len..]).unwrap_or(0);
     let params = AdvertisementParameters {
         interval_min: interval,
         interval_max: interval,
@@ -942,7 +1001,7 @@ async fn advertise<'a>(
 type Gatt<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
 
 /// Handles of the subscription descriptors, with their `SUB_*` bits.
-fn subscription_handles(server: &HostServer<'_>) -> [(u8, Option<u16>); 5] {
+fn subscription_handles(server: &HostServer<'_>) -> [(u8, Option<u16>); 6] {
     [
         (SUB_KEYBOARD, server.hid.keyboard.cccd_handle),
         (SUB_CONSUMER, server.hid.consumer.cccd_handle),
@@ -952,6 +1011,7 @@ fn subscription_handles(server: &HostServer<'_>) -> [(u8, Option<u16>); 5] {
             SUB_PERIPHERAL_BATTERY,
             server.peripheral_battery.level.cccd_handle,
         ),
+        (SUB_RAW_HID, server.hid.raw_hid_in.cccd_handle),
     ]
 }
 
@@ -966,6 +1026,7 @@ fn subscriptions(server: &HostServer<'_>, gatt: &Gatt<'_, '_>) -> u8 {
             SUB_PERIPHERAL_BATTERY,
             server.peripheral_battery.level.should_notify(gatt),
         ),
+        (SUB_RAW_HID, server.hid.raw_hid_in.should_notify(gatt)),
     ];
     enabled
         .into_iter()
@@ -1118,6 +1179,8 @@ async fn serve<'a>(
     let protected = server.battery.handle_range().start;
     let rx = &server.config.rx;
     let tx = &server.config.tx;
+    let raw_hid_out = &server.hid.raw_hid_out;
+    let raw_hid_in = &server.hid.raw_hid_in;
     let limit = if pairing {
         PAIRING_TIMEOUT
     } else {
@@ -1143,7 +1206,9 @@ async fn serve<'a>(
         let started = Instant::now();
         let mut rechecks = RECHECK_AFTER.iter().copied().chain([limit]);
         let mut recheck = rechecks.next();
-        let mut frames = FrameReassembler::<MAX_RPC_PAYLOAD>::new();
+        // One per channel, so that chunks on one never mix with the other's.
+        let mut config_frames = FrameReassembler::<MAX_RPC_PAYLOAD>::new();
+        let mut raw_hid_frames = FrameReassembler::<MAX_RPC_PAYLOAD>::new();
         loop {
             let wake = async {
                 match recheck {
@@ -1210,16 +1275,26 @@ async fn serve<'a>(
                 }
                 Some(GattConnectionEvent::Gatt {
                     event: GattEvent::Write(write),
-                }) if write.handle() == rx.handle => {
+                }) if write.handle() == rx.handle || write.handle() == raw_hid_out.handle => {
+                    let (channel, frames) = if write.handle() == rx.handle {
+                        (RpcChannel::ConfigGatt, &mut config_frames)
+                    } else {
+                        (RpcChannel::RawHid, &mut raw_hid_frames)
+                    };
                     // Malformed and out-of-order chunks are dropped; the
-                    // host starts over with a first chunk.
+                    // host starts over with a first chunk. A Raw HID report
+                    // is at most 64 bytes; its padding is ignored.
                     let request = write.with_data(|offset, data| {
-                        if offset != 0 {
+                        if offset != 0
+                            || (channel == RpcChannel::RawHid
+                                && data.len() > USB_RAW_HID_REPORT_SIZE)
+                        {
                             return None;
                         }
                         let (msg_id, payload) = frames.push(data).ok()??;
                         Some((msg_id, Bytes::from_slice(payload).ok()?))
                     });
+                    // Not stored: the table is shared by every link.
                     if let Ok(reply) = write.accept_unprocessed() {
                         reply.send().await;
                     }
@@ -1229,6 +1304,7 @@ async fn serve<'a>(
                         let _ = hosts.rpc.requests.try_send(Request {
                             slot: index,
                             link: id,
+                            channel,
                             msg_id,
                             payload,
                         });
@@ -1428,7 +1504,28 @@ async fn serve<'a>(
             }
             let since = tx_completed();
             let mut sent = 0;
-            if tx.should_notify(&gatt) {
+            if response.channel == RpcChannel::RawHid {
+                // A report cut short by a small MTU would be garbage to the
+                // host, so nothing is sent then; the host times out.
+                if raw_hid_in.should_notify(&gatt) && gatt.raw().att_mtu() >= RAW_HID_MIN_ATT_MTU {
+                    let mut error = [0; ERROR_RESPONSE_LEN];
+                    let reports = framing::hid_reports(response.msg_id, &response.reply.payload)
+                        .or_else(|_| {
+                            let payload = wren_core::encode_response_or_error(
+                                &RpcResponse::Error(RpcError::CodecError),
+                                &mut error,
+                            );
+                            framing::hid_reports(response.msg_id, payload)
+                        });
+                    for report in reports.into_iter().flatten() {
+                        // Never stored, like the other input reports.
+                        if raw_hid_in.notify(&gatt, &report, false).await.is_err() {
+                            break;
+                        }
+                        sent += 1;
+                    }
+                }
+            } else if tx.should_notify(&gatt) {
                 let size = framing::ble_chunk_size(usize::from(gatt.raw().att_mtu()));
                 let mut error = [0; ERROR_RESPONSE_LEN];
                 // A response too long for this link's MTU is replaced by an

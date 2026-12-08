@@ -1,4 +1,3 @@
-import { USB_PID, USB_VID } from "../protocol";
 import { isWebBluetoothSupported, isWebHidSupported } from "../transport";
 import { useDevice } from "../state/device";
 import { Keyboard } from "./Keyboard";
@@ -10,10 +9,10 @@ import { defaultCorneLayers } from "../protocol";
 const PREVIEW = defaultCorneLayers()[0]!;
 
 export function Welcome() {
-  const { connect, phase, progress, connection } = useDevice();
-  const hid = isWebHidSupported();
-  const ble = isWebBluetoothSupported();
+  const { connect, phase, progress, connection, connectError, dismissConnectError } = useDevice();
   const secure = typeof window === "undefined" || window.isSecureContext;
+  const hid = isWebHidSupported() && secure;
+  const ble = isWebBluetoothSupported() && secure;
 
   if (phase === "connecting" || phase === "loading") {
     return (
@@ -45,22 +44,25 @@ export function Welcome() {
       <div className="hero-kb" aria-hidden="true">
         <Keyboard size="sm" render={(i) => renderActionKey(PREVIEW[i], ["Base", "Nav", "Num"], ["hml", "hmr"])} />
       </div>
+      {connectError && <ConnectNotice text={connectError} onDismiss={dismissConnectError} />}
       <div className="connect-grid">
         <ConnectCard
-          title="USB"
-          body={`Plug in the left (central) half. Uses WebHID raw reports on usage page 0xFF60 (VID ${hex(USB_VID)} / PID ${hex(USB_PID)}).`}
-          supported={hid && secure}
+          title="USB / Bluetooth"
+          body="Plug in the left (central) half, or pick a Wren that is already paired over Bluetooth. Both connect through WebHID on macOS, Windows and Linux."
+          supported={hid}
           unsupported={!secure ? "Requires HTTPS or localhost." : "WebHID needs Chrome, Edge or Opera on desktop."}
-          action={() => void connect("usb")}
-          cta="Connect USB"
+          action={() => void connect("hid")}
+          cta="Connect keyboard"
+          primary
         />
         <ConnectCard
-          title="Bluetooth"
-          body="Pair over BLE using the Wren Config GATT service. Works wirelessly while the keyboard is in use."
-          supported={ble && secure}
+          title="Direct BLE (GATT)"
+          body="For Android, or a keyboard that isn't paired with this computer. On macOS, pair in System Settings and use USB / Bluetooth instead."
+          supported={ble}
           unsupported={!secure ? "Requires HTTPS or localhost." : "Web Bluetooth needs Chrome or Edge (desktop or Android)."}
           action={() => void connect("ble")}
-          cta="Connect BLE"
+          cta="Connect direct BLE"
+          primary={!hid}
         />
         <ConnectCard
           title="Demo"
@@ -68,14 +70,37 @@ export function Welcome() {
           supported
           action={() => void connect("mock")}
           cta="Start demo"
-          primary
+          primary={!hid && !ble}
         />
       </div>
+      <p className="connect-hint muted small">
+        Paired keyboard missing from the picker? Update its firmware, then forget Wren in Bluetooth settings and pair it again.
+      </p>
     </div>
   );
 }
 
-const hex = (n: number) => `0x${n.toString(16).toUpperCase().padStart(4, "0")}`;
+/** A failed connection attempt: headline, then one line per next step. */
+function ConnectNotice({ text, onDismiss }: { text: string; onDismiss: () => void }) {
+  const [headline, ...steps] = text.split("\n").filter(Boolean);
+  return (
+    <div className="connect-notice" role="alert">
+      <div className="connect-notice-body">
+        <p className="connect-notice-title">{headline}</p>
+        {steps.length > 0 && (
+          <ul>
+            {steps.map((step) => (
+              <li key={step}>{step}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+      <button type="button" onClick={onDismiss} aria-label="Dismiss">
+        ✕
+      </button>
+    </div>
+  );
+}
 
 function ConnectCard({
   title,

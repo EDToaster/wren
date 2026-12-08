@@ -13,6 +13,7 @@ import {
 } from "../protocol";
 import {
   MockWrenTransport,
+  NoDeviceSelectedError,
   RpcRemoteError,
   WebBleTransport,
   WebHidTransport,
@@ -43,6 +44,8 @@ export interface DeviceState {
   phase: Phase;
   progress: number;
   connection: ConnectionInfo | null;
+  /** Why the last connection attempt failed; stays up until dismissed or the next attempt. */
+  connectError: string | null;
   config: DeviceConfig | null;
   status: LiveStatus | null;
   traffic: TrafficEvent[];
@@ -62,6 +65,7 @@ export interface DeviceState {
   enterBootloader(): Promise<void>;
   refresh(): Promise<void>;
   dismissToast(id: number): void;
+  dismissConnectError(): void;
   clearTraffic(): void;
 }
 
@@ -77,13 +81,18 @@ const STATUS_POLL_MS = 1_500;
 
 function makeTransport(kind: TransportKind): WrenTransport {
   switch (kind) {
-    case "usb":
+    case "hid":
       return new WebHidTransport();
     case "ble":
       return new WebBleTransport();
     case "mock":
       return new MockWrenTransport({ latencyMs: 6 });
   }
+}
+
+/** The user backed out of the browser's device picker — not a failure worth dwelling on. */
+function isPickerDismissed(e: unknown): boolean {
+  return e instanceof NoDeviceSelectedError || (e instanceof DOMException && e.name === "NotFoundError");
 }
 
 function errorText(e: unknown): string {
@@ -122,6 +131,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
   const [phase, setPhase] = useState<Phase>("idle");
   const [progress, setProgress] = useState(0);
   const [connection, setConnection] = useState<ConnectionInfo | null>(null);
+  const [connectError, setConnectError] = useState<string | null>(null);
   const [config, setConfig] = useState<DeviceConfig | null>(null);
   const [status, setStatus] = useState<LiveStatus | null>(null);
   const [traffic, setTraffic] = useState<TrafficEvent[]>([]);
@@ -162,6 +172,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     async (kind: TransportKind) => {
       if (clientRef.current) await clientRef.current.transport.disconnect().catch(() => undefined);
       reset();
+      setConnectError(null);
       const transport = makeTransport(kind);
       setPhase("connecting");
       try {
@@ -185,7 +196,10 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         await transport.disconnect().catch(() => undefined);
         reset();
-        toast("error", errorText(e));
+        // Connection failures often need a trip to system settings, so they stay on
+        // the welcome screen instead of flashing past as a toast.
+        if (isPickerDismissed(e)) toast("error", errorText(e));
+        else setConnectError(errorText(e));
       }
     },
     [reset, toast],
@@ -330,6 +344,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     phase,
     progress,
     connection,
+    connectError,
     config,
     status,
     traffic,
@@ -349,6 +364,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     enterBootloader,
     refresh,
     dismissToast: (id) => setToasts((t) => t.filter((x) => x.id !== id)),
+    dismissConnectError: () => setConnectError(null),
     clearTraffic: () => setTraffic([]),
   };
 
