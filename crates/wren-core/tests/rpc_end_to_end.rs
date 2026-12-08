@@ -582,7 +582,7 @@ fn invalid_inputs_are_rejected_and_change_nothing() {
         ),
         (
             RpcRequest::SetPowerPolicy(PowerPolicy {
-                sleep_timeout_ms: 60_000,
+                sleep_timeout_ms: policy.deep_idle_ms,
                 ..policy
             }),
             RpcError::InvalidParameter,

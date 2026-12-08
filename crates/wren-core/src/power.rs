@@ -42,8 +42,9 @@
 //! Looking for a missing peer is bounded: scanning and advertising start
 //! [`Fast`](ScanMode::Fast), drop to [`Slow`](ScanMode::Slow) after
 //! [`SCAN_FAST_WINDOW_MS`] / [`ADV_FAST_WINDOW_MS`], and stop after a further
-//! [`SCAN_SLOW_WINDOW_MS`] / [`ADV_SLOW_WINDOW_MS`]. Activity starts them
-//! again from `Fast`.
+//! [`SCAN_SLOW_WINDOW_MS`] / [`ADV_SLOW_WINDOW_MS`]. Activity re-arms
+//! advertising from `Fast`. A missing split peer gets only a short low-duty
+//! scan after a cooldown, so typing cannot sustain the high-duty scan.
 //!
 //! - The central scans while the split link is down, and advertises while
 //!   no BLE host is connected.
@@ -71,6 +72,56 @@
 use heapless::Vec;
 use wren_protocol::{LiveStatus, OutputMode, PowerPolicy, PowerState};
 
+/// Lazy time accounting. No wakeup or periodic sampling is needed.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerResidency {
+    active_ms: u32,
+    short_idle_ms: u32,
+    deep_idle_ms: u32,
+    last_state: PowerState,
+    last_ms: u64,
+}
+
+impl PowerResidency {
+    /// Begin accounting at boot or after a reset.
+    pub const fn new(state: PowerState, now_ms: u64) -> Self {
+        Self {
+            active_ms: 0,
+            short_idle_ms: 0,
+            deep_idle_ms: 0,
+            last_state: state,
+            last_ms: now_ms,
+        }
+    }
+
+    /// Charge the elapsed interval to the previous state. Sleep is not an awake tier.
+    pub fn on_state_change(&mut self, state: PowerState, now_ms: u64) {
+        let delta = u32::try_from(now_ms.saturating_sub(self.last_ms)).unwrap_or(u32::MAX);
+        let counter = match self.last_state {
+            PowerState::Active => Some(&mut self.active_ms),
+            PowerState::ShortIdle => Some(&mut self.short_idle_ms),
+            PowerState::DeepIdle => Some(&mut self.deep_idle_ms),
+            PowerState::CoordinatedSleep => None,
+        };
+        if let Some(counter) = counter {
+            *counter = counter.saturating_add(delta);
+        }
+        self.last_state = state;
+        self.last_ms = self.last_ms.max(now_ms);
+    }
+
+    /// Cumulative active, short-idle and deep-idle milliseconds as of `now_ms`.
+    pub fn snapshot(&self, now_ms: u64) -> (u32, u32, u32) {
+        let mut current = *self;
+        current.on_state_change(self.last_state, now_ms);
+        (
+            current.active_ms,
+            current.short_idle_ms,
+            current.deep_idle_ms,
+        )
+    }
+}
+
 /// How long the central waits for the peripheral's sleep acknowledgement
 /// before entering System OFF anyway, in milliseconds.
 pub const SLEEP_ACK_GRACE_MS: u64 = 500;
@@ -82,6 +133,11 @@ pub const SCAN_FAST_WINDOW_MS: u64 = 30_000;
 /// How long scanning stays [`ScanMode::Slow`] before it stops, in
 /// milliseconds.
 pub const SCAN_SLOW_WINDOW_MS: u64 = 300_000;
+
+/// Minimum time with scanning stopped before a keystroke can start a probe.
+pub const SCAN_REARM_COOLDOWN_MS: u64 = 300_000;
+/// Length of a low-duty probe for an absent split peer.
+pub const SCAN_PROBE_WINDOW_MS: u64 = 30_000;
 
 /// How long advertising stays [`AdvMode::Fast`] before it drops to
 /// [`AdvMode::Slow`], in milliseconds.
@@ -236,6 +292,7 @@ pub enum PowerRole {
 enum Stage {
     Fast,
     Slow,
+    Probe,
     Stopped,
 }
 
@@ -243,7 +300,7 @@ impl From<Stage> for ScanMode {
     fn from(stage: Stage) -> Self {
         match stage {
             Stage::Fast => Self::Fast,
-            Stage::Slow => Self::Slow,
+            Stage::Slow | Stage::Probe => Self::Slow,
             Stage::Stopped => Self::Stopped,
         }
     }
@@ -253,7 +310,7 @@ impl From<Stage> for AdvMode {
     fn from(stage: Stage) -> Self {
         match stage {
             Stage::Fast => Self::Fast,
-            Stage::Slow => Self::Slow,
+            Stage::Slow | Stage::Probe => Self::Slow,
             Stage::Stopped => Self::Stopped,
         }
     }
@@ -329,6 +386,7 @@ impl Backoff {
         let window_ms = match self.stage {
             Stage::Fast => windows.fast_ms,
             Stage::Slow => windows.slow_ms,
+            Stage::Probe => SCAN_PROBE_WINDOW_MS,
             Stage::Stopped => return None,
         };
         Some(self.since_ms.saturating_add(window_ms))
@@ -341,7 +399,7 @@ impl Backoff {
         {
             self.stage = match self.stage {
                 Stage::Fast => Stage::Slow,
-                Stage::Slow | Stage::Stopped => Stage::Stopped,
+                Stage::Slow | Stage::Probe | Stage::Stopped => Stage::Stopped,
             };
             self.since_ms = deadline_ms;
         }
@@ -443,8 +501,8 @@ impl PowerManager {
 
     /// Reports a key press or release on either half.
     ///
-    /// Returns to [`PowerState::Active`] and restarts scanning and
-    /// advertising that had slowed down or stopped; the central's host
+    /// Returns to [`PowerState::Active`] and resumes advertising. A
+    /// stopped split scan can start a bounded probe after its cooldown; the central's host
     /// advertising stays off while it is
     /// [suppressed](PowerManager::set_adv_suppressed). Ignored once sleep
     /// has begun.
@@ -526,6 +584,9 @@ impl PowerManager {
                 }
             }
             if usb_changed && self.is_awake() {
+                if usb_connected && self.role == PowerRole::Central && !self.split_connected {
+                    self.scan.arm(now_ms);
+                }
                 self.note_activity(now_ms);
             }
         }
@@ -828,7 +889,13 @@ impl PowerManager {
     fn note_activity(&mut self, now_ms: u64) {
         self.last_activity_ms = self.last_activity_ms.max(now_ms);
         if self.role == PowerRole::Central && !self.split_connected {
-            self.scan.rearm(now_ms);
+            self.scan.advance(now_ms, SCAN_WINDOWS);
+            if self.scan.stage == Stage::Stopped
+                && now_ms.saturating_sub(self.scan.since_ms) >= SCAN_REARM_COOLDOWN_MS
+            {
+                self.scan.stage = Stage::Probe;
+                self.scan.since_ms = now_ms;
+            }
         }
         if self.adv_wanted() {
             self.adv.rearm(now_ms);

@@ -21,6 +21,7 @@ use wren_protocol::{
     decode_split_command, decode_split_event, encode_rpc_request, encode_rpc_response,
     encode_split_command, encode_split_event,
 };
+use wren_protocol::{BlePhy, HostLinkDiag, LinkDiagnostics, ParamTuneState, SplitLinkDiag};
 
 /// Parses `"00 2a"` into bytes.
 fn hex(text: &str) -> Vec<u8> {
@@ -196,7 +197,7 @@ fn rpc_request_set_power_policy() {
     assert_golden(
         "RpcRequest::SetPowerPolicy(default)",
         &RpcRequest::SetPowerPolicy(PowerPolicy::default()),
-        "0a 88 27 e0 d4 03 80 dd db 01 04 10 fc 00 ac 02 01 0a",
+        "0a d0 0f 98 75 80 dd db 01 04 10 fc 00 ac 02 01 0a",
     );
     assert_golden(
         "RpcRequest::SetPowerPolicy(custom)",
@@ -274,6 +275,107 @@ fn rpc_response_device_info() {
         &RpcResponse::DeviceInfo(corne_device_info()),
         "02 01 00 01 00 2a 08 08 10 00",
     );
+}
+
+#[test]
+fn diagnostics_golden() {
+    assert_golden(
+        "RpcRequest::GetDiagnostics",
+        &RpcRequest::GetDiagnostics,
+        "0f",
+    );
+    let mut hosts = [HostLinkDiag::default(); 4];
+    hosts[0] = HostLinkDiag {
+        connected: true,
+        conn_interval_us: 15_000,
+        peripheral_latency: 30,
+        supervision_timeout_ms: 4_000,
+        tx_phy: BlePhy::Le2M,
+        rx_phy: BlePhy::Le1M,
+        att_mtu: 247,
+        tune_state: ParamTuneState::Optimal,
+        tune_rung: 1,
+    };
+    let diag = LinkDiagnostics {
+        active_slot: 1,
+        hosts,
+        split: SplitLinkDiag {
+            connected: true,
+            conn_interval_us: 7_500,
+            peripheral_latency: 0,
+            supervision_timeout_ms: 500,
+            subrate_factor: 16,
+            subrate_continuation: 3,
+            tx_phy: BlePhy::Le1M,
+            rx_phy: BlePhy::Le2M,
+            att_mtu: 23,
+            subrate_retries: 2,
+            seq_gaps: 1,
+        },
+        hid_queue_peak: 7,
+        hid_queue_drops: 0,
+        hid_reports_sent: 300,
+        ble_notify_errors: 1,
+        max_notify_us: 650,
+        split_events_rx: 257,
+        split_batches_rx: 32,
+        active_ms: 1000,
+        short_idle_ms: 2000,
+        deep_idle_ms: 15000,
+        matrix_wakes: 5,
+    };
+    assert_golden(
+        "RpcResponse::Diagnostics",
+        &RpcResponse::Diagnostics(diag),
+        "09 01 01 98 75 1e a0 1f 02 01 f7 01 02 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 cc 3a 00 f4 03 10 03 01 02 17 02 01 07 00 ac 02 01 8a 05 81 02 20 e8 07 d0 0f 98 75 05",
+    );
+}
+
+#[test]
+fn diagnostics_maxima_fit_minimum_att_mtu() {
+    let host = HostLinkDiag {
+        connected: true,
+        conn_interval_us: u32::MAX,
+        peripheral_latency: u16::MAX,
+        supervision_timeout_ms: u16::MAX,
+        tx_phy: BlePhy::LeCoded,
+        rx_phy: BlePhy::LeCoded,
+        att_mtu: u16::MAX,
+        tune_state: ParamTuneState::HostSlowOverride,
+        tune_rung: 3,
+    };
+    let diag = LinkDiagnostics {
+        active_slot: 3,
+        hosts: [host; 4],
+        split: SplitLinkDiag {
+            connected: true,
+            conn_interval_us: u32::MAX,
+            peripheral_latency: u16::MAX,
+            supervision_timeout_ms: u16::MAX,
+            subrate_factor: u16::MAX,
+            subrate_continuation: u16::MAX,
+            tx_phy: BlePhy::LeCoded,
+            rx_phy: BlePhy::LeCoded,
+            att_mtu: u16::MAX,
+            subrate_retries: u16::MAX,
+            seq_gaps: u16::MAX,
+        },
+        hid_queue_peak: u16::MAX,
+        hid_queue_drops: u16::MAX,
+        hid_reports_sent: u32::MAX,
+        ble_notify_errors: u16::MAX,
+        max_notify_us: u32::MAX,
+        split_events_rx: u32::MAX,
+        split_batches_rx: u32::MAX,
+        active_ms: u32::MAX,
+        short_idle_ms: u32::MAX,
+        deep_idle_ms: u32::MAX,
+        matrix_wakes: u32::MAX,
+    };
+    let mut buf = [0; MAX_RPC_PAYLOAD];
+    let encoded = encode_rpc_response(&RpcResponse::Diagnostics(diag), &mut buf).unwrap();
+    assert_eq!(encoded.len(), 156);
+    assert!(encoded.len().div_ceil(23 - 3 - 4) <= 16);
 }
 
 #[test]
@@ -383,7 +485,7 @@ fn rpc_response_remaining_variants() {
     assert_golden(
         "RpcResponse::PowerPolicy(default)",
         &RpcResponse::PowerPolicy(PowerPolicy::default()),
-        "07 88 27 e0 d4 03 80 dd db 01 04 10 fc 00 ac 02 01 0a",
+        "07 d0 0f 98 75 80 dd db 01 04 10 fc 00 ac 02 01 0a",
     );
 }
 
@@ -451,6 +553,16 @@ fn key_code_and_modifiers_are_bare_integers() {
 
 #[test]
 fn split_peripheral_event() {
+    assert_golden(
+        "SplitPeripheralEvent::KeyBatch",
+        &SplitPeripheralEvent::KeyBatch {
+            seq: 255,
+            edges: (0..8)
+                .map(|row| wren_protocol::SplitKeyEdge::new(row, 7 - row, row % 2 == 0))
+                .collect(),
+        },
+        "04 ff 08 b8 31 aa 23 9c 15 8e 07",
+    );
     assert_golden(
         "SplitPeripheralEvent::KeyEvent",
         &SplitPeripheralEvent::KeyEvent {
@@ -605,13 +717,17 @@ fn decode_rejects_trailing_bytes() {
 #[test]
 fn decode_rejects_malformed_input() {
     // Discriminants one past the last variant of each enum.
-    assert_eq!(decode_rpc_request(&hex("0f")), Err(CodecError::Malformed));
-    assert_eq!(decode_rpc_response(&hex("09")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_request(&hex("10")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_response(&hex("0a")), Err(CodecError::Malformed));
     assert_eq!(
         decode_rpc_response(&hex("08 08")),
         Err(CodecError::Malformed)
     );
-    assert_eq!(decode_split_event(&hex("04")), Err(CodecError::Malformed));
+    assert_eq!(decode_split_event(&hex("05")), Err(CodecError::Malformed));
+    assert_eq!(
+        decode_split_event(&hex("04 00 09 00 00 00 00 00 00 00 00 00")),
+        Err(CodecError::Malformed)
+    );
     assert_eq!(decode_split_command(&hex("05")), Err(CodecError::Malformed));
     // SetKey with Action discriminant 13.
     assert_eq!(

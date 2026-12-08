@@ -61,3 +61,121 @@ pub struct LiveStatus {
     /// `true` if the RAM config has changes not yet saved to flash.
     pub config_dirty: bool,
 }
+
+/// Host parameter-negotiation status.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ParamTuneState {
+    /// Disconnected or not started.
+    #[default]
+    Idle,
+    /// Negotiation in progress.
+    Negotiating,
+    /// Interval at most 15 ms, with nonzero peripheral latency.
+    Optimal,
+    /// Interval at most 15 ms, but no peripheral latency.
+    IntervalOnlyNoLatency,
+    /// The host kept an interval above 15 ms after all fallback rungs.
+    HostSlowOverride,
+}
+
+/// Controller-reported PHY; zero represents no observation.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum BlePhy {
+    /// Not observed.
+    #[default]
+    Unknown,
+    /// LE 1M.
+    Le1M,
+    /// LE 2M.
+    Le2M,
+    /// LE Coded.
+    LeCoded,
+}
+
+/// Controller-observed state of one BLE host connection slot.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct HostLinkDiag {
+    /// Whether this slot has a connection.
+    pub connected: bool,
+    /// Negotiated connection interval in microseconds (zero if disconnected).
+    pub conn_interval_us: u32,
+    /// Negotiated peripheral latency in connection events.
+    pub peripheral_latency: u16,
+    /// Negotiated supervision timeout in milliseconds.
+    pub supervision_timeout_ms: u16,
+    /// Negotiated TX PHY.
+    pub tx_phy: BlePhy,
+    /// Negotiated RX PHY.
+    pub rx_phy: BlePhy,
+    /// Negotiated ATT MTU in bytes.
+    pub att_mtu: u16,
+    /// Parameter negotiation status.
+    pub tune_state: ParamTuneState,
+    /// Last rung attempted: 0 none, 1 7.5–15 ms, 2 11.25–15 ms, 3 15–15 ms.
+    pub tune_rung: u8,
+}
+
+/// Controller-observed state of the split link (primary satellite on dongle).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SplitLinkDiag {
+    /// Whether the split is connected.
+    pub connected: bool,
+    /// Negotiated base connection interval in microseconds.
+    pub conn_interval_us: u32,
+    /// Negotiated peripheral latency in connection events.
+    pub peripheral_latency: u16,
+    /// Negotiated supervision timeout in milliseconds.
+    pub supervision_timeout_ms: u16,
+    /// Current observed subrate factor.
+    pub subrate_factor: u16,
+    /// Current observed number of continuation events.
+    pub subrate_continuation: u16,
+    /// Negotiated TX PHY.
+    pub tx_phy: BlePhy,
+    /// Negotiated RX PHY.
+    pub rx_phy: BlePhy,
+    /// Negotiated ATT MTU in bytes.
+    pub att_mtu: u16,
+    /// Subrate retries/reconciliations since boot.
+    pub subrate_retries: u16,
+    /// Detected split batch sequence gaps since boot.
+    pub seq_gaps: u16,
+}
+
+/// Live link, HID queue, and power-residency diagnostics.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct LinkDiagnostics {
+    /// Currently selected host slot (0..4).
+    pub active_slot: u8,
+    /// Observed host slots in slot order.
+    pub hosts: [HostLinkDiag; 4],
+    /// Observed split state.
+    pub split: SplitLinkDiag,
+    /// Highest observed host HID queue depth.
+    pub hid_queue_peak: u16,
+    /// Reports dropped due to queue overflow (saturating).
+    pub hid_queue_drops: u16,
+    /// BLE HID notifications successfully submitted (wrapping).
+    pub hid_reports_sent: u32,
+    /// Transient BLE notification errors recovered without disconnecting.
+    pub ble_notify_errors: u16,
+    /// Longest observed notification submission time in microseconds.
+    pub max_notify_us: u32,
+    /// Split key transitions received since boot (wrapping).
+    pub split_events_rx: u32,
+    /// Split batches received since boot (wrapping).
+    pub split_batches_rx: u32,
+    /// Milliseconds in the active power tier (saturating).
+    pub active_ms: u32,
+    /// Milliseconds in short idle (saturating).
+    pub short_idle_ms: u32,
+    /// Milliseconds in deep idle (saturating).
+    pub deep_idle_ms: u32,
+    /// Matrix wake events since boot (saturating).
+    pub matrix_wakes: u32,
+}

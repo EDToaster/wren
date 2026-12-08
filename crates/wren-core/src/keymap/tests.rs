@@ -1371,9 +1371,22 @@ fn full_capture_buffer_forces_a_hold() {
     let out = rig.press(A, 500);
     assert_eq!(out.reports.len(), 1 + MAX_CAPTURED_EVENTS + 1);
     assert_eq!(out.reports[0], kb(CTRL, &[]));
-    assert_eq!(out.reports[1], kb(CTRL, &[KeyCode::W]));
-    assert_eq!(out.reports[2], kb(CTRL, &[]));
-    assert_eq!(out.reports[15], kb(CTRL, &[KeyCode::O]));
+    for (n, code) in [
+        KeyCode::W,
+        KeyCode::E,
+        KeyCode::R,
+        KeyCode::T,
+        KeyCode::Y,
+        KeyCode::U,
+        KeyCode::I,
+        KeyCode::O,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(out.reports[1 + n * 2], kb(CTRL, &[code]));
+        assert_eq!(out.reports[2 + n * 2], kb(CTRL, &[]));
+    }
     assert_eq!(out.last_report(), Some(&kb(CTRL, &[KeyCode::A])));
 
     let _ = rig.release(A, 520);

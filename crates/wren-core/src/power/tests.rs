@@ -10,11 +10,29 @@ use super::{
     resolve_output_target,
 };
 
-/// The factory policy: short idle 5 s, deep idle 60 s, sleep 1 h, subrates
-/// 4 and 16, split -4 dBm, host 0 dBm, battery every 300 s.
-const POLICY: PowerPolicy = PowerPolicy::DEFAULT;
+/// Explicit intervals for the simulated timelines below (independent of factory tuning).
+const POLICY: PowerPolicy = PowerPolicy {
+    short_idle_ms: 5_000,
+    deep_idle_ms: 60_000,
+    ..PowerPolicy::DEFAULT
+};
 
 const HOUR_MS: u64 = 3_600_000;
+
+#[test]
+fn read_residency_mid_tier_without_double_counting_or_waking() {
+    use PowerState::*;
+    let mut time = super::PowerResidency::new(Active, 100);
+    assert_eq!(time.snapshot(150), (50, 0, 0));
+    time.on_state_change(ShortIdle, 200);
+    time.on_state_change(DeepIdle, 500);
+    time.on_state_change(CoordinatedSleep, 600);
+    assert_eq!(time.snapshot(5_000), (100, 300, 100));
+    time.on_state_change(Active, 6_000);
+    assert_eq!(time.snapshot(5_999), (100, 300, 100));
+    assert_eq!(time.snapshot(6_050), (150, 300, 100));
+    assert_eq!(time.snapshot(u64::MAX), (u32::MAX, 300, 100));
+}
 
 use PowerCommand::{
     EnterSystemOff, SampleBattery, SendSplitSleep, SetAdvDuty, SetHostTxPower, SetScanDuty,
@@ -443,17 +461,17 @@ fn scan_backoff_stops_instead_of_scanning_forever() {
     );
     assert_eq!(manager.scan_mode(), ScanMode::Stopped);
 
-    // A local keypress re-arms the scan from the fast stage.
+    // A keypress after the cooldown starts a bounded low-duty probe.
     let commands = manager.on_activity(day_ms, &policy);
-    assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Fast)]);
-    // Typing on does not keep pushing the fast window out.
+    assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Slow)]);
     assert!(manager.on_activity(day_ms + 10_000, &policy).is_empty());
-    let commands = manager.tick(day_ms + SCAN_FAST_WINDOW_MS, &policy);
-    assert!(commands.contains(&SetScanDuty(ScanMode::Slow)));
+    let commands = manager.tick(day_ms + 30_000, &policy);
+    assert!(commands.contains(&SetScanDuty(ScanMode::Stopped)));
 
-    // A keypress during the slow stage goes back to fast as well.
-    let commands = manager.on_activity(day_ms + 100_000, &policy);
-    assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Fast)]);
+    // Cooldown does not prevent explicit recovery on USB attach.
+    assert!(manager.on_activity(day_ms + 99_999, &policy).is_empty());
+    let commands = manager.on_host_connected(true, true, day_ms + 100_000, &policy);
+    assert!(commands.contains(&SetScanDuty(ScanMode::Fast)));
 
     // Finding the peripheral stops the scan and sets up the link.
     let commands = manager.on_split_connected(true, day_ms + 101_000, &policy);
@@ -471,6 +489,31 @@ fn scan_backoff_stops_instead_of_scanning_forever() {
     let commands = manager.on_split_connected(false, day_ms + 200_000, &policy);
     assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Fast)]);
     assert_eq!(manager.split_subrate(), 1);
+}
+
+#[test]
+fn continuously_typing_with_peer_absent_only_gets_bounded_probes() {
+    let mut manager = linked_central();
+    let _ = manager.on_split_connected(false, 10, &POLICY);
+    let mut changes = Vec::new();
+    for now in (10..=1_000_010).step_by(50) {
+        for cmd in manager.on_activity(now, &POLICY) {
+            if let SetScanDuty(mode) = cmd {
+                changes.push((now, mode));
+            }
+        }
+    }
+    assert_eq!(
+        changes,
+        [
+            (30_010, ScanMode::Slow),
+            (330_010, ScanMode::Stopped),
+            (630_010, ScanMode::Slow),
+            (660_010, ScanMode::Stopped),
+            (960_010, ScanMode::Slow),
+            (990_010, ScanMode::Stopped),
+        ]
+    );
 }
 
 #[test]
@@ -904,7 +947,7 @@ fn suppression_does_not_affect_the_split_scan() {
 
     // Activity restarts the scan, and only the scan.
     let commands = manager.on_activity(HOUR_MS, &NO_SLEEP);
-    assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Fast)]);
+    assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Slow)]);
     assert_eq!(manager.adv_mode(), AdvMode::Stopped);
 
     // The split link coming and going drives the scan as usual.

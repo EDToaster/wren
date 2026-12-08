@@ -5,9 +5,39 @@
 
 use serde::{Deserialize, Serialize};
 
+/// One debounced matrix edge packed inside [`SplitPeripheralEvent::KeyBatch`].
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SplitKeyEdge {
+    /// Bits 0..=2: row; bits 3..=5: column; bit 7: pressed. Bit 6 is reserved.
+    pub packed: u8,
+}
+
+impl SplitKeyEdge {
+    /// Packs the low three bits of each coordinate and the new switch state.
+    pub const fn new(row: u8, col: u8, pressed: bool) -> Self {
+        Self {
+            packed: (row & 7) | ((col & 7) << 3) | ((pressed as u8) << 7),
+        }
+    }
+
+    /// Row on the sending half.
+    pub const fn row(self) -> u8 {
+        self.packed & 7
+    }
+    /// Column on the sending half.
+    pub const fn col(self) -> u8 {
+        (self.packed >> 3) & 7
+    }
+    /// Whether this transition closed the switch.
+    pub const fn pressed(self) -> bool {
+        self.packed & 0x80 != 0
+    }
+}
+
 /// Peripheral to central, notified on
 /// [`SPLIT_PERIPHERAL_TO_CENTRAL_UUID`](crate::uuid::SPLIT_PERIPHERAL_TO_CENTRAL_UUID).
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum SplitPeripheralEvent {
     /// `0`: a debounced matrix position changed.
@@ -31,11 +61,18 @@ pub enum SplitPeripheralEvent {
     SleepAck,
     /// `3`: answer to [`SplitCentralCommand::Ping`], echoing its value.
     Pong(u16),
+    /// `4`: sequenced batch of debounced matrix transitions.
+    KeyBatch {
+        /// Wrapping sequence number for gap detection on the central.
+        seq: u8,
+        /// Up to eight edges, oldest first; the complete PDU is at most 11 bytes.
+        edges: heapless::Vec<SplitKeyEdge, 8>,
+    },
 }
 
 impl SplitPeripheralEvent {
     /// Largest `postcard` encoding of an event, in bytes.
-    pub const MAX_ENCODED_LEN: usize = 5;
+    pub const MAX_ENCODED_LEN: usize = 11;
 }
 
 /// Central to peripheral, written to
@@ -85,6 +122,10 @@ mod tests {
             },
             SplitPeripheralEvent::SleepAck,
             SplitPeripheralEvent::Pong(u16::MAX),
+            SplitPeripheralEvent::KeyBatch {
+                seq: 255,
+                edges: heapless::Vec::from_slice(&[SplitKeyEdge::new(7, 7, true); 8]).unwrap(),
+            },
         ];
         let longest = events
             .iter()
@@ -107,5 +148,21 @@ mod tests {
             .map(|command| postcard::to_slice(command, &mut buf).unwrap().len())
             .max();
         assert_eq!(longest, Some(SplitCentralCommand::MAX_ENCODED_LEN));
+    }
+
+    #[test]
+    fn packed_matrix_coordinates_round_trip_without_setting_reserved_bit() {
+        for row in 0..8 {
+            for col in 0..8 {
+                for pressed in [false, true] {
+                    let edge = SplitKeyEdge::new(row, col, pressed);
+                    assert_eq!(
+                        (edge.row(), edge.col(), edge.pressed()),
+                        (row, col, pressed)
+                    );
+                    assert_eq!(edge.packed & 0x40, 0);
+                }
+            }
+        }
     }
 }
