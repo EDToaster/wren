@@ -8,6 +8,7 @@ import type {
   LiveStatus,
   OutputMode,
   PowerPolicy,
+  ReconnectDiagnostics,
   RpcError,
   RpcRequest,
   RpcResponse,
@@ -102,5 +103,18 @@ export class WrenClient {
     if (res.kind !== "Error") throw new UnexpectedResponseError("Diagnostics", res.kind);
     if (res.error === "CodecError" || res.error === "Unsupported") return null;
     throw new RpcRemoteError(res.error, "GetDiagnostics");
+  }
+
+  /**
+   * How fast this boot reached a host, or `null` when the firmware predates
+   * request discriminant 16 (`Error(CodecError)`) or has no host radio
+   * (`Error(Unsupported)`).
+   */
+  async getReconnectDiagnostics(): Promise<ReconnectDiagnostics | null> {
+    const res = await this.transport.request({ kind: "GetReconnectDiagnostics" });
+    if (res.kind === "ReconnectDiagnostics") return res.reconnect;
+    if (res.kind !== "Error") throw new UnexpectedResponseError("ReconnectDiagnostics", res.kind);
+    if (res.error === "CodecError" || res.error === "Unsupported") return null;
+    throw new RpcRemoteError(res.error, "GetReconnectDiagnostics");
   }
 }

@@ -496,10 +496,20 @@ pub async fn peripheral(stack: &BleStack<'_>, store: &SharedStore) {
     }
 }
 
+/// A burst is only for a paired central. Its scan windows (32 ms every
+/// 160 ms, or 64 ms every 1.28 s once it backed off) always catch an
+/// advertisement every 20 ms (plus up to 10 ms of random delay), while one
+/// every 100 ms lands in only a third to two thirds of them. A half still
+/// looking for its pair advertises at the `Fast` interval. A burst is once
+/// per wake and at most ~250 advertising events.
 fn advertising_interval(mode: AdvMode, guard: &Guard) -> Option<Duration> {
     if guard.locked() {
         return None;
     }
+    let mode = match mode {
+        AdvMode::Burst if guard.identity().is_none() => AdvMode::Fast,
+        mode => mode,
+    };
     mode.interval_ms()
         .map(|ms| Duration::from_millis(u64::from(ms)))
 }

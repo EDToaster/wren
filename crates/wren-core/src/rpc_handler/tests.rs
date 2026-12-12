@@ -56,6 +56,25 @@ fn diagnostics_distinguish_unsupported_from_a_real_snapshot() {
 }
 
 #[test]
+fn reconnect_diagnostics_distinguish_unsupported_from_a_real_snapshot() {
+    assert_rejected(RpcRequest::GetReconnectDiagnostics, RpcError::Unsupported);
+    let (mut config, mut state) = setup();
+    let reconnect = wren_protocol::ReconnectDiagnostics {
+        woke_from_off: true,
+        connect_ms: 250,
+        ..Default::default()
+    };
+    state.reconnect = Some(reconnect);
+    assert_eq!(
+        handle_rpc_request(RpcRequest::GetReconnectDiagnostics, &mut config, &mut state),
+        (
+            RpcResponse::ReconnectDiagnostics(reconnect),
+            RpcSideEffect::None
+        )
+    );
+}
+
+#[test]
 fn ping_echoes_its_value() {
     let (mut config, mut state) = setup();
     let before = (config.clone(), state);

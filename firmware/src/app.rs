@@ -119,6 +119,8 @@ pub async fn central(spawner: Spawner) -> ! {
         let io = join3(
             join(radio(&b.stack), async {
                 ble::prepare_multirole(&b.stack).await;
+                #[cfg(not(feature = "dongle"))]
+                ble::prime_resolving_list(&b.stack, b.store).await;
                 // Built here rather than captured: a captured future is kept
                 // twice, once as the capture and once in the join.
                 #[cfg(not(feature = "dongle"))]

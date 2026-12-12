@@ -12,6 +12,7 @@ import {
   type HostLinkDiag,
   type LinkDiagnostics,
   type LiveStatus,
+  type ReconnectDiagnostics,
   type RpcRequest,
   type RpcResponse,
   type SplitCentralCommand,
@@ -179,6 +180,31 @@ export const WORST_CASE_DIAGNOSTICS: LinkDiagnostics = {
   matrix_wakes: 0xffff_ffff,
 };
 
+/** The woken, undirected fixture in `reconnect_diagnostics_golden` (`crates/wren-protocol/tests/golden.rs`). */
+export const SAMPLE_RECONNECT: ReconnectDiagnostics = {
+  woke_from_off: true,
+  burst: true,
+  directed: "TimedOut",
+  adv_start_ms: 12,
+  connect_ms: 300,
+  trusted_ms: 70_000,
+  path: "Undirected",
+  slot: 2,
+};
+export const SAMPLE_RECONNECT_HEX = "01 01 02 0c ac 02 f0 a2 04 01 02";
+
+/** A boot before any advertising: what `ReconnectDiagnostics::default()` encodes. */
+export const FRESH_RECONNECT: ReconnectDiagnostics = {
+  woke_from_off: false,
+  burst: false,
+  directed: "NotAttempted",
+  adv_start_ms: 0,
+  connect_ms: 0,
+  trusted_ms: 0,
+  path: "None",
+  slot: 0,
+};
+
 export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["Ping(1)", { kind: "Ping", value: 1 }, "00 01"],
   ["Ping(0xDEADBEEF)", { kind: "Ping", value: 0xdeadbeef }, "00 ef fd b6 f5 0d"],
@@ -198,6 +224,7 @@ export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["SetOutputMode(Ble)", { kind: "SetOutputMode", mode: "Ble" }, "0d 02"],
   ["EnterBootloader", { kind: "EnterBootloader" }, "0e"],
   ["GetDiagnostics", { kind: "GetDiagnostics" }, "0f"],
+  ["GetReconnectDiagnostics", { kind: "GetReconnectDiagnostics" }, "10"],
 ];
 
 export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
@@ -216,6 +243,8 @@ export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
   ["Error(InvalidLayer)", { kind: "Error", error: "InvalidLayer" }, "08 00"],
   ["Error(Unsupported)", { kind: "Error", error: "Unsupported" }, "08 07"],
   ["Diagnostics(sample)", { kind: "Diagnostics", diagnostics: SAMPLE_DIAGNOSTICS }, `09 ${SAMPLE_DIAGNOSTICS_HEX}`],
+  ["ReconnectDiagnostics(fresh boot)", { kind: "ReconnectDiagnostics", reconnect: FRESH_RECONNECT }, "0a 00 00 00 00 00 00 00 00"],
+  ["ReconnectDiagnostics(sample)", { kind: "ReconnectDiagnostics", reconnect: SAMPLE_RECONNECT }, `0a ${SAMPLE_RECONNECT_HEX}`],
 ];
 
 export const SPLIT_EVENT_VECTORS: [string, SplitPeripheralEvent, string][] = [

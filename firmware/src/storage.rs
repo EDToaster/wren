@@ -16,6 +16,7 @@
 //! | `0x20 + slot` | `trouble_host::BondInformation`, slots `0..=5` |
 //! | `0x30 + slot` | Split peer `trouble_host::Address`, slots `0..=1` |
 //! | `0x40 + slot` | HOGP CCCD subscription mask (`u8`) of host slot `0..=3` |
+//! | `0x48 + slot` | Host slot `0..=3`'s last trusted link came from a private address (`bool`) |
 //!
 //! Bond slots `0..=3` belong to the BLE host profiles and slots `4..=5` to the
 //! split links (`4 + split slot`).
@@ -72,9 +73,10 @@ const CONFIG_FRAGMENTS: usize = DynamicConfig::MAX_ENCODED_LEN.div_ceil(CONFIG_F
 /// Largest serialized key + value, rounded up to the 4-byte flash word, with
 /// one spare word. Bonds, peers and the manifest are far smaller.
 const DATA_BUFFER_LEN: usize = (1 + CONFIG_FRAGMENT_LEN).next_multiple_of(4) + 4;
-/// Keys the cache tracks: manifest, both banks of fragments, bonds, peers.
+/// Keys the cache tracks: manifest, both banks of fragments, bonds, peers,
+/// and two per host slot.
 const CACHED_KEYS: usize =
-    1 + 2 * CONFIG_FRAGMENTS + BOND_SLOTS as usize + PEER_SLOTS as usize + HOST_SLOTS as usize;
+    1 + 2 * CONFIG_FRAGMENTS + BOND_SLOTS as usize + PEER_SLOTS as usize + 2 * HOST_SLOTS as usize;
 
 const _: () = {
     // The fragment index lives in the low three bits of its key byte.
@@ -118,6 +120,12 @@ impl StorageKey {
     /// HOGP CCCD subscription mask of host slot `slot` (`0..=3`).
     pub const fn host_cccd(slot: u8) -> Self {
         Self(0x40 + slot)
+    }
+
+    /// Whether host slot `slot` (`0..=3`) last connected from a private
+    /// address.
+    pub const fn host_private(slot: u8) -> Self {
+        Self(0x48 + slot)
     }
 }
 
@@ -363,15 +371,19 @@ impl Store {
 
     /// Deletes the bond in `slot`. Clearing an empty slot succeeds.
     ///
-    /// For host slots the CCCD mask is deleted first, and the bond is kept if
-    /// that fails: a power cut can then leave a bond without subscriptions
-    /// (restored on the next write by the host), but never a newer pairing
-    /// in this slot inheriting the old host's subscriptions.
+    /// For host slots the CCCD mask and the address privacy record are
+    /// deleted first, and the bond is kept if that fails: a power cut can
+    /// then leave a bond without subscriptions (restored on the next write by
+    /// the host), but never a newer pairing in this slot inheriting the old
+    /// host's subscriptions.
     pub async fn clear_bond(&mut self, slot: u8) -> bool {
         if slot >= BOND_SLOTS {
             return false;
         }
-        if slot < HOST_SLOTS && self.remove(StorageKey::host_cccd(slot)).await.is_err() {
+        if slot < HOST_SLOTS
+            && (self.remove(StorageKey::host_cccd(slot)).await.is_err()
+                || self.remove(StorageKey::host_private(slot)).await.is_err())
+        {
             return false;
         }
         self.remove(StorageKey::bond(slot)).await.is_ok()
@@ -401,6 +413,35 @@ impl Store {
             return true;
         }
         self.put(key, &mask).await.is_ok()
+    }
+
+    // ----- Host address privacy --------------------------------------------
+
+    /// Whether the host of slot `slot` (`0..=3`) last connected from a
+    /// private address, if that was recorded.
+    pub async fn load_host_private(&mut self, slot: u8) -> Option<bool> {
+        if slot >= HOST_SLOTS {
+            return None;
+        }
+        self.get(StorageKey::host_private(slot))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Records whether the host of slot `slot` (`0..=3`) connected from a
+    /// private address. An unchanged value is not rewritten.
+    pub async fn save_host_private(&mut self, slot: u8, private: bool) -> bool {
+        if slot >= HOST_SLOTS {
+            return false;
+        }
+        let key = StorageKey::host_private(slot);
+        if let Ok(Some(stored)) = self.get::<bool>(key).await
+            && stored == private
+        {
+            return true;
+        }
+        self.put(key, &private).await.is_ok()
     }
 
     // ----- Split peers ----------------------------------------------------

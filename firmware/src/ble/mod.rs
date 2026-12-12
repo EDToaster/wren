@@ -99,6 +99,52 @@ pub async fn prepare_multirole(stack: &BleStack<'_>) {
     SHORT_EVENTS.store(short && spaced, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Puts the IRKs of the host profiles' bonds in the controller's resolving
+/// list and turns address resolution on, before any role uses the radio.
+///
+/// trouble-host keeps the list in sync with its bonds, but only once
+/// advertising, scanning and connecting are all idle at the same time. After
+/// a wake that can take until both halves and the host are back, too late
+/// for the directed advertisement the host should answer. Applying the same
+/// entries early is harmless: trouble's later sync rebuilds the list from
+/// the same bonds. Failures only cost directed advertising its reach.
+#[cfg(not(feature = "dongle"))]
+pub async fn prime_resolving_list(stack: &BleStack<'_>, store: &crate::storage::SharedStore) {
+    use bt_hci::cmd::le::{
+        LeAddDeviceToResolvingList, LeSetAddrResolutionEnable, LeSetPrivacyMode,
+    };
+    use bt_hci::param::PrivacyMode;
+    let mut primed = false;
+    for slot in 0..crate::storage::HOST_SLOTS {
+        let Some(bond) = store.lock().await.load_bond(slot).await else {
+            continue;
+        };
+        let Some(irk) = bond.identity.irk else {
+            continue;
+        };
+        let Address { kind, addr } = bond.identity.addr;
+        let added = stack
+            .command(LeAddDeviceToResolvingList::new(
+                kind,
+                addr,
+                irk.to_le_bytes(),
+                [0; 16],
+            ))
+            .await
+            .is_ok();
+        if added {
+            // Like trouble's sync: the host's identity address still works.
+            let _ = stack
+                .command(LeSetPrivacyMode::new(kind, addr, PrivacyMode::Device))
+                .await;
+            primed = true;
+        }
+    }
+    if primed {
+        let _ = stack.command(LeSetAddrResolutionEnable::new(true)).await;
+    }
+}
+
 /// The peripheral half's only connection is the split link.
 pub async fn prepare_peripheral(stack: &BleStack<'_>) {
     use nrf_sdc::vendor::{NordicConnEventExtend, NordicEventLengthSet};
@@ -163,6 +209,12 @@ pub fn stack<const CENTRAL: bool>(
     // The central half of a keyboard serves every BLE host profile at once,
     // next to its link to the other half.
     let hosts = CENTRAL && !dongle;
+    if hosts {
+        // Controller-based privacy: the resolving list lets directed
+        // advertising aim at a host's current private address, and lets the
+        // controller resolve hosts' private addresses itself.
+        builder = builder.support_le_privacy();
+    }
     if CENTRAL {
         builder = builder
             .support_scan()

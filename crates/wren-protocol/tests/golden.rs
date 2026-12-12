@@ -21,7 +21,10 @@ use wren_protocol::{
     decode_split_command, decode_split_event, encode_rpc_request, encode_rpc_response,
     encode_split_command, encode_split_event,
 };
-use wren_protocol::{BlePhy, HostLinkDiag, LinkDiagnostics, ParamTuneState, SplitLinkDiag};
+use wren_protocol::{
+    BlePhy, DirectedOutcome, HostLinkDiag, LinkDiagnostics, ParamTuneState, ReconnectDiagnostics,
+    ReconnectPath, SplitLinkDiag,
+};
 
 /// Parses `"00 2a"` into bytes.
 fn hex(text: &str) -> Vec<u8> {
@@ -376,6 +379,47 @@ fn diagnostics_maxima_fit_minimum_att_mtu() {
     let encoded = encode_rpc_response(&RpcResponse::Diagnostics(diag), &mut buf).unwrap();
     assert_eq!(encoded.len(), 156);
     assert!(encoded.len().div_ceil(23 - 3 - 4) <= 16);
+}
+
+#[test]
+fn reconnect_diagnostics_golden() {
+    assert_golden(
+        "RpcRequest::GetReconnectDiagnostics",
+        &RpcRequest::GetReconnectDiagnostics,
+        "10",
+    );
+    assert_golden(
+        "RpcResponse::ReconnectDiagnostics (fresh boot)",
+        &RpcResponse::ReconnectDiagnostics(ReconnectDiagnostics::default()),
+        "0a 00 00 00 00 00 00 00 00",
+    );
+    let diag = ReconnectDiagnostics {
+        woke_from_off: true,
+        burst: true,
+        directed: DirectedOutcome::TimedOut,
+        adv_start_ms: 12,
+        connect_ms: 300,
+        trusted_ms: 70_000,
+        path: ReconnectPath::Undirected,
+        slot: 2,
+    };
+    assert_golden(
+        "RpcResponse::ReconnectDiagnostics",
+        &RpcResponse::ReconnectDiagnostics(diag),
+        "0a 01 01 02 0c ac 02 f0 a2 04 01 02",
+    );
+    let max = ReconnectDiagnostics {
+        directed: DirectedOutcome::Cancelled,
+        adv_start_ms: u32::MAX,
+        connect_ms: u32::MAX,
+        trusted_ms: u32::MAX,
+        path: ReconnectPath::Directed,
+        slot: u8::MAX,
+        ..diag
+    };
+    let mut buf = [0; MAX_RPC_PAYLOAD];
+    let encoded = encode_rpc_response(&RpcResponse::ReconnectDiagnostics(max), &mut buf).unwrap();
+    assert_eq!(encoded.len(), 21);
 }
 
 #[test]
@@ -738,8 +782,17 @@ fn decode_rejects_trailing_bytes() {
 #[test]
 fn decode_rejects_malformed_input() {
     // Discriminants one past the last variant of each enum.
-    assert_eq!(decode_rpc_request(&hex("10")), Err(CodecError::Malformed));
-    assert_eq!(decode_rpc_response(&hex("0a")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_request(&hex("11")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_response(&hex("0b")), Err(CodecError::Malformed));
+    // ReconnectDiagnostics with DirectedOutcome 5 and ReconnectPath 3.
+    assert_eq!(
+        decode_rpc_response(&hex("0a 00 00 05 00 00 00 00 00")),
+        Err(CodecError::Malformed)
+    );
+    assert_eq!(
+        decode_rpc_response(&hex("0a 00 00 00 00 00 00 03 00")),
+        Err(CodecError::Malformed)
+    );
     assert_eq!(
         decode_rpc_response(&hex("08 08")),
         Err(CodecError::Malformed)

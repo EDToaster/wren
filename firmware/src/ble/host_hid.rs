@@ -77,8 +77,8 @@ use trouble_host::prelude::*;
 use wren_core::{AdvMode, HidReport};
 use wren_protocol::framing::{self, BLE_MAX_CHUNK_SIZE, FrameReassembler};
 use wren_protocol::{
-    MAX_BT_PROFILES, MAX_RPC_PAYLOAD, ParamTuneState, PowerState, RpcError, RpcResponse, USB_PID,
-    USB_RAW_HID_REPORT_SIZE, USB_VID, uuid,
+    DirectedOutcome, MAX_BT_PROFILES, MAX_RPC_PAYLOAD, ParamTuneState, PowerState, ReconnectPath,
+    RpcError, RpcResponse, USB_PID, USB_RAW_HID_REPORT_SIZE, USB_VID, uuid,
 };
 
 use super::split::{
@@ -617,6 +617,9 @@ struct HostSlot<'a> {
     open: Cell<bool>,
     locked: Cell<bool>,
     identity: Cell<Option<Identity>>,
+    /// The host's last trusted link came from a private address, as far as
+    /// the store knows; see [`wren_core::reconnect`].
+    private: Cell<Option<bool>>,
     /// This is the profile that gets the keys.
     active: Cell<bool>,
     /// The slot left active while a report may have been held or in flight;
@@ -654,6 +657,7 @@ impl HostSlot<'_> {
             open: Cell::new(false),
             locked: Cell::new(true),
             identity: Cell::new(None),
+            private: Cell::new(None),
             active: Cell::new(false),
             release_pending: Cell::new(false),
             up: Cell::new(false),
@@ -726,6 +730,9 @@ struct Hosts<'a> {
     typing: Cell<bool>,
     /// Something the advertiser decides on has changed.
     adv_wake: Wake,
+    /// The profile owed one directed advertisement: set by a wake burst and
+    /// a profile switch, taken by the attempt or by the end of the burst.
+    directed_for: Cell<Option<u8>>,
     /// Number of the latest link. Never 0 once there was one.
     links: Cell<u32>,
     rpc: Rpc,
@@ -752,6 +759,7 @@ impl<'a> Hosts<'a> {
             (&raw mut (*p).peripheral_battery).write(Cell::new(None));
             (&raw mut (*p).typing).write(Cell::new(true));
             (&raw mut (*p).adv_wake).write(Signal::new());
+            (&raw mut (*p).directed_for).write(Cell::new(None));
             (&raw mut (*p).links).write(Cell::new(0));
             Rpc::init(&raw mut (*p).rpc);
             let hosts = place.assume_init_ref();
@@ -775,6 +783,8 @@ impl<'a> Hosts<'a> {
         self.slots[usize::from(current)].activate(false);
         self.active.set(next);
         self.slots[usize::from(next)].activate(true);
+        // Its host is likely in reach and about to be used.
+        self.directed_for.set(Some(next));
         self.adv_wake.signal(());
     }
 
@@ -898,12 +908,19 @@ pub async fn run(stack: &BleStack<'static>, store: &SharedStore) {
         stored_subscriptions(store, 2).await,
         stored_subscriptions(store, 3).await,
     ];
+    let mut private = [None; HOST_SLOTS];
+    for (slot, private) in (0..).zip(&mut private) {
+        *private = store.lock().await.load_host_private(slot).await;
+    }
     let active = profile
         .try_get()
         .filter(|slot| usize::from(*slot) < HOST_SLOTS)
         .unwrap_or(0);
     let mut place = MaybeUninit::uninit();
     let hosts = Hosts::init(&mut place, active, tx_power.try_get().unwrap_or(0));
+    for (slot, private) in hosts.slots.iter().zip(private) {
+        slot.private.set(private);
+    }
     if let Some(level) = battery.try_get() {
         hosts.set_battery(server, level);
     }
@@ -1004,20 +1021,71 @@ struct Plan {
     interval: Duration,
     /// Discoverable, because the active profile can be paired.
     open: bool,
+    /// At the burst interval, for a bonded host.
+    burst: bool,
+    /// Directed at this bonded host first, instead of undirected.
+    directed: Option<Address>,
 }
 
 /// Advertising is for the active profile: only while that has no link, and
 /// can have one.
+///
+/// A [`AdvMode::Burst`] is only worth its airtime for a bonded host, which
+/// is likely in reach and listening: an open profile advertises at the
+/// `Fast` interval instead, discoverable and undirected as always. The
+/// bonded host also gets the one directed advertisement it is owed, if
+/// [`wren_core::reconnect::direct_to`] says it would answer one.
 fn plan(hosts: &Hosts<'_>, mode: AdvMode) -> Option<Plan> {
     let slot = hosts.active_slot();
     if slot.busy.get() || slot.locked.get() {
         return None;
     }
+    let open = slot.open.get();
+    let bonded = slot.identity.get().filter(|_| !open);
+    let mode = match mode {
+        AdvMode::Burst if bonded.is_none() => AdvMode::Fast,
+        mode => mode,
+    };
     let interval = Duration::from_millis(u64::from(mode.interval_ms()?));
+    let owed = mode == AdvMode::Burst && hosts.directed_for.get() == Some(hosts.active.get());
+    let directed = bonded
+        .filter(|identity| {
+            owed && wren_core::reconnect::direct_to(
+                identity.addr.kind.as_raw(),
+                identity.addr.addr.into_inner(),
+                identity.irk.is_some(),
+                slot.private.get(),
+            )
+        })
+        .map(|identity| identity.addr);
     Some(Plan {
         interval,
-        open: slot.open.get(),
+        open,
+        burst: mode == AdvMode::Burst,
+        directed,
     })
+}
+
+/// A burst that starts is owed a directed advertisement; a mode other
+/// than `Burst` ends what is owed.
+fn note_mode(hosts: &Hosts<'_>, previous: Option<AdvMode>, mode: AdvMode) {
+    if mode != AdvMode::Burst {
+        hosts.directed_for.set(None);
+    } else if previous != Some(AdvMode::Burst) {
+        hosts.directed_for.set(Some(hosts.active.get()));
+    }
+}
+
+/// How one round of advertising ended.
+enum Advertised<'a> {
+    /// A host connected to the undirected advertising.
+    Undirected(Conn<'a>),
+    /// The host connected to the directed advertising.
+    Directed(Conn<'a>),
+    /// The controller refused to advertise.
+    Refused,
+    /// The directed advertising ended without a link.
+    DirectedOver(DirectedOutcome),
 }
 
 /// Advertises as [`plan`] says and hands each new link to the slot it
@@ -1026,26 +1094,41 @@ async fn advertiser<'a>(ctx: &Ctx<'a, '_, '_>, mut adv: StateRx<AdvMode>) {
     let hosts = ctx.hosts;
     let mut radio = ctx.stack.peripheral();
     let mut mode = adv.get().await;
+    note_mode(hosts, None, mode);
     loop {
         let Some(current) = plan(hosts, mode) else {
             if let Either::First(next) = select(adv.changed(), hosts.adv_wake.wait()).await {
+                note_mode(hosts, Some(mode), next);
                 mode = next;
             }
             continue;
         };
-        let connected = {
-            let mut advertising = pin!(advertise(
-                ctx.stack,
-                hosts.tx_dbm.get(),
-                &mut radio,
-                current.interval,
-                current.open
-            ));
+        diag::host_advertising(current.directed.is_none() && current.burst);
+        let ended = {
+            let radio = &mut radio;
+            let mut advertising = pin!(async {
+                let dbm = hosts.tx_dbm.get();
+                match current.directed {
+                    Some(peer) => match advertise_directed(ctx.stack, dbm, radio, peer).await {
+                        Ok(conn) => Advertised::Directed(conn),
+                        Err(outcome) => Advertised::DirectedOver(outcome),
+                    },
+                    None => match advertise(ctx.stack, dbm, radio, current.interval, current.open)
+                        .await
+                    {
+                        Some(conn) => Advertised::Undirected(conn),
+                        None => Advertised::Refused,
+                    },
+                }
+            });
             loop {
                 let woken = select3(&mut advertising, adv.changed(), hosts.adv_wake.wait());
                 match woken.await {
-                    Either3::First(connected) => break Some(connected),
-                    Either3::Second(next) => mode = next,
+                    Either3::First(ended) => break Some(ended),
+                    Either3::Second(next) => {
+                        note_mode(hosts, Some(mode), next);
+                        mode = next;
+                    }
                     Either3::Third(()) => {}
                 }
                 // Most changes leave the advertising as it is.
@@ -1054,12 +1137,33 @@ async fn advertiser<'a>(ctx: &Ctx<'a, '_, '_>, mut adv: StateRx<AdvMode>) {
                 }
             }
         };
-        let backoff = match connected {
-            None => continue,
-            // The controller refused to advertise.
-            Some(None) => RETRY_BACKOFF,
-            Some(Some(conn)) => {
-                if admit(ctx, conn).await {
+        if current.directed.is_some() {
+            // Whatever became of it, it is not repeated for this profile,
+            // unless a switch to it asks again.
+            let outcome = match &ended {
+                None => DirectedOutcome::Cancelled,
+                Some(Advertised::Directed(_)) => DirectedOutcome::Connected,
+                Some(Advertised::DirectedOver(outcome)) => *outcome,
+                Some(Advertised::Undirected(_) | Advertised::Refused) => DirectedOutcome::Cancelled,
+            };
+            diag::host_directed(outcome);
+            if ended.is_some() && hosts.directed_for.get() == Some(hosts.active.get()) {
+                hosts.directed_for.set(None);
+            }
+        }
+        let backoff = match ended {
+            // A changed plan, or directed advertising that went unanswered:
+            // undirected advertising takes over at once.
+            None | Some(Advertised::DirectedOver(_)) => continue,
+            Some(Advertised::Refused) => RETRY_BACKOFF,
+            Some(Advertised::Undirected(conn)) => {
+                if admit(ctx, conn, ReconnectPath::Undirected).await {
+                    continue;
+                }
+                WRONG_HOST_BACKOFF
+            }
+            Some(Advertised::Directed(conn)) => {
+                if admit(ctx, conn, ReconnectPath::Directed).await {
                     continue;
                 }
                 WRONG_HOST_BACKOFF
@@ -1068,6 +1172,7 @@ async fn advertiser<'a>(ctx: &Ctx<'a, '_, '_>, mut adv: StateRx<AdvMode>) {
         // A peer that keeps being turned away must not keep the radio busy.
         let paused = select3(Timer::after(backoff), adv.changed(), hosts.adv_wake.wait());
         if let Either3::Second(next) = paused.await {
+            note_mode(hosts, Some(mode), next);
             mode = next;
         }
     }
@@ -1075,12 +1180,12 @@ async fn advertiser<'a>(ctx: &Ctx<'a, '_, '_>, mut adv: StateRx<AdvMode>) {
 
 /// Hands a new link to the slot it belongs to. `false` if the peer was
 /// turned away instead.
-async fn admit<'a>(ctx: &Ctx<'a, '_, '_>, conn: Conn<'a>) -> bool {
+async fn admit<'a>(ctx: &Ctx<'a, '_, '_>, conn: Conn<'a>, path: ReconnectPath) -> bool {
     let hosts = ctx.hosts;
     let peer = conn.peer_identity();
-    let slot = if let Some(slot) = hosts.slots.iter().find(|slot| slot.bonded_to(&peer)) {
+    let index = if let Some(index) = hosts.slots.iter().position(|slot| slot.bonded_to(&peer)) {
         // A bonded host belongs to its own profile, active or not.
-        Some(slot)
+        Some(index)
     } else if ctx
         .stack
         .with_bond_information(|bonds| bonds.iter().any(|bond| bond.identity.match_identity(&peer)))
@@ -1089,12 +1194,13 @@ async fn admit<'a>(ctx: &Ctx<'a, '_, '_>, conn: Conn<'a>) -> bool {
         None
     } else {
         // A stranger can only pair, and only into the active profile.
-        Some(hosts.active_slot()).filter(|slot| slot.open.get())
+        Some(usize::from(hosts.active.get())).filter(|&index| hosts.slots[index].open.get())
     };
-    match slot {
-        Some(slot) if !slot.busy.get() && !slot.locked.get() => {
+    match index.map(|index| (index, &hosts.slots[index])) {
+        Some((index, slot)) if !slot.busy.get() && !slot.locked.get() => {
             slot.busy.set(true);
             slot.link.signal(conn);
+            diag::host_connected(index as u8, path);
             true
         }
         _ => {
@@ -1163,6 +1269,36 @@ async fn advertise<'a>(
         .await
         .ok();
     advertiser?.accept().await.ok()
+}
+
+/// One high-duty directed advertisement to the bonded host at `peer`, its
+/// identity address: the controller ends it after 1.28 s at most. With the
+/// host's IRK in the resolving list (see [`crate::ble::prime_resolving_list`])
+/// the controller aims it at a fresh private address of the host, which
+/// takes a resolvable own address type; without an entry it uses the
+/// identity address, and both use the keyboard's own static address.
+async fn advertise_directed<'a>(
+    stack: &BleStack<'_>,
+    dbm: i8,
+    radio: &mut Peripheral<'a, nrf_sdc::SoftdeviceController<'static>, DefaultPacketPool>,
+    peer: Address,
+) -> Result<Conn<'a>, DirectedOutcome> {
+    let params = AdvertisementParameters {
+        own_addr_kind: Some(AddrKind::RESOLVABLE_PRIVATE_OR_RANDOM),
+        ..Default::default()
+    };
+    set_adv_tx_power(stack, dbm).await;
+    let advertiser = radio
+        .advertise(
+            &params,
+            Advertisement::ConnectableNonscannableDirectedHighDuty { peer },
+        )
+        .await
+        .map_err(|_| DirectedOutcome::Refused)?;
+    advertiser
+        .accept()
+        .await
+        .map_err(|_| DirectedOutcome::TimedOut)
 }
 
 type Gatt<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
@@ -1315,6 +1451,24 @@ async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut s
     }
 }
 
+/// Records whether the trusted host of `index` connected from `peer`, a
+/// private address, for the directed advertising after the next wake. The
+/// store is only written when that changes.
+async fn remember_privacy(ctx: &Ctx<'_, '_, '_>, index: u8, peer: Address) {
+    let private =
+        wren_core::reconnect::link_was_private(peer.kind.as_raw(), peer.addr.into_inner());
+    let slot = &ctx.hosts.slots[usize::from(index)];
+    if slot.private.get() != Some(private) {
+        slot.private.set(Some(private));
+        let _ = ctx
+            .store
+            .lock()
+            .await
+            .save_host_private(index, private)
+            .await;
+    }
+}
+
 /// Serves one host until its link goes away or is dropped on command.
 /// `subscribed` holds the `SUB_*` bits the bonded host has enabled; it is
 /// authoritative while powered, the copy in flash carries it over a reset.
@@ -1431,8 +1585,10 @@ async fn serve<'a>(
                 slot.hid.clear();
                 slot.release_pending.set(false);
                 up.set(true);
+                diag::host_trusted();
                 bus::EVENTS.send(Event::Host(index, true)).await;
                 went_up.signal(());
+                remember_privacy(ctx, index, gatt.raw().peer_address()).await;
             }
             match event {
                 Some(GattConnectionEvent::RequestConnectionParams(request)) => {

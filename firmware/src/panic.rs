@@ -13,6 +13,7 @@
 //! (0xB1, 0xA8, 0x4E, 0x57, 0x6D) there. It does not use `GPREGRET2`.
 
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_nrf::pac;
 use embassy_time::{Duration, Timer};
 
@@ -43,11 +44,21 @@ fn set_count(n: u8) {
 /// pin reset, watchdog, lockup or wake from System OFF starts afresh.
 pub fn on_boot() {
     let reason = pac::POWER.resetreas().read();
+    WOKE_FROM_OFF.store(reason.off(), Ordering::Relaxed);
     if !reason.sreq() || reason.resetpin() || reason.off() || reason.vbus() {
         set_count(0);
     }
     // RESETREAS is cumulative until written back; the bootloader leaves it.
     pac::POWER.resetreas().write_value(reason);
+}
+
+/// Set by [`on_boot`] before it clears `RESETREAS`.
+static WOKE_FROM_OFF: AtomicBool = AtomicBool::new(false);
+
+/// This boot is a key waking the half from System OFF (`RESETREAS.OFF`, a
+/// GPIO `DETECT`), as opposed to a power-on, the reset pin, USB or a panic.
+pub fn woke_from_off() -> bool {
+    WOKE_FROM_OFF.load(Ordering::Relaxed)
 }
 
 /// Clears the count once this boot has stayed up for [`HEALTHY_AFTER`].

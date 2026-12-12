@@ -5,9 +5,9 @@ use std::vec::Vec;
 use wren_protocol::{BATTERY_UNKNOWN, LiveStatus, OutputMode, PowerPolicy, PowerState};
 
 use super::{
-    ADV_FAST_WINDOW_MS, ADV_SLOW_WINDOW_MS, ActiveTransport, AdvMode, MAX_SLEEP_ACK_GRACE_MS,
-    PowerCommand, PowerManager, PowerRole, SCAN_FAST_WINDOW_MS, SCAN_SLOW_WINDOW_MS,
-    SLEEP_ACK_GRACE_MS, ScanMode, resolve_output_target, sleep_ack_grace_ms,
+    ADV_BURST_WINDOW_MS, ADV_FAST_WINDOW_MS, ADV_SLOW_WINDOW_MS, ActiveTransport, AdvMode,
+    MAX_SLEEP_ACK_GRACE_MS, PowerCommand, PowerManager, PowerRole, SCAN_FAST_WINDOW_MS,
+    SCAN_SLOW_WINDOW_MS, SLEEP_ACK_GRACE_MS, ScanMode, resolve_output_target, sleep_ack_grace_ms,
 };
 
 /// Explicit intervals for the simulated timelines below (independent of factory tuning).
@@ -1145,6 +1145,7 @@ fn suggested_radio_parameters() {
     assert_eq!(ScanMode::Fast.duty_percent(), 20);
     assert_eq!(ScanMode::Slow.duty_percent(), 5);
     assert_eq!(ScanMode::Stopped.duty_percent(), 0);
+    assert_eq!(AdvMode::Burst.interval_ms(), Some(20));
     assert_eq!(AdvMode::Fast.interval_ms(), Some(100));
     assert_eq!(AdvMode::Slow.interval_ms(), Some(1_000));
     assert_eq!(AdvMode::Stopped.interval_ms(), None);
@@ -1467,4 +1468,170 @@ fn entering_sleep_from_deep_idle_wakes_the_split_link_first() {
         .iter()
         .position(|c| *c == PowerCommand::SendSplitSleep);
     assert!(wake.is_some() && wake < sleep, "{commands:?}");
+}
+
+// ---------------------------------------------------------------------
+// Advertising bursts after waking and on a profile switch
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_wake_burst_runs_ahead_of_the_usual_backoff() {
+    let mut manager = PowerManager::central(0);
+    let commands = manager.burst_advertising(0, &NO_SLEEP);
+    assert_eq!(
+        commands.as_slice(),
+        [
+            SetSplitTxPower(-4),
+            SetHostTxPower(0),
+            SetScanDuty(ScanMode::Fast),
+            SetAdvDuty(AdvMode::Burst),
+            SampleBattery,
+        ],
+        "the startup commands, with the burst in place of Fast"
+    );
+    let _ = manager.on_split_connected(true, 0, &NO_SLEEP);
+
+    let log = run_until(&mut manager, &NO_SLEEP, 0, HOUR_MS);
+    let fast_ms = ADV_BURST_WINDOW_MS;
+    let slow_ms = fast_ms + ADV_FAST_WINDOW_MS;
+    assert_eq!(
+        adv_changes(&log),
+        [
+            (fast_ms, AdvMode::Fast),
+            (slow_ms, AdvMode::Slow),
+            (slow_ms + ADV_SLOW_WINDOW_MS, AdvMode::Stopped),
+        ]
+    );
+}
+
+#[test]
+fn activity_neither_extends_nor_repeats_a_burst() {
+    let mut manager = hostless_central();
+    assert_eq!(
+        manager.burst_advertising(1_000, &NO_SLEEP).as_slice(),
+        [SetAdvDuty(AdvMode::Burst)]
+    );
+
+    // Typing all through the burst leaves its end where it was.
+    for at in (1_500..1_000 + ADV_BURST_WINDOW_MS).step_by(500) {
+        let commands = manager.on_activity(at, &NO_SLEEP);
+        assert!(!commands.iter().any(|c| matches!(c, SetAdvDuty(_))));
+    }
+    let end_ms = 1_000 + ADV_BURST_WINDOW_MS;
+    let log = run_until(&mut manager, &NO_SLEEP, 5_500, end_ms);
+    assert_eq!(adv_changes(&log), [(end_ms, AdvMode::Fast)]);
+
+    // Neither does typing after it, once the backoff slowed down, nor a
+    // host that connects and drops: those re-arm Fast only.
+    let log = run_until(&mut manager, &NO_SLEEP, end_ms, HOUR_MS);
+    assert_eq!(
+        adv_changes(&log).last(),
+        Some(&(
+            end_ms + ADV_FAST_WINDOW_MS + ADV_SLOW_WINDOW_MS,
+            AdvMode::Stopped
+        ))
+    );
+    let commands = manager.on_activity(HOUR_MS, &NO_SLEEP);
+    assert_eq!(
+        commands.as_slice(),
+        [SetAdvDuty(AdvMode::Fast), SetSplitSubrate(1)]
+    );
+    let _ = manager.on_host_connected(false, true, HOUR_MS + 1, &NO_SLEEP);
+    let commands = manager.on_host_connected(false, false, HOUR_MS + 2, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+}
+
+#[test]
+fn a_host_that_connects_ends_the_burst_for_good() {
+    let mut manager = hostless_central();
+    let _ = manager.burst_advertising(0, &NO_SLEEP);
+    let commands = manager.on_host_connected(false, true, 800, &NO_SLEEP);
+    assert!(commands.contains(&SetAdvDuty(AdvMode::Stopped)));
+    let commands = manager.on_host_connected(false, false, 1_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+    let log = run_until(&mut manager, &NO_SLEEP, 1_000, 40_000);
+    assert_eq!(
+        adv_changes(&log),
+        [(1_000 + ADV_FAST_WINDOW_MS, AdvMode::Slow)],
+        "the old burst deadline is gone"
+    );
+}
+
+#[test]
+fn a_profile_switch_burst_lifts_the_suppression() {
+    let mut manager = hostless_central();
+    let _ = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+
+    let commands = manager.burst_advertising(2_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Burst)]);
+    assert!(!manager.adv_suppressed());
+
+    // A second switch during the burst starts a full one for the new
+    // profile; nothing to command, the radio already bursts.
+    assert!(manager.burst_advertising(4_000, &NO_SLEEP).is_empty());
+    let log = run_until(&mut manager, &NO_SLEEP, 4_000, 20_000);
+    assert_eq!(
+        adv_changes(&log),
+        [(4_000 + ADV_BURST_WINDOW_MS, AdvMode::Fast)]
+    );
+}
+
+#[test]
+fn suppressing_stops_a_burst() {
+    let mut manager = hostless_central();
+    let _ = manager.burst_advertising(0, &NO_SLEEP);
+    let commands = manager.set_adv_suppressed(true, 1_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Stopped)]);
+    assert!(manager.on_activity(2_000, &NO_SLEEP).is_empty());
+    // Lifting the suppression on its own re-arms Fast, not the burst.
+    let commands = manager.set_adv_suppressed(false, 3_000, &NO_SLEEP);
+    assert_eq!(commands.as_slice(), [SetAdvDuty(AdvMode::Fast)]);
+}
+
+#[test]
+fn no_burst_while_a_host_is_connected_or_asleep() {
+    let mut manager = linked_central();
+    let _ = manager.set_adv_suppressed(true, 500, &POLICY);
+    assert!(manager.burst_advertising(1_000, &POLICY).is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+    assert!(!manager.adv_suppressed(), "the suppression is still lifted");
+
+    let mut manager = hostless_central();
+    let _ = manager.request_sleep_now(1_000);
+    assert!(manager.is_sleeping());
+    assert!(manager.burst_advertising(1_500, &NO_SLEEP).is_empty());
+    assert_eq!(manager.adv_mode(), AdvMode::Stopped);
+}
+
+#[test]
+fn a_peripheral_bursts_until_the_central_finds_it() {
+    let mut manager = PowerManager::peripheral(0);
+    let commands = manager.burst_advertising(0, &POLICY);
+    assert_eq!(
+        commands.as_slice(),
+        [
+            SetSplitTxPower(-4),
+            SetAdvDuty(AdvMode::Burst),
+            SampleBattery
+        ]
+    );
+    let commands = manager.on_split_connected(true, 300, &POLICY);
+    assert!(commands.contains(&SetAdvDuty(AdvMode::Stopped)));
+    // A lost link searches from Fast, as it always did.
+    let commands = manager.on_split_connected(false, 60_000, &POLICY);
+    assert!(commands.contains(&SetAdvDuty(AdvMode::Fast)));
+    assert!(!commands.contains(&SetAdvDuty(AdvMode::Burst)));
+}
+
+#[test]
+fn a_peripheral_does_not_sleep_on_its_timer_during_a_burst() {
+    let policy = PowerPolicy {
+        sleep_timeout_ms: 1_000,
+        ..POLICY
+    };
+    let mut manager = PowerManager::peripheral(0);
+    let _ = manager.burst_advertising(0, &policy);
+    let log = run_until(&mut manager, &policy, 0, ADV_BURST_WINDOW_MS);
+    assert!(!log.iter().any(|&(_, c)| c == EnterSystemOff));
+    assert_eq!(manager.adv_mode(), AdvMode::Fast);
 }

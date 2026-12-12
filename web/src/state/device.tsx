@@ -11,6 +11,7 @@ import {
   type LiveStatus,
   type OutputMode,
   type PowerPolicy,
+  type ReconnectDiagnostics,
 } from "../protocol";
 import {
   MockWrenTransport,
@@ -44,6 +45,8 @@ export interface DeviceConfig {
 export interface DiagnosticsState {
   /** Most recent snapshot, kept while a newer capture is in flight. */
   snapshot: LinkDiagnostics | null;
+  /** Boot reconnect timing taken with `snapshot`; `null` on firmware without `GetReconnectDiagnostics`. */
+  reconnect: ReconnectDiagnostics | null;
   /** `null` until the keyboard has answered once; `false` for firmware without the RPC. */
   supported: boolean | null;
   /** Wall-clock time the snapshot was taken (ms since epoch). */
@@ -53,7 +56,7 @@ export interface DiagnosticsState {
   error: string | null;
 }
 
-const NO_DIAGNOSTICS: DiagnosticsState = { snapshot: null, supported: null, capturedAt: null, busy: false, error: null };
+const NO_DIAGNOSTICS: DiagnosticsState = { snapshot: null, reconnect: null, supported: null, capturedAt: null, busy: false, error: null };
 
 export interface DeviceState {
   phase: Phase;
@@ -203,10 +206,12 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     const stillCurrent = () => clientRef.current === c;
     try {
       const snapshot = await c.getDiagnostics();
+      // Firmware with link diagnostics may still predate reconnect timing.
+      const reconnect = snapshot ? await c.getReconnectDiagnostics() : null;
       if (!stillCurrent()) return;
       setDiagnostics(
         snapshot
-          ? { snapshot, supported: true, capturedAt: Date.now(), busy: false, error: null }
+          ? { snapshot, reconnect, supported: true, capturedAt: Date.now(), busy: false, error: null }
           : { ...NO_DIAGNOSTICS, supported: false },
       );
     } catch (e) {

@@ -16,6 +16,8 @@
 //!   reports: layers, chorded keys, ZMK-style bilateral hold-taps and combos.
 //! - [`power`]: [`PowerManager`], the tiered idle / coordinated sleep state
 //!   machine with bounded scan and advertising backoff.
+//! - [`reconnect`]: whether a bonded BLE host is worth a directed
+//!   advertisement.
 //! - [`rpc_handler`]: [`handle_rpc_request`], which applies configurator RPC
 //!   requests to a [`DynamicConfig`].
 //!
@@ -45,6 +47,7 @@ pub mod corne;
 pub mod debounce;
 pub mod keymap;
 pub mod power;
+pub mod reconnect;
 pub mod rpc_handler;
 
 /// Re-export of the wire protocol crate the engine is built on.

@@ -190,6 +190,34 @@ export interface LinkDiagnostics {
   matrix_wakes: number;
 }
 
+// ---- Reconnect diagnostics (optional RPC, added without changing v1 layouts) ----
+
+/** How the first host link of a boot came about. */
+export const RECONNECT_PATHS = ["None", "Undirected", "Directed"] as const;
+export type ReconnectPath = (typeof RECONNECT_PATHS)[number];
+
+/** What became of the first directed advertisement of a boot. */
+export const DIRECTED_OUTCOMES = ["NotAttempted", "Connected", "TimedOut", "Refused", "Cancelled"] as const;
+export type DirectedOutcome = (typeof DIRECTED_OUTCOMES)[number];
+
+/**
+ * How fast this boot reached a host. Times are `u32` milliseconds since the
+ * firmware clock started (shortly after reset); 0 means not yet this boot.
+ */
+export interface ReconnectDiagnostics {
+  /** The boot was a key waking the keyboard from System OFF. */
+  woke_from_off: boolean;
+  /** Host advertising used the 20 ms burst interval this boot. */
+  burst: boolean;
+  directed: DirectedOutcome;
+  adv_start_ms: number;
+  connect_ms: number;
+  trusted_ms: number;
+  path: ReconnectPath;
+  /** Profile slot of the first host link. */
+  slot: number;
+}
+
 export type RpcRequest =
   | { kind: "Ping"; value: number }
   | { kind: "GetDeviceInfo" }
@@ -207,7 +235,9 @@ export type RpcRequest =
   | { kind: "SetOutputMode"; mode: OutputMode }
   | { kind: "EnterBootloader" }
   /** Optional: firmware built before discriminant 15 answers `Error(CodecError)` or `Error(Unsupported)`. */
-  | { kind: "GetDiagnostics" };
+  | { kind: "GetDiagnostics" }
+  /** Optional: firmware built before discriminant 16 answers `Error(CodecError)` or `Error(Unsupported)`. */
+  | { kind: "GetReconnectDiagnostics" };
 
 export type RpcRequestKind = RpcRequest["kind"];
 
@@ -228,6 +258,7 @@ export const RPC_REQUEST_VARIANTS = [
   "SetOutputMode",
   "EnterBootloader",
   "GetDiagnostics",
+  "GetReconnectDiagnostics",
 ] as const satisfies readonly RpcRequestKind[];
 
 export const RPC_ERRORS = [
@@ -252,7 +283,8 @@ export type RpcResponse =
   | { kind: "Combo"; combo: ComboDef }
   | { kind: "PowerPolicy"; policy: PowerPolicy }
   | { kind: "Error"; error: RpcError }
-  | { kind: "Diagnostics"; diagnostics: LinkDiagnostics };
+  | { kind: "Diagnostics"; diagnostics: LinkDiagnostics }
+  | { kind: "ReconnectDiagnostics"; reconnect: ReconnectDiagnostics };
 
 export type RpcResponseKind = RpcResponse["kind"];
 
@@ -267,6 +299,7 @@ export const RPC_RESPONSE_VARIANTS = [
   "PowerPolicy",
   "Error",
   "Diagnostics",
+  "ReconnectDiagnostics",
 ] as const satisfies readonly RpcResponseKind[];
 
 // ---- Split link PDUs -------------------------------------------------------

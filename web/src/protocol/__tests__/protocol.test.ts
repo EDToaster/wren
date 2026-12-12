@@ -85,6 +85,8 @@ import {
   SAMPLE_COMBO_HEX,
   SAMPLE_DIAGNOSTICS,
   SAMPLE_DIAGNOSTICS_HEX,
+  SAMPLE_RECONNECT,
+  SAMPLE_RECONNECT_HEX,
   SAMPLE_STATUS,
   SAMPLE_STATUS_HEX,
   SPLIT_COMMAND_VECTORS,
@@ -179,7 +181,7 @@ describe("postcard primitives", () => {
     expect(() => new PostcardReader(fromHex("80")).u16()).toThrow(/unexpected end/);
     expect(() => w().u16(70_000)).toThrow(PostcardError);
     expect(() => w().i8(200)).toThrow(PostcardError);
-    expect(() => decodeRpcRequest(fromHex("10"))).toThrow(/discriminant/);
+    expect(() => decodeRpcRequest(fromHex("11"))).toThrow(/discriminant/);
     expect(() => decodeRpcRequest(fromHex("02 00"))).toThrow(/trailing/);
     expect(() => decodeComboDef(fromHex("00 01 ff 32 05 01 02 03 04 05 00"))).toThrow(/capacity/);
   });
@@ -220,6 +222,20 @@ describe("schema golden vectors", () => {
     expect(encoded.length).toBe(156);
     expect(decodeRpcResponse(encoded)).toEqual(res);
     expect(encodeFrames(1, encoded, bleFrameOptions(23)).length).toBeLessThanOrEqual(16);
+  });
+
+  it("ReconnectDiagnostics: the widest response is 21 bytes and unknown enum values are rejected", () => {
+    const max = {
+      kind: "ReconnectDiagnostics",
+      reconnect: { ...SAMPLE_RECONNECT, directed: "Cancelled", adv_start_ms: 0xffff_ffff, connect_ms: 0xffff_ffff, trusted_ms: 0xffff_ffff, path: "Directed", slot: 0xff },
+    } as const;
+    const encoded = encodeRpcResponse(max);
+    expect(encoded.length).toBe(21);
+    expect(decodeRpcResponse(encoded)).toEqual(max);
+    // DirectedOutcome 5 and ReconnectPath 3 do not exist.
+    expect(() => decodeRpcResponse(fromHex("0a 01 01 05 0c ac 02 f0 a2 04 01 02"))).toThrow(/DirectedOutcome/);
+    expect(() => decodeRpcResponse(fromHex("0a 01 01 02 0c ac 02 f0 a2 04 03 02"))).toThrow(/ReconnectPath/);
+    expect(() => decodeRpcResponse(fromHex(`0a ${SAMPLE_RECONNECT_HEX} 00`))).toThrow(/trailing/);
   });
 
   it("ComboDef and LiveStatus", () => {
@@ -559,6 +575,15 @@ describe("MockWrenTransport end-to-end", () => {
       expect(await c.ping(7)).toBe(7);
     },
   );
+
+  it("getReconnectDiagnostics resolves null on firmware that has link diagnostics but predates it", async () => {
+    const t = new MockWrenTransport({ simulatePower: false, legacyReconnect: "CodecError" });
+    await t.connect();
+    const c = new WrenClient(t);
+    expect(await c.getDiagnostics()).not.toBeNull();
+    expect(await c.getReconnectDiagnostics()).toBeNull();
+    expect(await c.ping(7)).toBe(7);
+  });
 
   it("getDiagnostics still surfaces real faults", async () => {
     const failing = (res: RpcResponse) =>

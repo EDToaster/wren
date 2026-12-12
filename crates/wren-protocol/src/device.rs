@@ -179,3 +179,59 @@ pub struct LinkDiagnostics {
     /// Matrix wake events since boot (saturating).
     pub matrix_wakes: u32,
 }
+
+/// How the first host link of a boot came about.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ReconnectPath {
+    /// No host link yet.
+    #[default]
+    None,
+    /// The host answered undirected advertising.
+    Undirected,
+    /// The host answered directed advertising.
+    Directed,
+}
+
+/// What became of the first directed advertisement of a boot.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DirectedOutcome {
+    /// None was sent: no wake or profile switch, or no eligible bonded host.
+    #[default]
+    NotAttempted,
+    /// The host connected to it.
+    Connected,
+    /// It ran its 1.28 s without an answer.
+    TimedOut,
+    /// The controller would not start it.
+    Refused,
+    /// It was stopped early: the profile, the advertising mode or the
+    /// slot changed.
+    Cancelled,
+}
+
+/// How fast this boot reached a host, for measuring reconnection after a
+/// wake. Times are milliseconds since the firmware's clock started, shortly
+/// after reset; 0 means it has not happened yet this boot. Each records
+/// the first occurrence only.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ReconnectDiagnostics {
+    /// This boot was a key waking the keyboard from System OFF.
+    pub woke_from_off: bool,
+    /// Host advertising used the 20 ms burst interval this boot.
+    pub burst: bool,
+    /// The first directed advertisement of this boot.
+    pub directed: DirectedOutcome,
+    /// Host advertising first started.
+    pub adv_start_ms: u32,
+    /// The first host link was accepted for a profile.
+    pub connect_ms: u32,
+    /// A host link was first encrypted with its profile's bond (or paired).
+    pub trusted_ms: u32,
+    /// How the first host link came about.
+    pub path: ReconnectPath,
+    /// Profile slot of the first host link.
+    pub slot: u8,
+}
