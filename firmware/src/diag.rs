@@ -1,4 +1,5 @@
-//! Live link, queue and power diagnostics for `RpcRequest::GetDiagnostics`.
+//! Live link, queue and power diagnostics for `RpcRequest::GetDiagnostics`,
+//! and the boot's reconnect timings for `RpcRequest::GetReconnectDiagnostics`.
 //!
 //! Every producer runs on the thread-mode executor, so one blocking mutex
 //! around a plain [`LinkDiagnostics`] is enough: no atomics, no allocation,
@@ -8,7 +9,10 @@
 use core::cell::RefCell;
 use embassy_sync::blocking_mutex::{Mutex, raw::ThreadModeRawMutex};
 use trouble_host::prelude::PhyKind;
-use wren_protocol::{BlePhy, HostLinkDiag, LinkDiagnostics, ParamTuneState, SplitLinkDiag};
+use wren_protocol::{
+    BlePhy, DirectedOutcome, HostLinkDiag, LinkDiagnostics, ParamTuneState, ReconnectDiagnostics,
+    ReconnectPath, SplitLinkDiag,
+};
 
 const HOST: HostLinkDiag = HostLinkDiag {
     connected: false,
@@ -137,4 +141,70 @@ pub fn hid_queue(len: usize, dropped: bool) {
 
 pub fn matrix_wake() {
     update(|d| d.matrix_wakes = d.matrix_wakes.saturating_add(1));
+}
+
+static RECONNECT: Mutex<ThreadModeRawMutex, RefCell<ReconnectDiagnostics>> =
+    Mutex::new(RefCell::new(ReconnectDiagnostics {
+        woke_from_off: false,
+        burst: false,
+        directed: DirectedOutcome::NotAttempted,
+        adv_start_ms: 0,
+        connect_ms: 0,
+        trusted_ms: 0,
+        path: ReconnectPath::None,
+        slot: 0,
+    }));
+
+fn reconnect(f: impl FnOnce(&mut ReconnectDiagnostics, u32)) {
+    // At least 1, since 0 is "not yet".
+    let ms = u32::try_from(embassy_time::Instant::now().as_millis())
+        .unwrap_or(u32::MAX)
+        .max(1);
+    RECONNECT.lock(|cell| f(&mut cell.borrow_mut(), ms));
+}
+
+/// The boot's reconnect timings so far.
+pub fn reconnect_snapshot() -> ReconnectDiagnostics {
+    let mut diag = RECONNECT.lock(|cell| *cell.borrow());
+    diag.woke_from_off = crate::panic::woke_from_off();
+    diag
+}
+
+/// Host advertising started, at the burst interval if `burst`.
+pub fn host_advertising(burst: bool) {
+    reconnect(|r, ms| {
+        if r.adv_start_ms == 0 {
+            r.adv_start_ms = ms;
+        }
+        r.burst |= burst;
+    });
+}
+
+/// The boot's first directed advertisement ended with `outcome`.
+pub fn host_directed(outcome: DirectedOutcome) {
+    reconnect(|r, _| {
+        if r.directed == DirectedOutcome::NotAttempted {
+            r.directed = outcome;
+        }
+    });
+}
+
+/// A host link was accepted for profile `slot` via `path`.
+pub fn host_connected(slot: u8, path: ReconnectPath) {
+    reconnect(|r, ms| {
+        if r.connect_ms == 0 {
+            r.connect_ms = ms;
+            r.path = path;
+            r.slot = slot;
+        }
+    });
+}
+
+/// A host link became trusted: encrypted with its profile's bond, or paired.
+pub fn host_trusted() {
+    reconnect(|r, ms| {
+        if r.trusted_ms == 0 {
+            r.trusted_ms = ms;
+        }
+    });
 }

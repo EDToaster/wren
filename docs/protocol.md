@@ -240,6 +240,22 @@ LinkDiagnostics
   matrix_wakes: u32   // Matrix wake events since boot (saturating).
 ```
 
+### `ReconnectDiagnostics`
+
+How fast this boot reached a host. Times are milliseconds since the firmware clock started, shortly after reset, and record the first occurrence only; 0 means it has not happened yet this boot. A wake from System OFF is a reset, so after a wake they measure the reconnect. `ReconnectPath` discriminants: 0 none (no host link yet), 1 undirected, 2 directed. `DirectedOutcome`: 0 not attempted (no wake or profile switch, an open profile, or a host whose address cannot be targeted), 1 connected, 2 timed out (the 1.28 s high-duty window ended), 3 refused by the controller, 4 cancelled (the profile, advertising mode or slot changed first).
+
+```text
+ReconnectDiagnostics
+  woke_from_off: bool   // This boot was a key waking the keyboard from System OFF.
+  burst: bool   // Host advertising used the 20 ms burst interval this boot.
+  directed: DirectedOutcome   // What became of the boot's first directed advertisement.
+  adv_start_ms: u32   // Host advertising first started.
+  connect_ms: u32   // The first host link was accepted for a profile.
+  trusted_ms: u32   // A host link was first encrypted with its profile's bond (or paired).
+  path: ReconnectPath   // How the first host link came about.
+  slot: u8   // Profile slot of the first host link.
+```
+
 ## RPC Messages
 
 ### `RpcRequest` (enum)
@@ -259,6 +275,7 @@ LinkDiagnostics
 13. `SetOutputMode(OutputMode)`
 14. `EnterBootloader`
 15. `GetDiagnostics` — optional; existing firmware can reject this with `CodecError` or `Unsupported`. Do not change the v1 status or identity layouts.
+16. `GetReconnectDiagnostics` — optional in the same way: firmware without it answers `CodecError`, and the dongle (no host radio) answers `Unsupported`. Reading it is not activity.
 
 ### `RpcError` (enum)
 0. `InvalidLayer`
@@ -281,6 +298,7 @@ LinkDiagnostics
 7. `PowerPolicy(PowerPolicy)`
 8. `Error(RpcError)`
 9. `Diagnostics(LinkDiagnostics)` — at most 156 bytes, or 10 chunks at ATT MTU 23 (16 data bytes per chunk).
+10. `ReconnectDiagnostics(ReconnectDiagnostics)` — at most 21 bytes.
 
 ## Split Link PDUs
 

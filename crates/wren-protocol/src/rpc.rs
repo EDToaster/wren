@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, ComboDef, HoldTapProfile};
 use crate::constants::MAX_KEYS;
-use crate::device::{DeviceInfo, LinkDiagnostics, LiveStatus};
+use crate::device::{DeviceInfo, LinkDiagnostics, LiveStatus, ReconnectDiagnostics};
 use crate::power::{OutputMode, PowerPolicy};
 
 /// The actions of one layer, indexed by key position.
@@ -68,6 +68,8 @@ pub enum RpcRequest {
     EnterBootloader,
     /// `15`: read a snapshot of link, queue and power diagnostics.
     GetDiagnostics,
+    /// `16`: read how fast this boot reached a host.
+    GetReconnectDiagnostics,
 }
 
 impl RpcRequest {
@@ -150,6 +152,8 @@ pub enum RpcResponse {
     Error(RpcError),
     /// `9`: answer to [`RpcRequest::GetDiagnostics`].
     Diagnostics(LinkDiagnostics),
+    /// `10`: answer to [`RpcRequest::GetReconnectDiagnostics`].
+    ReconnectDiagnostics(ReconnectDiagnostics),
 }
 
 impl From<RpcError> for RpcResponse {

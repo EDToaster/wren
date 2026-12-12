@@ -26,6 +26,7 @@ import {
   type OutputMode,
   type PowerPolicy,
   type PowerState,
+  type ReconnectDiagnostics,
   type RpcRequest,
   type RpcResponse,
 } from "../protocol";
@@ -65,6 +66,11 @@ export interface MockFirmwareOptions {
    * source reply `Unsupported`.
    */
   legacyDiagnostics?: "CodecError" | "Unsupported";
+  /**
+   * Answer `GetReconnectDiagnostics` like firmware without it (discriminant
+   * 16). Defaults to `legacyDiagnostics`: a build without 15 lacks 16 too.
+   */
+  legacyReconnect?: "CodecError" | "Unsupported";
 }
 
 const U16_MAX = 0xffff;
@@ -147,6 +153,7 @@ export class MockFirmware {
   private lastActivity: number;
   private readonly simulatePower: boolean;
   private readonly legacyDiagnostics: MockFirmwareOptions["legacyDiagnostics"];
+  private readonly legacyReconnect: MockFirmwareOptions["legacyReconnect"];
   private counters = seededCounters();
   /** Residency has been added to `counters` up to this instant. */
   private accountedAt: number;
@@ -161,6 +168,7 @@ export class MockFirmware {
     this.accountedAt = this.bootAt;
     this.simulatePower = opts.simulatePower ?? true;
     this.legacyDiagnostics = opts.legacyDiagnostics;
+    this.legacyReconnect = opts.legacyReconnect ?? opts.legacyDiagnostics;
   }
 
   private get limits(): DeviceLimits {
@@ -283,12 +291,28 @@ export class MockFirmware {
     };
   }
 
+  /** A wake from System OFF that reached the bonded host by directed advertising. */
+  reconnect(): ReconnectDiagnostics {
+    return {
+      woke_from_off: true,
+      burst: true,
+      directed: "Connected",
+      adv_start_ms: 41,
+      connect_ms: 58,
+      trusted_ms: 212,
+      path: "Directed",
+      slot: 0,
+    };
+  }
+
   handle(req: RpcRequest): RpcResponse {
     const err = (error: Extract<RpcResponse, { kind: "Error" }>["error"]): RpcResponse => ({ kind: "Error", error });
     const lim = this.limits;
     // Read-only telemetry must not look like key activity, or reading it would
     // itself keep the simulated keyboard out of its idle tiers.
-    if (req.kind !== "GetStatus" && req.kind !== "Ping" && req.kind !== "GetDiagnostics") this.touch();
+    if (req.kind !== "GetStatus" && req.kind !== "Ping" && req.kind !== "GetDiagnostics" && req.kind !== "GetReconnectDiagnostics") {
+      this.touch();
+    }
 
     switch (req.kind) {
       case "Ping":
@@ -358,6 +382,9 @@ export class MockFirmware {
       case "GetDiagnostics":
         if (this.legacyDiagnostics) return err(this.legacyDiagnostics);
         return { kind: "Diagnostics", diagnostics: this.diagnostics() };
+      case "GetReconnectDiagnostics":
+        if (this.legacyReconnect) return err(this.legacyReconnect);
+        return { kind: "ReconnectDiagnostics", reconnect: this.reconnect() };
     }
   }
 

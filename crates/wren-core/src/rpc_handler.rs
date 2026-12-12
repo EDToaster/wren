@@ -99,6 +99,9 @@ pub struct RpcRuntimeState {
     /// Controller-observed snapshot populated by the firmware on a diagnostics request.
     /// `None` denotes a runtime without diagnostics support, not all links disconnected.
     pub diagnostics: Option<wren_protocol::LinkDiagnostics>,
+    /// Reconnect timings populated by the firmware on a reconnect diagnostics
+    /// request; `None` denotes a runtime that does not record them.
+    pub reconnect: Option<wren_protocol::ReconnectDiagnostics>,
 }
 
 impl RpcRuntimeState {
@@ -112,6 +115,7 @@ impl RpcRuntimeState {
             firmware_patch: patch,
             has_rc_clock,
             diagnostics: None,
+            reconnect: None,
             status: LiveStatus {
                 power_state: PowerState::Active,
                 output_mode: OutputMode::Auto,
@@ -168,6 +172,7 @@ impl RpcRuntimeState {
 /// | `GetDeviceInfo` | `DeviceInfo` | `None` |
 /// | `GetStatus` | `Status` | `None` |
 /// | `GetDiagnostics` | `Diagnostics` or `Unsupported` | `None` |
+/// | `GetReconnectDiagnostics` | `ReconnectDiagnostics` or `Unsupported` | `None` |
 /// | `GetLayer` | `Layer` with `key_count` actions | `None` |
 /// | `SetKey` | `Ok` | `None` |
 /// | `GetHoldTapProfile` | `HoldTapProfile` | `None` |
@@ -209,6 +214,9 @@ fn try_handle(
         RpcRequest::GetStatus => RpcResponse::Status(state.status),
         RpcRequest::GetDiagnostics => {
             RpcResponse::Diagnostics(state.diagnostics.ok_or(RpcError::Unsupported)?)
+        }
+        RpcRequest::GetReconnectDiagnostics => {
+            RpcResponse::ReconnectDiagnostics(state.reconnect.ok_or(RpcError::Unsupported)?)
         }
         RpcRequest::GetLayer { layer } => RpcResponse::Layer {
             layer,

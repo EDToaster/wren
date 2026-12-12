@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { BlePhy, HostLinkDiag, LinkDiagnostics, ParamTuneState, PowerPolicy } from "../protocol";
+import type { BlePhy, DirectedOutcome, HostLinkDiag, LinkDiagnostics, ParamTuneState, PowerPolicy, ReconnectDiagnostics } from "../protocol";
 import { estimateFromResidency, formatCurrent, type PowerModelInputs } from "../lib/powerModel";
 import { useDevice } from "../state/device";
 import { Badge, Button, Card, cx } from "./ui";
@@ -46,7 +46,7 @@ export function formatSpan(ms: number): string {
 
 export function LinkDiagnosticsCard({ policy, model }: { policy: PowerPolicy; model: PowerModelInputs }) {
   const { diagnostics, refreshDiagnostics } = useDevice();
-  const { snapshot, supported, capturedAt, busy, error } = diagnostics;
+  const { snapshot, reconnect, supported, capturedAt, busy, error } = diagnostics;
   const [auto, setAuto] = useState(false);
 
   // One snapshot each time the Power tab opens, so the panel is never stale on
@@ -104,7 +104,7 @@ export function LinkDiagnosticsCard({ policy, model }: { policy: PowerPolicy; mo
           </span>
         </div>
       ) : snapshot ? (
-        <Snapshot d={snapshot} policy={policy} model={model} />
+        <Snapshot d={snapshot} reconnect={reconnect} policy={policy} model={model} />
       ) : (
         !error && <div className="empty-hint diag-empty">Reading a snapshot from the keyboard…</div>
       )}
@@ -112,7 +112,7 @@ export function LinkDiagnosticsCard({ policy, model }: { policy: PowerPolicy; mo
   );
 }
 
-function Snapshot({ d, policy, model }: { d: LinkDiagnostics; policy: PowerPolicy; model: PowerModelInputs }) {
+function Snapshot({ d, reconnect, policy, model }: { d: LinkDiagnostics; reconnect: ReconnectDiagnostics | null; policy: PowerPolicy; model: PowerModelInputs }) {
   return (
     <div className="diag">
       <section className="diag-section">
@@ -142,6 +142,7 @@ function Snapshot({ d, policy, model }: { d: LinkDiagnostics; policy: PowerPolic
         <SplitLink d={d} />
         <Throughput d={d} />
         <Residency d={d} policy={policy} model={model} />
+        {reconnect && <Reconnect r={reconnect} />}
       </div>
     </div>
   );
@@ -256,6 +257,34 @@ function Throughput({ d }: { d: LinkDiagnostics }) {
         <span className="stat-sub">
           {perBatch === null ? "No split traffic yet." : `${Math.round(saved * 100)}% fewer radio packets than one per key edge.`}
         </span>
+      </div>
+    </section>
+  );
+}
+
+const DIRECTED: Record<DirectedOutcome, { label: string; tone?: "good" | "warn"; title: string }> = {
+  NotAttempted: { label: "Not attempted", title: "No directed advertisement this boot: no wake or profile switch, an open profile, or a host whose address cannot be targeted." },
+  Connected: { label: "Connected", tone: "good", title: "The host answered the directed advertisement." },
+  TimedOut: { label: "Timed out", tone: "warn", title: "The host did not answer within 1.28 s; undirected advertising took over." },
+  Refused: { label: "Refused", tone: "warn", title: "The controller rejected directed advertising; undirected advertising took over." },
+  Cancelled: { label: "Cancelled", title: "A profile switch, sleep or USB handover ended the directed advertisement early." },
+};
+
+/** Milliseconds since the firmware clock started; 0 means the milestone has not happened this boot. */
+const since = (ms: number) => (ms === 0 ? "—" : formatSpan(ms));
+
+function Reconnect({ r }: { r: ReconnectDiagnostics }) {
+  const directed = DIRECTED[r.directed];
+  const path = r.path === "None" ? "—" : r.path === "Directed" ? "Directed" : "Undirected";
+  return (
+    <section className="subcard diag-panel">
+      <SectionHead title="Reconnect" note={r.woke_from_off ? "Woke from deep sleep" : "Cold boot or reset"} />
+      <div className="stat-grid">
+        <Stat label="Advertising" value={since(r.adv_start_ms)} sub={r.burst ? "20 ms wake burst" : "after boot"} title="First host advertisement, measured from boot" />
+        <Stat label="Host connected" value={since(r.connect_ms)} sub={r.path === "None" ? undefined : `slot ${r.slot}`} title="First host link of this boot" />
+        <Stat label="Encrypted" value={since(r.trusted_ms)} tone={r.trusted_ms > 0 ? "good" : undefined} sub="keys reach the host" title="First host link that passed the bond and encryption checks" />
+        <Stat label="Path" value={path} title="Whether the first host link came from directed or undirected advertising" />
+        <Stat label="Directed" value={directed.label} tone={directed.tone} title={directed.title} />
       </div>
     </section>
   );

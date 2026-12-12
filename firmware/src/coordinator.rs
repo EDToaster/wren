@@ -197,8 +197,9 @@ impl Central<'_> {
     fn select_host(&mut self, slot: u8, t: u64) -> bool {
         let policy = &self.config.power_policy;
         self.manual_disconnect[usize::from(slot)] = false;
+        // Selecting a profile asks for its host now: burst, as after a wake.
         if slot == self.rpc.status.active_bt_profile {
-            return apply(self.power.rearm_advertising(t, policy), self.links);
+            return apply(self.power.burst_advertising(t, policy), self.links);
         }
         self.rpc.status.active_bt_profile = slot;
         BLE_HID.clear();
@@ -214,7 +215,7 @@ impl Central<'_> {
         let cmds = if ble {
             self.power.set_adv_suppressed(false, t, policy)
         } else {
-            self.power.rearm_advertising(t, policy)
+            self.power.burst_advertising(t, policy)
         };
         if apply(cmds, self.links) {
             return true;
@@ -419,6 +420,10 @@ impl Central<'_> {
                     // power manager.
                     self.rpc.diagnostics = Some(self.diagnostics(now()));
                 }
+                if matches!(req, RpcRequest::GetReconnectDiagnostics) && !cfg!(feature = "dongle") {
+                    // The dongle has no host radio, so it answers Unsupported.
+                    self.rpc.reconnect = Some(diag::reconnect_snapshot());
+                }
                 wren_core::handle_rpc_request(req, self.config, &mut self.rpc)
             }
             Err(err) => (RpcResponse::Error(err), RpcSideEffect::None),
@@ -497,7 +502,14 @@ pub async fn central(
     if cfg!(feature = "dongle") {
         c.power.set_output_mode(wren_protocol::OutputMode::Usb);
     }
-    apply(c.power.start(t, &c.config.power_policy), c.links);
+    // A key woke the keyboard from System OFF: someone is waiting, and the
+    // host it was last used with is likely awake and looking for it.
+    let boot = if crate::panic::woke_from_off() {
+        c.power.burst_advertising(t, &c.config.power_policy)
+    } else {
+        c.power.start(t, &c.config.power_policy)
+    };
+    apply(boot, c.links);
     loop {
         let t = now();
         if EVENTS.is_empty() && apply(c.power.tick(t, &c.config.power_policy), c.links) {
@@ -631,6 +643,11 @@ pub async fn peripheral() {
     let mut burst_presses = 0u8;
     let mut overflowed = false;
     let mut confirm_at: Option<u64> = None;
+    // A key woke this half: the central is on its slow scan if it has been
+    // up a while, and a short burst lands in its scan window sooner.
+    if crate::panic::woke_from_off() {
+        let _ = apply(p.burst_advertising(now(), &policy), [false; 2]);
+    }
     loop {
         if apply(p.tick(now(), &policy), [false; 2]) {
             break;

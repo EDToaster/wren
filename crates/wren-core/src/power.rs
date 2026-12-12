@@ -49,6 +49,14 @@
 //! advertising from `Fast`. A missing split peer gets only a short low-duty
 //! scan after a cooldown, so typing cannot sustain the high-duty scan.
 //!
+//! [`PowerManager::burst_advertising`] puts a [`Burst`](AdvMode::Burst) of
+//! [`ADV_BURST_WINDOW_MS`] in front of `Fast`, for the moments a known peer
+//! is most likely listening and someone is waiting: a boot that woke from
+//! System OFF, and a host profile that was just selected. Only that call
+//! starts a burst. Activity during one neither extends nor repeats it, and
+//! activity later, a lost link and the end of a suppression re-arm `Fast`
+//! as before, so typing cannot keep the radio at the burst interval.
+//!
 //! - The central scans while the split link is down, and advertises while
 //!   no BLE host is connected.
 //! - The peripheral advertises while the split link is down. It never scans
@@ -68,6 +76,7 @@
 //! - [`PowerManager::rearm_advertising`] lifts the suppression and starts a
 //!   fresh `Fast` window, for a profile that was just selected
 //!   ([`SystemEvent::BtSelect`](crate::SystemEvent::BtSelect)).
+//!   [`PowerManager::burst_advertising`] does the same with a burst first.
 //!
 //! Suppression only concerns the central's host advertising. It does not
 //! affect scanning for the peripheral, nor the peripheral's advertising.
@@ -163,6 +172,12 @@ pub const SCAN_REARM_COOLDOWN_MS: u64 = 300_000;
 /// Length of a low-duty probe for an absent split peer.
 pub const SCAN_PROBE_WINDOW_MS: u64 = 30_000;
 
+/// How long advertising stays [`AdvMode::Burst`] before it drops to
+/// [`AdvMode::Fast`], in milliseconds. Apple's accessory guidelines suggest
+/// a 20 ms interval for the first 30 s; a few seconds cover a host that is
+/// awake and looking, and cost about 250 advertising events.
+pub const ADV_BURST_WINDOW_MS: u64 = 5_000;
+
 /// How long advertising stays [`AdvMode::Fast`] before it drops to
 /// [`AdvMode::Slow`], in milliseconds.
 pub const ADV_FAST_WINDOW_MS: u64 = 30_000;
@@ -216,6 +231,10 @@ impl ScanMode {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum AdvMode {
+    /// Advertise every [`AdvMode::BURST_INTERVAL_MS`], for a known peer
+    /// that is expected to be listening; see
+    /// [`PowerManager::burst_advertising`].
+    Burst,
     /// Advertise every [`AdvMode::FAST_INTERVAL_MS`].
     Fast,
     /// Advertise every [`AdvMode::SLOW_INTERVAL_MS`].
@@ -226,6 +245,10 @@ pub enum AdvMode {
 }
 
 impl AdvMode {
+    /// Suggested advertising interval in [`AdvMode::Burst`], in
+    /// milliseconds.
+    pub const BURST_INTERVAL_MS: u16 = 20;
+
     /// Suggested advertising interval in [`AdvMode::Fast`], in milliseconds.
     pub const FAST_INTERVAL_MS: u16 = 100;
 
@@ -236,6 +259,7 @@ impl AdvMode {
     /// stopped.
     pub const fn interval_ms(self) -> Option<u16> {
         match self {
+            Self::Burst => Some(Self::BURST_INTERVAL_MS),
             Self::Fast => Some(Self::FAST_INTERVAL_MS),
             Self::Slow => Some(Self::SLOW_INTERVAL_MS),
             Self::Stopped => None,
@@ -314,6 +338,8 @@ pub enum PowerRole {
 /// Stage of a scan or advertising backoff.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
+    /// Advertising only.
+    Burst,
     Fast,
     Slow,
     Probe,
@@ -323,7 +349,7 @@ enum Stage {
 impl From<Stage> for ScanMode {
     fn from(stage: Stage) -> Self {
         match stage {
-            Stage::Fast => Self::Fast,
+            Stage::Burst | Stage::Fast => Self::Fast,
             Stage::Slow | Stage::Probe => Self::Slow,
             Stage::Stopped => Self::Stopped,
         }
@@ -333,6 +359,7 @@ impl From<Stage> for ScanMode {
 impl From<Stage> for AdvMode {
     fn from(stage: Stage) -> Self {
         match stage {
+            Stage::Burst => Self::Burst,
             Stage::Fast => Self::Fast,
             Stage::Slow | Stage::Probe => Self::Slow,
             Stage::Stopped => Self::Stopped,
@@ -343,22 +370,25 @@ impl From<Stage> for AdvMode {
 /// How long a backoff stays in each stage.
 #[derive(Clone, Copy)]
 struct Windows {
+    burst_ms: u64,
     fast_ms: u64,
     slow_ms: u64,
 }
 
 const SCAN_WINDOWS: Windows = Windows {
+    burst_ms: 0,
     fast_ms: SCAN_FAST_WINDOW_MS,
     slow_ms: SCAN_SLOW_WINDOW_MS,
 };
 
 const ADV_WINDOWS: Windows = Windows {
+    burst_ms: ADV_BURST_WINDOW_MS,
     fast_ms: ADV_FAST_WINDOW_MS,
     slow_ms: ADV_SLOW_WINDOW_MS,
 };
 
 /// Bounded backoff for scanning or advertising: `Fast`, then `Slow`, then
-/// `Stopped`.
+/// `Stopped`, after an optional `Burst` (advertising only).
 #[derive(Clone, Copy, Debug)]
 struct Backoff {
     stage: Stage,
@@ -393,10 +423,16 @@ impl Backoff {
         self.since_ms = now_ms;
     }
 
-    /// Starts over from `Fast` unless already there, so repeated activity
-    /// does not keep extending the `Fast` window.
+    /// Starts over from `Burst`, which only ever ends in `Fast`.
+    fn burst(&mut self, now_ms: u64) {
+        self.stage = Stage::Burst;
+        self.since_ms = now_ms;
+    }
+
+    /// Starts over from `Fast` unless already there or still in `Burst`, so
+    /// repeated activity extends neither window.
     fn rearm(&mut self, now_ms: u64) {
-        if self.stage != Stage::Fast {
+        if !matches!(self.stage, Stage::Burst | Stage::Fast) {
             self.arm(now_ms);
         }
     }
@@ -408,6 +444,7 @@ impl Backoff {
     /// When the current stage ends.
     fn deadline_ms(&self, windows: Windows) -> Option<u64> {
         let window_ms = match self.stage {
+            Stage::Burst => windows.burst_ms,
             Stage::Fast => windows.fast_ms,
             Stage::Slow => windows.slow_ms,
             Stage::Probe => SCAN_PROBE_WINDOW_MS,
@@ -422,6 +459,7 @@ impl Backoff {
             && deadline_ms <= now_ms
         {
             self.stage = match self.stage {
+                Stage::Burst => Stage::Fast,
                 Stage::Fast => Stage::Slow,
                 Stage::Slow | Stage::Probe | Stage::Stopped => Stage::Stopped,
             };
@@ -679,6 +717,34 @@ impl PowerManager {
         }
         if self.role == PowerRole::Central && self.is_awake() && !self.ble_connected {
             self.adv.arm(now_ms);
+        }
+        self.step(now_ms, policy, &mut out);
+        out
+    }
+
+    /// Starts advertising over with an [`AdvMode::Burst`] of
+    /// [`ADV_BURST_WINDOW_MS`], then the usual `Fast`, `Slow` and `Stopped`
+    /// backoff. Like [`PowerManager::rearm_advertising`] it lifts the
+    /// [suppression](PowerManager::set_adv_suppressed) first.
+    ///
+    /// Call it once at boot when the boot woke from System OFF, and on a
+    /// multi-host central in place of `rearm_advertising` when a profile was
+    /// selected ([`SystemEvent::BtSelect`](crate::SystemEvent::BtSelect)).
+    /// Each is one deliberate event, and the burst is bounded, so nothing
+    /// can hold the radio at the burst interval. Nothing else starts a
+    /// burst: activity during one leaves its end where it was.
+    ///
+    /// Acts on the central while no BLE host is connected, and on the
+    /// peripheral while the split link is down. Whether the burst is worth
+    /// its airtime for the peer at hand (a bonded one) is the firmware's
+    /// call: it may advertise `Burst` at the `Fast` interval.
+    pub fn burst_advertising(&mut self, now_ms: u64, policy: &PowerPolicy) -> PowerCommands {
+        let mut out = PowerCommands::new();
+        if self.phase != Phase::Off {
+            self.adv_suppressed = false;
+        }
+        if self.is_awake() && self.adv_wanted() {
+            self.adv.burst(now_ms);
         }
         self.step(now_ms, policy, &mut out);
         out

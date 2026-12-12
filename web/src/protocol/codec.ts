@@ -8,11 +8,13 @@ import {
   ACTION_VARIANTS,
   BLE_PHYS,
   DIAG_HOST_SLOTS,
+  DIRECTED_OUTCOMES,
   HOLD_TAP_FLAVORS,
   MAX_SPLIT_BATCH_EDGES,
   OUTPUT_MODES,
   PARAM_TUNE_STATES,
   POWER_STATES,
+  RECONNECT_PATHS,
   RPC_ERRORS,
   RPC_REQUEST_VARIANTS,
   RPC_RESPONSE_VARIANTS,
@@ -26,6 +28,7 @@ import {
   type LinkDiagnostics,
   type LiveStatus,
   type PowerPolicy,
+  type ReconnectDiagnostics,
   type RpcRequest,
   type RpcResponse,
   type SplitCentralCommand,
@@ -389,6 +392,32 @@ export function readLinkDiagnostics(r: R): LinkDiagnostics {
   };
 }
 
+// ---- ReconnectDiagnostics --------------------------------------------------
+
+export function writeReconnectDiagnostics(w: W, d: ReconnectDiagnostics): void {
+  w.bool(d.woke_from_off);
+  w.bool(d.burst);
+  writeUnitEnum(w, DIRECTED_OUTCOMES, d.directed, "DirectedOutcome");
+  w.u32(d.adv_start_ms);
+  w.u32(d.connect_ms);
+  w.u32(d.trusted_ms);
+  writeUnitEnum(w, RECONNECT_PATHS, d.path, "ReconnectPath");
+  w.u8(d.slot);
+}
+
+export function readReconnectDiagnostics(r: R): ReconnectDiagnostics {
+  return {
+    woke_from_off: r.bool(),
+    burst: r.bool(),
+    directed: readUnitEnum(r, DIRECTED_OUTCOMES, "DirectedOutcome"),
+    adv_start_ms: r.u32(),
+    connect_ms: r.u32(),
+    trusted_ms: r.u32(),
+    path: readUnitEnum(r, RECONNECT_PATHS, "ReconnectPath"),
+    slot: r.u8(),
+  };
+}
+
 // ---- RpcRequest ------------------------------------------------------------
 
 export function writeRpcRequest(w: W, req: RpcRequest): void {
@@ -404,6 +433,7 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
     case "ResetDefaults":
     case "EnterBootloader":
     case "GetDiagnostics":
+    case "GetReconnectDiagnostics":
       return;
     case "GetLayer":
       w.u8(req.layer);
@@ -446,6 +476,7 @@ export function readRpcRequest(r: R): RpcRequest {
     case "ResetDefaults":
     case "EnterBootloader":
     case "GetDiagnostics":
+    case "GetReconnectDiagnostics":
       return { kind };
     case "GetLayer":
       return { kind, layer: r.u8() };
@@ -503,6 +534,9 @@ export function writeRpcResponse(w: W, res: RpcResponse): void {
     case "Diagnostics":
       writeLinkDiagnostics(w, res.diagnostics);
       return;
+    case "ReconnectDiagnostics":
+      writeReconnectDiagnostics(w, res.reconnect);
+      return;
     default:
       unreachable(res);
   }
@@ -531,6 +565,8 @@ export function readRpcResponse(r: R): RpcResponse {
       return { kind, error: readUnitEnum(r, RPC_ERRORS, "RpcError") };
     case "Diagnostics":
       return { kind, diagnostics: readLinkDiagnostics(r) };
+    case "ReconnectDiagnostics":
+      return { kind, reconnect: readReconnectDiagnostics(r) };
     default:
       return unreachable(kind);
   }
@@ -665,6 +701,8 @@ export const encodeLiveStatus = (v: LiveStatus) => encodeWith(writeLiveStatus, v
 export const decodeLiveStatus = (b: Uint8Array) => decodeWith(readLiveStatus, b);
 export const encodeLinkDiagnostics = (v: LinkDiagnostics) => encodeWith(writeLinkDiagnostics, v);
 export const decodeLinkDiagnostics = (b: Uint8Array) => decodeWith(readLinkDiagnostics, b);
+export const encodeReconnectDiagnostics = (v: ReconnectDiagnostics) => encodeWith(writeReconnectDiagnostics, v);
+export const decodeReconnectDiagnostics = (b: Uint8Array) => decodeWith(readReconnectDiagnostics, b);
 export const encodeRpcRequest = (v: RpcRequest) => encodeWith(writeRpcRequest, v);
 export const decodeRpcRequest = (b: Uint8Array) => decodeWith(readRpcRequest, b);
 export const encodeRpcResponse = (v: RpcResponse) => encodeWith(writeRpcResponse, v);

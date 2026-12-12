@@ -51,6 +51,10 @@ export function describeResponse(res: RpcResponse): string {
       const hosts = d.hosts.filter((h) => h.connected).length;
       return `Diagnostics ${hosts} host${hosts === 1 ? "" : "s"} · split ${d.split.connected ? `×${d.split.subrate_factor}` : "down"}`;
     }
+    case "ReconnectDiagnostics": {
+      const d = res.reconnect;
+      return `ReconnectDiagnostics ${d.path} · trusted ${d.trusted_ms ? `${d.trusted_ms} ms` : "pending"}`;
+    }
     default:
       return res.kind;
   }
