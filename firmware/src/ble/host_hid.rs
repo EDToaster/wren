@@ -730,8 +730,7 @@ struct Hosts<'a> {
     typing: Cell<bool>,
     /// Something the advertiser decides on has changed.
     adv_wake: Wake,
-    /// The profile owed one directed advertisement: set by a wake burst and
-    /// a profile switch, taken by the attempt or by the end of the burst.
+    /// Profile owed one directed attempt, cleared on use or at burst end.
     directed_for: Cell<Option<u8>>,
     /// Number of the latest link. Never 0 once there was one.
     links: Cell<u32>,
@@ -1094,7 +1093,16 @@ async fn advertiser<'a>(ctx: &Ctx<'a, '_, '_>, mut adv: StateRx<AdvMode>) {
     let hosts = ctx.hosts;
     let mut radio = ctx.stack.peripheral();
     let mut mode = adv.get().await;
-    note_mode(hosts, None, mode);
+    // Start the 20 ms undirected burst immediately on System OFF wake.
+    // Later mode changes and explicit profile selections still use note_mode.
+    if wren_core::reconnect::direct_first_burst(
+        crate::panic::woke_from_off(),
+        cfg!(feature = "fast-reconnect"),
+    ) {
+        note_mode(hosts, None, mode);
+    } else {
+        hosts.directed_for.set(None);
+    }
     loop {
         let Some(current) = plan(hosts, mode) else {
             if let Either::First(next) = select(adv.changed(), hosts.adv_wake.wait()).await {
@@ -1452,7 +1460,7 @@ async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut s
 }
 
 /// Records whether the trusted host of `index` connected from `peer`, a
-/// private address, for the directed advertising after the next wake. The
+/// private address, for the next directed advertising attempt. The
 /// store is only written when that changes.
 async fn remember_privacy(ctx: &Ctx<'_, '_, '_>, index: u8, peer: Address) {
     let private =
@@ -1467,6 +1475,22 @@ async fn remember_privacy(ctx: &Ctx<'_, '_, '_>, index: u8, peer: Address) {
             .save_host_private(index, private)
             .await;
     }
+}
+
+/// Local controller override only. Do not renegotiate the host's parameters.
+async fn force_listening(stack: &BleStack<'_>, conn: &Conn<'_>, enabled: bool) -> bool {
+    use nrf_sdc::vendor::{NordicPeripheralLatencyModeSet, NordicPeripheralLatencyModeSetParams};
+    conn.is_connected()
+        && stack
+            .command(NordicPeripheralLatencyModeSet::new(
+                NordicPeripheralLatencyModeSetParams {
+                    handle: conn.handle(),
+                    // Nordic mode 1 disables latency; mode 0 restores it.
+                    mode: u8::from(enabled),
+                },
+            ))
+            .await
+            .is_ok()
 }
 
 /// Serves one host until its link goes away or is dropped on command.
@@ -1495,6 +1519,23 @@ async fn serve<'a>(
     let handle = conn.handle().raw();
     let Ok(gatt) = conn.with_attribute_server(&server.server) else {
         return End::Dropped { usable: false };
+    };
+    let window = wren_core::reconnect::listen_window_ms(
+        !pairing,
+        slot.active.get(),
+        cfg!(feature = "fast-reconnect"),
+    );
+    let restore_at = if let Some(ms) = window {
+        let listening = force_listening(stack, gatt.raw(), true).await;
+        if gatt.raw().is_bonded_peer()
+            && matches!(gatt.raw().security_level(), Ok(SecurityLevel::NoEncryption))
+        {
+            // A busy security manager leaves the host-initiated path intact.
+            let _ = gatt.raw().request_security();
+        }
+        listening.then(|| Instant::now() + Duration::from_millis(ms))
+    } else {
+        None
     };
     link_diag(stack, &gatt, index).await;
     // Everything from the Battery Service on is for the bonded host only.
@@ -1967,7 +2008,27 @@ async fn serve<'a>(
         }
     };
 
-    let ended = select4(events, select(session, responses), tx_power, stop).await;
+    // Neither a slow handshake nor incoming reports may extend the window.
+    // Disconnect clears the override. If restoring it fails twice, end the
+    // session via the usual close path rather than drain the battery.
+    let restore = async {
+        if let Some(deadline) = restore_at {
+            Timer::at(deadline).await;
+            if !force_listening(stack, gatt.raw(), false).await
+                && !force_listening(stack, gatt.raw(), false).await
+            {
+                return;
+            }
+        }
+        pending::<()>().await;
+    };
+    let ended = select4(
+        events,
+        select(session, responses),
+        select(restore, tx_power),
+        stop,
+    )
+    .await;
     hosts.rpc.retire(usize::from(index));
     if reboot.get() {
         enter_bootloader();

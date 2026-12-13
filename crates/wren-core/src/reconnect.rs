@@ -1,4 +1,4 @@
-//! Whether a bonded BLE host is worth a directed advertisement.
+//! Advertising and initial listening policy for bonded BLE hosts.
 //!
 //! High-duty directed advertising (up to 1.28 s, by spec) only reaches a
 //! host whose controller accepts the advertisement's target address, and it
@@ -49,6 +49,24 @@ pub fn direct_to(kind: u8, addr: [u8; 6], has_irk: bool, last_link_private: Opti
         _ => false,
     };
     identity && (!has_irk || last_link_private == Some(true))
+}
+
+/// Skip only the initial directed prefix on System OFF wake. Later profile
+/// selections still use the usual directed advertising eligibility checks.
+pub fn direct_first_burst(woke_from_off: bool, fast_reconnect: bool) -> bool {
+    !(woke_from_off && fast_reconnect)
+}
+
+/// One local listening window per accepted link. Never override pairing.
+/// An active host gets longer to finish encryption and set up HID.
+pub fn listen_window_ms(bonded: bool, active: bool, fast_reconnect: bool) -> Option<u64> {
+    if !fast_reconnect || !bonded {
+        None
+    } else if active {
+        Some(3000)
+    } else {
+        Some(600)
+    }
 }
 
 #[cfg(test)]

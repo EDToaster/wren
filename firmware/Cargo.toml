@@ -5,7 +5,9 @@ edition = "2024"
 publish = false
 
 [features]
-default = []
+default = ["fast-reconnect"]
+# Standard BLE HID; --no-default-features restores directed-first wake.
+fast-reconnect = []
 rc-clock = []
 dongle = []
 left-satellite = []
