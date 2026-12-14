@@ -1,6 +1,28 @@
-# Wren web configurator
+# Wren configurator
 
-Vite + React + TypeScript configurator for the Wren firmware on a 42-key Corne. It talks to the keyboard over WebHID (wired USB or a paired Bluetooth keyboard) or Web Bluetooth (direct BLE GATT). It also has a Demo Mode that runs a simulated keyboard through the real protocol code.
+Vite + React + TypeScript configurator for the Wren firmware on a 42-key Corne. The desktop app uses native HID and Bluetooth. The web app uses WebHID and Web Bluetooth. Both share the same editor, protocol, wire inspector and offline demo keyboard.
+
+## Desktop
+
+From `web/`, install Node 22+, Rust stable and the [Tauri system prerequisites](https://v2.tauri.app/start/prerequisites/). On Linux you also need the libudev and D-Bus development packages (Ubuntu: `libudev-dev libdbus-1-dev`) and BlueZ for Bluetooth.
+
+```sh
+npm ci
+npm run desktop:dev       # local development with hot reload
+npm run desktop:build     # src-tauri/target/release/wren-configurator[.exe]
+npm run desktop:bundle    # native bundles in src-tauri/target/release/bundle/
+```
+
+The release app embeds the UI and fonts. No browser, local server, custom driver or firmware change is required. Choose **USB / Bluetooth** for the left half over USB or paired Bluetooth HID. Choose **Direct BLE** to scan for the Wren Config service, including on a connected keyboard visible to BlueZ. A single match opens immediately; with multiple matches, select one or cancel.
+
+- HID requires access to Wren’s vendor collection (`1209:5752`, usage `ff60:61`). Only 64-byte configuration packets are passed to the editor, never keyboard or media reports. On Linux, if hidraw access is restricted, use Direct BLE rather than running the app as root.
+- Allow Bluetooth access when prompted. On macOS use the bundled app so the Bluetooth usage description is available; paired HID may also require Input Monitoring. Windows requires WebView2.
+- Disconnect releases the HID handle or unsubscribes from configuration notifications; it does not unpair or disconnect the system keyboard. Loss of the link is detected on the next RPC, including the normal status poll.
+- CI builds unsigned Linux, macOS and Windows artifacts. After extracting the Linux artifact, run `chmod +x wren-configurator` if necessary.
+
+The standalone Cargo workspace in `src-tauri/` depends on `wren-protocol` without adding desktop dependencies to firmware. Run `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings` there. With exactly one Wren already connected, `cargo test connected_ble_read_only -- --ignored` checks discovery, device info, live status and subscription cleanup without changing settings.
+
+## Browser
 
 ```sh
 npm ci
@@ -11,7 +33,7 @@ npm run dev     # http://localhost:5173
 
 WebHID and Web Bluetooth require Chrome or Edge on a secure origin (https or localhost).
 
-## Connecting
+### Browser connections
 
 | Option | Transport | Use it for |
 | --- | --- | --- |

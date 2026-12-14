@@ -9,6 +9,9 @@
   },
   "scripts": {
     "dev": "vite",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build --no-bundle",
+    "desktop:bundle": "tauri build",
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",
     "test": "vitest run",
@@ -16,10 +19,15 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@fontsource-variable/fraunces": "^5.3.2",
+    "@fontsource-variable/ibm-plex-sans": "^5.3.1",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@tauri-apps/api": "^2.13.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@types/w3c-web-hid": "^1.0.7",

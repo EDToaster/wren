@@ -1,6 +1,6 @@
 # Wren
 
-Battery-first split wireless keyboard firmware written in Rust on [Embassy](https://embassy.dev/), with on-the-fly dynamic keymap, behavior, and power-policy configuration over WebHID and WebBluetooth.
+Battery-first split wireless keyboard firmware written in Rust on [Embassy](https://embassy.dev/), with on-the-fly dynamic keymap, behavior, and power-policy configuration via the [desktop or web configurator](web/README.md).
 
 ## Goals
 
@@ -19,7 +19,7 @@ Battery-first split wireless keyboard firmware written in Rust on [Embassy](http
 - `crates/wren-protocol`: `no_std` shared wire schema (HID keycodes, actions, hold-tap profiles, combos, power policy, split PDUs, RPC requests/responses, chunked transport framing, BLE UUIDs).
 - `crates/wren-core`: `no_std` hardware-independent keyboard engine (mutable dynamic config, bilateral hold-tap & combo resolver, eager-press/deferred-release debouncer, tiered power state machine, default Corne keymap).
 - `firmware`: Embassy nRF52840 firmware (`corne_left` central and `corne_right` peripheral binaries, XTAL and `rc-clock` variants, optional `dongle` mode).
-- `web`: Vite + React + TypeScript WebHID / WebBluetooth configurator (with built-in mock transport for offline testing).
+- `web`: [React configurator](web/README.md) for Tauri desktop (native HID and BLE), browsers (WebHID / Web Bluetooth) and offline demo mode.
 - `tools/elf2uf2.py`: Zero-dependency ELF-to-UF2 converter with flash partition bounds checking.
 - [`tools/wren-sim`](tools/wren-sim/README.md): Deterministic host-only BLE latency and 24-hour battery model, with source data, trace assumptions and limitations.
 - `docs/architecture.md` and `docs/protocol.md`: System architecture and byte-level wire specification.

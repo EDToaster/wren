@@ -88,3 +88,47 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+
+  desktop-configurator:
+    name: Desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web/src-tauri -> target
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libudev-dev libdbus-1-dev libxdo-dev
+      - run: npm ci
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - if: runner.os != 'macOS'
+        run: npm run desktop:build -- --ci
+      - if: runner.os == 'macOS'
+        run: |
+          npm run desktop:bundle -- --ci --bundles app
+          ditto -c -k --keepParent "src-tauri/target/release/bundle/macos/Wren Configurator.app" Wren-macOS.zip
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --release --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wren-configurator-${{ matrix.os }}
+          if-no-files-found: error
+          path: ${{ runner.os == 'macOS' && 'web/Wren-macOS.zip' || runner.os == 'Windows' && 'web/src-tauri/target/release/wren-configurator.exe' || 'web/src-tauri/target/release/wren-configurator' }}

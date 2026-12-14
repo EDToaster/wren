@@ -26,6 +26,13 @@ import {
   type WrenTransport,
 } from "../transport";
 
+import { desktop, NativeTransport, type NativeChoice, type PickDevice } from "../transport/native";
+
+interface Picker {
+  choices: NativeChoice[];
+  select: (device: NativeChoice | null) => void;
+}
+
 export type Phase = "idle" | "connecting" | "loading" | "ready";
 
 export interface Toast {
@@ -72,6 +79,7 @@ export interface DeviceState {
   busy: boolean;
   layerNames: string[];
   profileNames: string[];
+  picker: Picker | null;
   connect(kind: TransportKind): Promise<void>;
   disconnect(): Promise<void>;
   setKey(layer: number, index: number, action: Action): Promise<boolean>;
@@ -104,7 +112,8 @@ export function useDevice(): DeviceState {
 
 const STATUS_POLL_MS = 1_500;
 
-function makeTransport(kind: TransportKind): WrenTransport {
+function makeTransport(kind: TransportKind, pick: PickDevice): WrenTransport {
+  if (desktop && kind !== "mock") return new NativeTransport(kind, pick);
   switch (kind) {
     case "hid":
       return new WebHidTransport();
@@ -153,6 +162,7 @@ async function loadConfig(client: WrenClient, onProgress: (p: number) => void): 
 }
 
 export function DeviceProvider({ children }: { children: ReactNode }) {
+  const [picker, setPicker] = useState<Picker | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [progress, setProgress] = useState(0);
   const [connection, setConnection] = useState<ConnectionInfo | null>(null);
@@ -227,7 +237,9 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
       if (clientRef.current) await clientRef.current.transport.disconnect().catch(() => undefined);
       reset();
       setConnectError(null);
-      const transport = makeTransport(kind);
+      const transport = makeTransport(kind, (choices) => new Promise((resolve) => {
+        setPicker({ choices, select: (device) => { setPicker(null); resolve(device); } });
+      }));
       setPhase("connecting");
       try {
         const info = await transport.connect();
@@ -397,6 +409,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
   const value: DeviceState = {
     phase,
     progress,
+    picker,
     connection,
     connectError,
     config,

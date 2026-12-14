@@ -1,3 +1,4 @@
+import { desktop } from "../transport/native";
 import { isWebBluetoothSupported, isWebHidSupported } from "../transport";
 import { useDevice } from "../state/device";
 import { Keyboard } from "./Keyboard";
@@ -9,10 +10,27 @@ import { defaultCorneLayers } from "../protocol";
 const PREVIEW = defaultCorneLayers()[0]!;
 
 export function Welcome() {
-  const { connect, phase, progress, connection, connectError, dismissConnectError } = useDevice();
+  const { connect, picker, phase, progress, connection, connectError, dismissConnectError } = useDevice();
   const secure = typeof window === "undefined" || window.isSecureContext;
-  const hid = isWebHidSupported() && secure;
-  const ble = isWebBluetoothSupported() && secure;
+  const hid = desktop || (isWebHidSupported() && secure);
+  const ble = desktop || (isWebBluetoothSupported() && secure);
+
+  if (picker) {
+    return (
+      <div className="welcome">
+        <div className="loading-card">
+          <h2>Choose a Wren keyboard</h2>
+          {picker.choices.map((device) => (
+            <Button key={device.id} className="device-choice" onClick={() => picker.select(device)}>
+              <span>{device.name} · {{ usb: "USB", bluetooth: "Bluetooth HID", gatt: "Direct BLE" }[device.link]}</span>
+              <span className="muted small">{device.detail}</span>
+            </Button>
+          ))}
+          <Button variant="ghost" onClick={() => picker.select(null)}>Cancel</Button>
+        </div>
+      </div>
+    );
+  }
 
   if (phase === "connecting" || phase === "loading") {
     return (
@@ -37,7 +55,7 @@ export function Welcome() {
         <img className="hero-logo" src={wrenLogo} alt="Wren" width={252} height={128} draggable={false} />
         <h1>Configure your Wren keyboard</h1>
         <p className="muted">
-          Remap keys, tune bilateral hold-tap and combos, and shape the radio power policy of your wireless Corne — live, from the browser, no
+          Remap keys, tune bilateral hold-tap and combos, and shape the radio power policy of your wireless Corne — live, {desktop ? "" : "from the browser, "}no
           reflashing.
         </p>
       </div>
@@ -48,7 +66,9 @@ export function Welcome() {
       <div className="connect-grid">
         <ConnectCard
           title="USB / Bluetooth"
-          body="Plug in the left (central) half, or pick a Wren that is already paired over Bluetooth. Both connect through WebHID on macOS, Windows and Linux."
+          body={desktop
+            ? "Connect the left half by USB or use a paired Wren keyboard through the system’s HID interface."
+            : "Plug in the left (central) half, or pick a Wren that is already paired over Bluetooth. Both connect through WebHID on macOS, Windows and Linux."}
           supported={hid}
           unsupported={!secure ? "Requires HTTPS or localhost." : "WebHID needs Chrome, Edge or Opera on desktop."}
           action={() => void connect("hid")}
@@ -57,7 +77,9 @@ export function Welcome() {
         />
         <ConnectCard
           title="Direct BLE (GATT)"
-          body="For Android, or a keyboard that isn't paired with this computer. On macOS, pair in System Settings and use USB / Bluetooth instead."
+          body={desktop
+            ? "Find Wren’s Bluetooth configuration service directly. Use this if your paired keyboard doesn’t appear under USB / Bluetooth."
+            : "For Android, or a keyboard that isn't paired with this computer. On macOS, pair in System Settings and use USB / Bluetooth instead."}
           supported={ble}
           unsupported={!secure ? "Requires HTTPS or localhost." : "Web Bluetooth needs Chrome or Edge (desktop or Android)."}
           action={() => void connect("ble")}
@@ -74,7 +96,8 @@ export function Welcome() {
         />
       </div>
       <p className="connect-hint muted small">
-        Paired keyboard missing from the picker? Update its firmware, then forget Wren in Bluetooth settings and pair it again.
+        {desktop ? "Only the left half stores your keymap. Connect it to read or change your settings." :
+          "Paired keyboard missing from the picker? Update its firmware, then forget Wren in Bluetooth settings and pair it again."}
       </p>
     </div>
   );

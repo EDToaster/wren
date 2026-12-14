@@ -1,3 +1,4 @@
+import { desktop } from "../transport/native";
 import { BATTERY_UNKNOWN, SPLIT_BASE_INTERVAL_MS, type LiveStatus, type OutputMode, type PowerState } from "../protocol";
 import { connectionLabel, isWebBluetoothSupported, isWebHidSupported } from "../transport";
 import { useDevice } from "../state/device";
@@ -63,8 +64,8 @@ function StatusBadges({ status }: { status: LiveStatus }) {
 
 export function TopBar() {
   const { phase, connection, status, connect, disconnect, save, resetDefaults, busy, enterBootloader, refresh } = useDevice();
-  const hid = isWebHidSupported();
-  const ble = isWebBluetoothSupported();
+  const hid = desktop || isWebHidSupported();
+  const ble = desktop || isWebBluetoothSupported();
   const ready = phase === "ready";
   const dirty = !!status?.config_dirty;
 
@@ -130,7 +131,7 @@ export function TopBar() {
             variant={hid ? "primary" : "secondary"}
             onClick={() => void connect("hid")}
             disabled={!hid || phase !== "idle"}
-            title={hid ? "Connect over wired USB or to a paired Bluetooth keyboard (WebHID)" : "WebHID is not supported in this browser"}
+            title={desktop ? "Connect through native HID" : hid ? "Connect over wired USB or to a paired Bluetooth keyboard (WebHID)" : "WebHID is not supported in this browser"}
           >
             Connect
           </Button>
@@ -138,7 +139,7 @@ export function TopBar() {
             variant={!hid && ble ? "primary" : "secondary"}
             onClick={() => void connect("ble")}
             disabled={!ble || phase !== "idle"}
-            title={ble ? "Direct BLE (GATT) — for Android or a keyboard that isn't paired with this computer" : "Web Bluetooth is not supported in this browser"}
+            title={desktop ? "Scan for Wren’s Bluetooth configuration service" : ble ? "Direct BLE (GATT) — for Android or a keyboard that isn't paired with this computer" : "Web Bluetooth is not supported in this browser"}
           >
             Direct BLE
           </Button>

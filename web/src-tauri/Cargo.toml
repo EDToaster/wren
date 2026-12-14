@@ -1,0 +1,24 @@
+[package]
+name = "wren-configurator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep desktop dependencies out of the embedded workspace.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+btleplug = "0.13"
+futures-util = "0.3"
+hidapi = { version = "2.6", features = ["macos-shared-device"] }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["sync", "time", "macros"] }
+uuid = "1"
+wren-protocol = { path = "../../crates/wren-protocol" }
+
+[profile.release]
+strip = true

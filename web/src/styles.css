@@ -1,3 +1,24 @@
+@font-face {
+  font-family: "Fraunces";
+  src: url("@fontsource-variable/fraunces/files/fraunces-latin-wght-normal.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  src: url("@fontsource-variable/ibm-plex-sans/files/ibm-plex-sans-latin-wght-normal.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
 /* ==========================================================================
    Wren configurator — Woodblock / Letterpress design tokens
    Light-first cotton-rag parchment, matte woodblock ink, forest-sage accent.
@@ -2384,6 +2405,15 @@ input[type="range"] {
   padding: 40px;
   text-align: center;
   min-width: 360px;
+}
+
+.loading-card .device-choice {
+  flex-direction: column;
+  height: auto;
+  width: 100%;
+  max-width: 480px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .loading-card h2 {
