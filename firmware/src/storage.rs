@@ -2,7 +2,7 @@
 //!
 //! Everything lives in one `sequential-storage` map inside the dedicated
 //! 32 KB partition `_storage_start.._storage_end` (`0x000EC000..0x000F4000`,
-//! 8 x 4 KB pages, see `memory.x`). All flash access goes through
+//! 8 x 4 KB pages, see `memory/`). All flash access goes through
 //! [`nrf_mpsl::Flash`], which schedules every write and (partial) erase inside
 //! an MPSL timeslot so it never collides with radio events of the active BLE
 //! links.

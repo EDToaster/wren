@@ -12,7 +12,6 @@ use embassy_futures::{
     join::{join, join3},
     select::select,
 };
-use embassy_nrf::{Peri, peripherals};
 use static_cell::StaticCell;
 use wren_core::DynamicConfig;
 
@@ -98,11 +97,11 @@ async fn central_matrix(_: &mut MatrixPins) -> ! {
 /// A USB-powered dongle has no battery: leave the SAADC off so it neither
 /// draws current nor reports a level of its own.
 #[cfg(not(feature = "dongle"))]
-async fn central_battery(adc: Peri<'_, peripherals::SAADC>) -> ! {
+async fn central_battery(adc: corne::BatteryAdc) -> ! {
     corne::battery(adc).await
 }
 #[cfg(feature = "dongle")]
-async fn central_battery(_: Peri<'_, peripherals::SAADC>) -> ! {
+async fn central_battery(_: corne::BatteryAdc) -> ! {
     core::future::pending().await
 }
 

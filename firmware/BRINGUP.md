@@ -15,6 +15,8 @@ an Arm bare-metal C toolchain for the P-256 implementation.
 |---|---|---|
 | Ordinary left central | `corne_left` | none |
 | Ordinary right peripheral | `corne_right` | none |
+| Left central on a XIAO nRF52840 | `corne_left` | `xiao-ble` |
+| Right peripheral on a XIAO nRF52840 | `corne_right` | `xiao-ble` |
 | Dedicated USB dongle | `corne_left` | `dongle` |
 | Left peripheral for that dongle | `corne_right` | `left-satellite` |
 | Right peripheral for that dongle | `corne_right` | none |
@@ -28,8 +30,19 @@ cargo build --locked --release --bin corne_left
 python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_left target/left-xtal.uf2
 ```
 
+A `xiao-ble` build must be converted for its board, or the converter rejects
+it:
+
+```sh
+cargo build --locked --release --features xiao-ble --bin corne_left
+python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_left target/left-xiao.uf2
+```
+
 Only copy a UF2 to a compatible nRF52840 UF2 bootloader configured for the
-application at `0x26000`. Confirm that the converter accepts every image;
+application at `0x26000` (nice!nano) or `0x27000` (XIAO). `INFO_UF2.TXT` on
+the bootloader drive names the SoftDevice: S140 6.x means `0x26000`, 7.x
+means `0x27000`. Both boards use the same UF2 family ID, so the bootloader
+does not reject the other board's image. Confirm that the converter accepts every image;
 application writes must end before `0xEC000`. The app UF2 intentionally does
 not erase the config or bond partition. Do not drag a raw ELF to the drive.
 
@@ -109,6 +122,22 @@ satellite is disconnected; the dongle itself reports no battery. After discovery
 to restart the dongle's scan window; press a key on each sleeping satellite.
 A bond mismatch is not a signal to silently accept a replacement
 peer; replacing boards with stale split bonds needs deliberate re-provisioning.
+
+## Mixed XIAO and nice!nano pair
+
+The two halves only share the split radio link, so a XIAO left half works
+with a nice!nano right half running the ordinary `corne_right` image. Extra
+checks for the XIAO:
+
+1. If the board ran ZMK, flash ZMK's `settings_reset` for it first: both
+   firmwares keep settings at `0xEC000`.
+2. A right half that was bonded to another left half does not accept the
+   XIAO. Clear its split bonds first (next section), with the image built for
+   the right half's own board.
+3. On battery, compare the reported millivolts with a meter at the cell. The
+   XIAO reads the cell through a resistor divider on P0.31, not VDDH.
+4. Measure System OFF current. The on-board QSPI flash should be in deep
+   power-down and the battery divider should account for about 2.8 uA.
 
 ## Replace a bonded split peer
 
