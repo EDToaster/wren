@@ -12,6 +12,7 @@ Battery-first split wireless keyboard firmware written in Rust on [Embassy](http
 
 - **Corne (6-column, 42-key)** on `nice!nano v2` / nRF52840 clones (no LEDs, no displays).
 - Drop-in UF2 flashing over the stock Adafruit nRF52 UF2 bootloader (`0x00026000` app base, `0x000EC000..0x000F4000` persistent flash partition, `0x000F4000` bootloader).
+- `--features xiao-ble` build for a half on a Seeed Studio XIAO nRF52840, wired as in the Dactyl Cygnus 3x6 (`0x00027000` app base). It pairs with a nice!nano half; see the [wiring](docs/architecture.md#hardware-map-xiao-nrf52840-dactyl-cygnus-3x6).
 - Optional `--features rc-clock` build using the nRF52840 internal 32.768 kHz LFRC oscillator for clone boards with missing or faulty external crystals.
 
 ## Repository Layout
@@ -51,6 +52,9 @@ cargo build --release --bin corne_right
 # Internal RC clock builds (for clones with faulty 32.768 kHz XTAL)
 cargo build --release --features rc-clock --bin corne_left
 cargo build --release --features rc-clock --bin corne_right
+
+# XIAO nRF52840 half (convert with: elf2uf2.py --board xiao-ble)
+cargo build --release --features xiao-ble --bin corne_left
 
 # Optional USB dongle topology (USB-only central + left & right BLE satellites)
 cargo build --release --features dongle --bin corne_left

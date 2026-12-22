@@ -83,7 +83,7 @@ The split peripheral bursts on its own wake only while it is paired with a centr
 
 ### Battery reporting
 
-Each half samples its battery through SAADC `VDDH/5` at `battery_report_interval_s` (default 300 s), once at boot, and again on the central whenever USB is plugged in or removed. A reading taken while VBUS is present is charging, not a state of charge, and is reported as unknown (255). The peripheral sends `SplitPeripheralEvent::BatteryLevel` when the split link comes up and after every sample.
+Each half samples its battery through SAADC (`VDDH/5` on the nice!nano, an external divider on the XIAO) at `battery_report_interval_s` (default 300 s), once at boot, and again on the central whenever USB is plugged in or removed. A reading taken while VBUS is present is charging, not a state of charge, and is reported as unknown (255). The peripheral sends `SplitPeripheralEvent::BatteryLevel` when the split link comes up and after every sample.
 
 The ordinary left half serves BLE hosts two Battery Services (`0x180F`), following Bluetooth SIG BAS v1.1 and ZMK's `central_bas_proxy.c`, so split battery monitors (`zmk-battery-bar`, `zmk-battery-applet`, `zmk-battery-center`, BlueZ D-Bus scripts) find both halves without configuration:
 
@@ -110,7 +110,7 @@ On a dongle, the dongle has no battery and does not run SAADC. Its status report
 | Region | Address Range | Size | Purpose |
 | --- | --- | --- | --- |
 | MBR + legacy S140 slot | `0x00000000..0x00026000` | 152 KB | Untouched by UF2; allows drop-in flashing without SWD |
-| Application FLASH | `0x00026000..0x000EC000` | 792 KB | Wren firmware binary (`corne_left` or `corne_right`) |
+| Application FLASH | `0x00026000..0x000EC000` | 792 KB | Wren firmware binary (`corne_left` or `corne_right`); starts at `0x00027000` on the XIAO |
 | Persistent storage | `0x000EC000..0x000F4000` | 32 KB (8 pages) | `sequential-storage` map for BLE bonds + dynamic config |
 | Adafruit UF2 Bootloader | `0x000F4000..0x00100000` | 48 KB | Double-tap reset USB MSC UF2 bootloader |
 
@@ -121,3 +121,20 @@ On a dongle, the dongle has no battery and does not run SAADC. Its status report
 - **Right columns (`0..5` -> logical `6..11`, mirrored order):** `P1.11` (D14), `P1.13` (D15), `P1.15` (D18), `P0.02` (D19), `P0.29` (D20), `P0.31` (D21).
 - **Power & housekeeping pins:** `P0.13` (`EXT_POWER`) driven LOW (no OLED/nice!view/RGB on Corne); `P0.15` blue LED kept OFF by default; battery voltage sampled via internal SAADC `VDDH/5` channel at `battery_report_interval_s` (default 300 s); see [Battery reporting](#battery-reporting).
 - **Clock source:** Default build uses external 32.768 kHz XTAL (`±20 ppm`). Enabling `--features rc-clock` switches both `embassy-nrf` and `nrf-mpsl` to the internal LFRC (`rc_ctiv: 16`, `rc_temp_ctiv: 2`, `±500 ppm`) for nice!nano clones with faulty external crystals.
+
+## Hardware Map: XIAO nRF52840 (Dactyl Cygnus 3x6)
+
+`--features xiao-ble` builds any image for a Seeed Studio XIAO nRF52840. Keymap, protocol and configurators are unchanged: it is the same 42-key layout. The halves need not match, so a XIAO left half can run with a nice!nano right half.
+
+| | D0 | D1 | D2 | D3 | D4 | D5 | D6 | D7 | D8 | D9 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Pin | `P0.02` | `P0.03` | `P0.28` | `P0.29` | `P0.04` | `P0.05` | `P1.11` | `P1.12` | `P1.13` | `P1.14` |
+| Left half | row 0 | row 1 | row 2 | thumbs | col 0 (outer) | col 1 | col 2 | col 3 | col 4 | col 5 (inner) |
+| Right half | row 0 | row 1 | row 2 | thumbs | col 6 (inner) | col 7 | col 8 | col 9 | col 10 | col 11 (outer) |
+
+- **Matrix:** `col2row` as above. The left thumb keys are on D7, D8 and D9, the right ones on D4, D5 and D6. Unlike the Corne PCB, the right half is not mirrored in firmware. The pinout matches the [`cygnus-xiao-ble`](https://github.com/maurzo/cygnus-xiao-ble) ZMK shield.
+- **Flash:** the stock bootloader ships S140 v7, so the application starts at `0x00027000` (788 KB). Storage and bootloader addresses are the same.
+- **Battery:** VDDH is tied to the regulated 3.3 V rail, so the cell is read on `P0.31` (AIN7) through 1 MΩ over 510 kΩ. `P0.14`, the bottom of that divider, is held low for the whole boot and in System OFF. Letting it float would put the cell voltage on `P0.31`; the cost is about 2.8 µA.
+- **Charging:** `P0.13` selects the charge current and is left floating (50 mA). `ext-power-high-z` and `reg0-dcdc` have no effect on this board.
+- **QSPI flash:** the unused on-board flash is put in deep power-down at boot and its chip select is held high.
+- **LED:** red LED on `P0.26`, active low, off by default.

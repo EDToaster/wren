@@ -1,3 +1,7 @@
+#[cfg(not(feature = "xiao-ble"))]
+use super::nice_nano as hw;
+#[cfg(feature = "xiao-ble")]
+use super::xiao_ble as hw;
 use crate::bus::{EVENTS, Event, SAMPLE};
 use crate::{
     ble::{self, BleStack, Irqs, Radio},
@@ -6,9 +10,9 @@ use crate::{
 use embassy_executor::Spawner;
 use embassy_nrf::{
     Peri,
-    gpio::{Level, OutputDrive, Pull},
+    gpio::{AnyPin, Level, OutputDrive, Pull},
     peripherals,
-    saadc::{ChannelConfig, Time, VddhDiv5Input},
+    saadc::{ChannelConfig, Time},
 };
 use embassy_nrf::{
     config::{Config, HfclkSource, LfclkSource},
@@ -18,17 +22,30 @@ use embassy_nrf::{
     saadc::Saadc,
 };
 
+/// The pins one board module hands to [`init`].
+pub(super) struct BoardPins<P, B> {
+    pub(super) rows: [Peri<'static, AnyPin>; 4],
+    pub(super) cols: [Peri<'static, AnyPin>; 6],
+    pub(super) led: Peri<'static, AnyPin>,
+    pub(super) power: P,
+    pub(super) battery: B,
+}
+
+/// The SAADC and the input this board measures its cell on.
+pub(crate) struct BatteryAdc {
+    saadc: Peri<'static, peripherals::SAADC>,
+    input: hw::BatteryInput,
+}
+
 pub(crate) struct Board {
     pub(crate) stack: BleStack<'static>,
     pub(crate) store: &'static SharedStore,
     pub(crate) mpsl: &'static Radio,
     pub(crate) pins: MatrixPins,
-    pub(crate) adc: Peri<'static, peripherals::SAADC>,
+    pub(crate) adc: BatteryAdc,
     pub(crate) usbd: Peri<'static, peripherals::USBD>,
     // Retain pin ownership for the whole boot: dropping Output disconnects it.
-    /// P0.13 driven low switches the nice!nano's external VCC off; `None`
-    /// leaves it floating (`ext-power-high-z`).
-    _vcc_off: Option<Output<'static>>,
+    _power: hw::Power,
     #[cfg_attr(not(feature = "split-recovery"), allow(dead_code))]
     pub(crate) led: Output<'static>,
 }
@@ -42,29 +59,15 @@ pub(crate) fn init<const CENTRAL: bool>(spawner: Spawner) -> Board {
     apply_errata();
     crate::panic::on_boot();
     let p = embassy_nrf::init(config());
-    let output = |pin: Peri<'static, embassy_nrf::gpio::AnyPin>| {
-        Output::new(pin, Level::Low, OutputDrive::Standard)
-    };
-    let vcc_off = (!cfg!(feature = "ext-power-high-z")).then(|| output(p.P0_13.into()));
-    let led = output(p.P0_15.into());
-    let rows = [
-        p.P0_22.into(),
-        p.P0_24.into(),
-        p.P1_00.into(),
-        p.P0_11.into(),
-    ]
-    .map(|pin: Peri<'static, embassy_nrf::gpio::AnyPin>| Input::new(pin, Pull::Down));
-    let cols = [
-        p.P0_31.into(),
-        p.P0_29.into(),
-        p.P0_02.into(),
-        p.P1_15.into(),
-        p.P1_13.into(),
-        p.P1_11.into(),
-    ]
-    .map(output);
+    let hw_pins: hw::Pins = hw::take!(p);
+    let power = hw::Power::new(hw_pins.power);
+    let led = Output::new(hw_pins.led, hw::LED_OFF, OutputDrive::Standard);
+    let rows = hw_pins.rows.map(|pin| Input::new(pin, Pull::Down));
+    let cols = hw_pins
+        .cols
+        .map(|pin| Output::new(pin, Level::Low, OutputDrive::Standard));
     let mut pins = MatrixPins { rows, cols };
-    if !CENTRAL && !cfg!(feature = "left-satellite") {
+    if hw::MIRROR_RIGHT && !CENTRAL && !cfg!(feature = "left-satellite") {
         pins.mirror();
     }
     // HAL brought up the external oscillator. Hand clock ownership to MPSL
@@ -90,9 +93,12 @@ pub(crate) fn init<const CENTRAL: bool>(spawner: Spawner) -> Board {
         store,
         mpsl,
         pins,
-        adc: p.SAADC,
+        adc: BatteryAdc {
+            saadc: p.SAADC,
+            input: hw_pins.battery,
+        },
         usbd: p.USBD,
-        _vcc_off: vcc_off,
+        _power: power,
         led,
     }
 }
@@ -107,7 +113,7 @@ pub fn config() -> Config {
     } else {
         LfclkSource::ExternalXtal
     };
-    cfg.dcdc.reg0 = cfg!(feature = "reg0-dcdc");
+    cfg.dcdc.reg0 = hw::REG0_DCDC;
     cfg.dcdc.reg1 = true;
     cfg.dcdc.reg0_voltage = None;
     cfg.gpiote_interrupt_priority = Priority::P6;
@@ -191,7 +197,7 @@ pub async fn forget_split_bonds(spawner: Spawner) -> ! {
         if !store.clear_bond(SPLIT_BOND_BASE + slot).await || !store.clear_peer(slot).await {
             // Report failure rather than rebooting to the "completed" prompt.
             // The operation is idempotent and can be retried after reset.
-            b.led.set_high();
+            b.led.set_level(hw::LED_ON);
             core::future::pending::<()>().await;
         }
     }
@@ -208,25 +214,12 @@ pub fn enter_system_off(mut pins: MatrixPins) -> ! {
     for col in &mut pins.cols {
         col.set_high();
     }
-    for (port, index) in ROW_PINS {
+    for (port, index) in hw::ROW_PINS {
         port.pin_cnf(index)
             .modify(|w| w.set_sense(pac::gpio::vals::Sense::High));
     }
     system_off()
 }
-
-/// Matrix rows (inputs with pull-down) and columns (outputs), as `init` maps
-/// them, for code that cannot go through the HAL.
-const ROW_PINS: [(pac::gpio::Gpio, usize); 4] =
-    [(pac::P0, 22), (pac::P0, 24), (pac::P1, 0), (pac::P0, 11)];
-const COL_PINS: [(pac::gpio::Gpio, usize); 6] = [
-    (pac::P0, 31),
-    (pac::P0, 29),
-    (pac::P0, 2),
-    (pac::P1, 15),
-    (pac::P1, 13),
-    (pac::P1, 11),
-];
 
 fn system_off() -> ! {
     restore_ram_power();
@@ -250,11 +243,11 @@ fn system_off() -> ! {
 pub(crate) fn panic_system_off() -> ! {
     use embassy_nrf::interrupt::typelevel::Interrupt as _;
     embassy_nrf::interrupt::typelevel::GPIOTE::disable();
-    for (port, index) in COL_PINS {
+    for (port, index) in hw::COL_PINS {
         port.outclr().write(|w| w.set_pin(index, true));
         port.dirset().write(|w| w.set_pin(index, true));
     }
-    for (port, index) in ROW_PINS {
+    for (port, index) in hw::ROW_PINS {
         port.pin_cnf(index).write(|w| {
             w.set_dir(pac::gpio::vals::Dir::Input);
             w.set_input(pac::gpio::vals::Input::Disconnect);
@@ -266,7 +259,7 @@ pub(crate) fn panic_system_off() -> ! {
 }
 
 /// Piecewise-linear resting LiPo estimate; charging or physically implausible
-/// VDDH readings are not meaningful state-of-charge measurements.
+/// readings are not meaningful state-of-charge measurements.
 fn percent(mv: u16) -> u8 {
     const CURVE: [(u16, u16); 9] = [
         (3200, 0),
@@ -290,22 +283,21 @@ fn percent(mv: u16) -> u8 {
     }
     100
 }
-pub async fn battery(mut peripheral: Peri<'_, peripherals::SAADC>) -> ! {
+pub(crate) async fn battery(mut adc: BatteryAdc) -> ! {
     loop {
         SAMPLE.wait().await;
         let mut sample = [0i16];
         {
-            // 40 us acquisition, as ZMK uses: VDDH/5 has a high source
+            // 40 us acquisition, as ZMK uses: the divider has a high source
             // impedance and 10 us under-reads it. The cost is one sample's
             // worth of extra SAADC time per battery interval.
-            let mut channel = ChannelConfig::single_ended(VddhDiv5Input);
+            let mut channel = ChannelConfig::single_ended(adc.input.channel());
             channel.time = Time::_40US;
-            let mut adc = Saadc::new(peripheral.reborrow(), Irqs, Default::default(), [channel]);
-            adc.calibrate().await;
-            adc.sample(&mut sample).await;
+            let mut saadc = Saadc::new(adc.saadc.reborrow(), Irqs, Default::default(), [channel]);
+            saadc.calibrate().await;
+            saadc.sample(&mut sample).await;
         } // Disable the SAADC and disconnect its analog channel between samples.
-        // VDDH/5, 600 mV internal reference, 1/6 gain, 12-bit conversion.
-        let mv = ((u32::from(sample[0].max(0) as u16) * 18_000 + 2048) / 4096) as u16;
+        let mv = hw::millivolts(sample[0].max(0) as u16);
         let pct = if pac::POWER.usbregstatus().read().vbusdetect() {
             255
         } else {

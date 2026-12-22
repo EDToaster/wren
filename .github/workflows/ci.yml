@@ -25,7 +25,7 @@ jobs:
       - run: cargo test --manifest-path tools/wren-sim/Cargo.toml
 
   firmware-nrf52840:
-    name: Firmware build & UF2 (Corne nice!nano v2)
+    name: Firmware build & UF2 (nice!nano v2 & XIAO nRF52840)
     runs-on: ubuntu-latest
     env:
       BINDGEN_EXTRA_CLANG_ARGS_thumbv7em_none_eabihf: "-ffreestanding -isystem /usr/include/newlib"
@@ -50,6 +50,8 @@ jobs:
           cargo clippy --bins --features rc-clock -- -D warnings
           cargo clippy --bin corne_left --features dongle -- -D warnings
           cargo clippy --bin corne_right --features left-satellite -- -D warnings
+          cargo clippy --bins --features rc-clock,dongle,left-satellite,split-recovery,ext-power-high-z,reg0-dcdc,errata-246 -- -D warnings
+          cargo clippy --bins --features xiao-ble,split-recovery -- -D warnings
           cargo clippy --all-features --bins -- -D warnings
       - name: Build XTAL, RC-clock, dongle & recovery release binaries
         working-directory: firmware
@@ -66,6 +68,17 @@ jobs:
           python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_right ../dist/corne_left_satellite.uf2
           cargo build --release --features split-recovery --bin forget_split_bonds
           python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/forget_split_bonds ../dist/forget_split_bonds.uf2
+      - name: Build XIAO nRF52840 release binaries
+        working-directory: firmware
+        run: |
+          cargo build --release --features xiao-ble --bins
+          python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_left ../dist/xiao_left.uf2
+          python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_right ../dist/xiao_right.uf2
+          cargo build --release --features xiao-ble,rc-clock --bins
+          python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_left ../dist/xiao_left_rc.uf2
+          python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_right ../dist/xiao_right_rc.uf2
+          cargo build --release --features xiao-ble,split-recovery --bin forget_split_bonds
+          python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/forget_split_bonds ../dist/xiao_forget_split_bonds.uf2
       - name: Upload UF2 artifacts
         uses: actions/upload-artifact@v4
         with:

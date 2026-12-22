@@ -20,8 +20,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Flash layout: stock Adafruit nRF52 UF2 bootloader (firmware/memory.x).
-APP_START = 0x0002_6000
+# Flash layout: stock Adafruit nRF52 UF2 bootloader (firmware/memory/*.x).
+# The application base depends on the board and is read from the ELF.
 APP_END = 0x000E_C000
 RAM_START = 0x2000_0000
 RAM_END = 0x2004_0000
@@ -286,17 +286,18 @@ def analyze(elf: Path, stack_reserve: int = STACK_RESERVE) -> dict:
     addrs = addr_symbols(elf)
 
     # Flash: every SHT_PROGBITS alloc section's load image inside the app slot.
-    flash_end = APP_START
+    app_start = img.sections[".vector_table"]["addr"]
+    flash_end = app_start
     flash_parts = {}
     for row in parse_objdump_h(section_table(elf)):
         sec = img.sections.get(row["name"])
         if not sec or row["size"] == 0 or not (sec["flags"] & 0x2) or sec["type"] != 1:
             continue
-        if APP_START <= row["lma"] < APP_END:
+        if app_start <= row["lma"] < APP_END:
             flash_parts[row["name"]] = row["size"]
             flash_end = max(flash_end, row["lma"] + row["size"])
-    flash_used = flash_end - APP_START
-    flash_budget = APP_END - APP_START
+    flash_used = flash_end - app_start
+    flash_budget = APP_END - app_start
 
     ebss = addrs.get("__ebss")
     static_end = addrs.get("__euninit", ebss)  # .uninit follows .bss
@@ -374,7 +375,7 @@ def analyze(elf: Path, stack_reserve: int = STACK_RESERVE) -> dict:
                        "est_uA_saved": round(safe_off / 1024 * NA_PER_KB / 1000, 3)}
 
     ram_syms = [x for x in syms if x["type"] in "bBdD" and RAM_START <= x["addr"] < RAM_END]
-    flash_syms = [x for x in syms if x["type"] in "tTrR" and APP_START <= x["addr"] < APP_END]
+    flash_syms = [x for x in syms if x["type"] in "tTrR" and app_start <= x["addr"] < APP_END]
     top = lambda lst: [{"name": x["name"][:120], "size": x["size"], "addr": hex(x["addr"])}
                        for x in sorted(lst, key=lambda x: -x["size"])[:10]]
 

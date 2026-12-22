@@ -9,6 +9,10 @@ default = ["fast-reconnect"]
 # Standard BLE HID; --no-default-features restores directed-first wake.
 fast-reconnect = []
 rc-clock = []
+# Seeed Studio XIAO nRF52840 instead of a nice!nano v2: pins, battery input,
+# LED polarity and application base (`memory/xiao_ble.x`). Convert with
+# `tools/elf2uf2.py --board xiao-ble`.
+xiao-ble = []
 dongle = []
 left-satellite = []
 split-recovery = []
