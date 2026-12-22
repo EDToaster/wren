@@ -83,7 +83,11 @@ The split peripheral bursts on its own wake only while it is paired with a centr
 
 ### Battery reporting
 
-Each half samples its battery through SAADC (`VDDH/5` on the nice!nano, an external divider on the XIAO) at `battery_report_interval_s` (default 300 s), once at boot, and again on the central whenever USB is plugged in or removed. A reading taken while VBUS is present is charging, not a state of charge, and is reported as unknown (255). The peripheral sends `SplitPeripheralEvent::BatteryLevel` when the split link comes up and after every sample.
+Each half samples its battery through SAADC (`VDDH/5` on the nice!nano, an external divider on the XIAO) at `battery_report_interval_s` (default 300 s), once at boot, and again on the central whenever USB is plugged in or removed. The SAADC averages 16 conversions in one hardware burst with 40 µs acquisition per conversion. Each board converts the averaged count to millivolts before applying the shared percentage curve. Averaging reduces random noise, not systematic error in the reference or divider.
+
+The peripheral sends `SplitPeripheralEvent::BatteryLevel` when the split link comes up and after every sample. The configurator reads both halves' last measured millivolts and percentages together via `GetStatusWithBattery`; polling does not trigger a new sample. Updating just the central exposes existing peripheral readings. Each half needs the new firmware to average its own samples.
+
+USB power can affect the measured voltage. While VBUS is present, the percentage is unknown (255), but the configurator can still show the voltage. Zero millivolts means no reading is available, including after a split disconnect.
 
 The ordinary left half serves BLE hosts two Battery Services (`0x180F`), following Bluetooth SIG BAS v1.1 and ZMK's `central_bas_proxy.c`, so split battery monitors (`zmk-battery-bar`, `zmk-battery-applet`, `zmk-battery-center`, BlueZ D-Bus scripts) find both halves without configuration:
 

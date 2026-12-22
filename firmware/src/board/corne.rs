@@ -12,7 +12,7 @@ use embassy_nrf::{
     Peri,
     gpio::{AnyPin, Level, OutputDrive, Pull},
     peripherals,
-    saadc::{ChannelConfig, Time},
+    saadc::{ChannelConfig, Config as AdcConfig, Oversample, Time},
 };
 use embassy_nrf::{
     config::{Config, HfclkSource, LfclkSource},
@@ -289,11 +289,13 @@ pub(crate) async fn battery(mut adc: BatteryAdc) -> ! {
         let mut sample = [0i16];
         {
             // 40 us acquisition, as ZMK uses: the divider has a high source
-            // impedance and 10 us under-reads it. The cost is one sample's
-            // worth of extra SAADC time per battery interval.
+            // impedance and 10 us under-reads it.
             let mut channel = ChannelConfig::single_ended(adc.input.channel());
             channel.time = Time::_40US;
-            let mut saadc = Saadc::new(adc.saadc.reborrow(), Irqs, Default::default(), [channel]);
+            // One hardware burst per report, not a wakeup per conversion.
+            let mut config = AdcConfig::default();
+            config.oversample = Oversample::Over16x;
+            let mut saadc = Saadc::new(adc.saadc.reborrow(), Irqs, config, [channel]);
             saadc.calibrate().await;
             saadc.sample(&mut sample).await;
         } // Disable the SAADC and disconnect its analog channel between samples.

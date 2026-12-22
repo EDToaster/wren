@@ -225,6 +225,7 @@ export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["EnterBootloader", { kind: "EnterBootloader" }, "0e"],
   ["GetDiagnostics", { kind: "GetDiagnostics" }, "0f"],
   ["GetReconnectDiagnostics", { kind: "GetReconnectDiagnostics" }, "10"],
+  ["GetStatusWithBattery", { kind: "GetStatusWithBattery" }, "11"],
 ];
 
 export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
@@ -232,6 +233,11 @@ export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
   ["Ok", { kind: "Ok" }, "01"],
   ["DeviceInfo(mock)", { kind: "DeviceInfo", info: { ...MOCK_DEVICE_INFO } }, `02 ${MOCK_DEVICE_INFO_HEX}`],
   ["Status(sample)", { kind: "Status", status: SAMPLE_STATUS }, `03 ${SAMPLE_STATUS_HEX}`],
+  [
+    "StatusWithBattery(sample)",
+    { kind: "StatusWithBattery", status: { ...SAMPLE_STATUS, central_battery_mv: 4021, peripheral_battery_mv: 4187 } },
+    `0b ${SAMPLE_STATUS_HEX} b5 1f db 20`,
+  ],
   [
     "Layer{1,[ESC, &trans, &mo 2]}",
     { kind: "Layer", layer: 1, keys: [{ kind: "Key", code: 0x29, mods: 0 }, { kind: "Transparent" }, { kind: "MomentaryLayer", layer: 2 }] },

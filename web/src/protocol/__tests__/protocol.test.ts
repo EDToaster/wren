@@ -181,7 +181,8 @@ describe("postcard primitives", () => {
     expect(() => new PostcardReader(fromHex("80")).u16()).toThrow(/unexpected end/);
     expect(() => w().u16(70_000)).toThrow(PostcardError);
     expect(() => w().i8(200)).toThrow(PostcardError);
-    expect(() => decodeRpcRequest(fromHex("11"))).toThrow(/discriminant/);
+    expect(() => decodeRpcRequest(fromHex("12"))).toThrow(/discriminant/);
+    expect(() => decodeRpcResponse(fromHex("0c"))).toThrow(/discriminant/);
     expect(() => decodeRpcRequest(fromHex("02 00"))).toThrow(/trailing/);
     expect(() => decodeComboDef(fromHex("00 01 ff 32 05 01 02 03 04 05 00"))).toThrow(/capacity/);
   });
@@ -469,6 +470,7 @@ describe("MockWrenTransport end-to-end", () => {
     const status = await c.status();
     expect(status.power_state).toBe("Active");
     expect(status.config_dirty).toBe(false);
+    expect(status).toMatchObject({ central_battery_mv: 4103, peripheral_battery_mv: 4031 });
     // Every request/response went over the wire as padded 64-byte reports.
     expect(t.wireLog.every((p) => p.packet.length === 64)).toBe(true);
     expect(hex(t.wireLog[0]!.packet.subarray(0, 9))).toBe("01 00 01 06 00 ef fd b6 f5");
@@ -553,7 +555,29 @@ describe("MockWrenTransport end-to-end", () => {
     now = 15_000;
     expect(await c.status()).toMatchObject({ power_state: "DeepIdle", split_subrate_factor: 16 });
     now = 3_600_001;
-    expect((await c.status()).power_state).toBe("CoordinatedSleep");
+    expect(await c.status()).toMatchObject({ power_state: "CoordinatedSleep", split_connected: false, peripheral_battery_mv: 0 });
+  });
+
+  it("reads both voltages over minimum-MTU BLE in one poll", async () => {
+    const { t, c } = await connect(bleFrameOptions(23));
+    expect(await c.status()).toMatchObject({ central_battery_mv: 4103, peripheral_battery_mv: 4031 });
+    expect(t.stats.packetsOut).toBe(1);
+  });
+
+  it.each(["CodecError", "Unsupported"] as const)("probes older firmware once on %s", async (legacyStatus) => {
+    const t = new MockWrenTransport({ simulatePower: false, legacyStatus });
+    await t.connect();
+    const c = new WrenClient(t);
+    const first = await c.status();
+    expect(first).toMatchObject({ central_battery_pct: 94, peripheral_battery_pct: 88 });
+    expect(first).not.toHaveProperty("central_battery_mv");
+    expect(await c.status()).toEqual(first);
+    expect(t.stats.packetsOut).toBe(3);
+  });
+
+  it("does not mask a real status error with a legacy retry", async () => {
+    const c = new WrenClient({ request: async () => ({ kind: "Error", error: "StorageError" }) } as unknown as WrenTransport);
+    await expect(c.status()).rejects.toMatchObject({ error: "StorageError", request: "GetStatusWithBattery" });
   });
 
   it("GetDiagnostics returns a full snapshot over 20-byte BLE frames", async () => {

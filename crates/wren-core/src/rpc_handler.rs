@@ -96,6 +96,10 @@ pub struct RpcRuntimeState {
     /// [`KeymapEngine::active_layer_mask`](crate::KeymapEngine::active_layer_mask).
     /// The handler itself maintains `config_dirty` and `output_mode`.
     pub status: LiveStatus,
+    /// Last measured left voltage, or zero if unavailable.
+    pub central_battery_mv: u16,
+    /// Last measured right voltage, or zero if unavailable.
+    pub peripheral_battery_mv: u16,
     /// Controller-observed snapshot populated by the firmware on a diagnostics request.
     /// `None` denotes a runtime without diagnostics support, not all links disconnected.
     pub diagnostics: Option<wren_protocol::LinkDiagnostics>,
@@ -115,6 +119,8 @@ impl RpcRuntimeState {
             firmware_patch: patch,
             has_rc_clock,
             diagnostics: None,
+            central_battery_mv: 0,
+            peripheral_battery_mv: 0,
             reconnect: None,
             status: LiveStatus {
                 power_state: PowerState::Active,
@@ -171,6 +177,7 @@ impl RpcRuntimeState {
 /// | `Ping(n)` | `Pong(n)` | `None` |
 /// | `GetDeviceInfo` | `DeviceInfo` | `None` |
 /// | `GetStatus` | `Status` | `None` |
+/// | `GetStatusWithBattery` | `StatusWithBattery` | `None` |
 /// | `GetDiagnostics` | `Diagnostics` or `Unsupported` | `None` |
 /// | `GetReconnectDiagnostics` | `ReconnectDiagnostics` or `Unsupported` | `None` |
 /// | `GetLayer` | `Layer` with `key_count` actions | `None` |
@@ -212,6 +219,11 @@ fn try_handle(
         RpcRequest::Ping(value) => RpcResponse::Pong(value),
         RpcRequest::GetDeviceInfo => RpcResponse::DeviceInfo(state.device_info(config)),
         RpcRequest::GetStatus => RpcResponse::Status(state.status),
+        RpcRequest::GetStatusWithBattery => RpcResponse::StatusWithBattery {
+            status: state.status,
+            central_battery_mv: state.central_battery_mv,
+            peripheral_battery_mv: state.peripheral_battery_mv,
+        },
         RpcRequest::GetDiagnostics => {
             RpcResponse::Diagnostics(state.diagnostics.ok_or(RpcError::Unsupported)?)
         }

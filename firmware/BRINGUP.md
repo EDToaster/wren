@@ -134,8 +134,11 @@ checks for the XIAO:
 2. A right half that was bonded to another left half does not accept the
    XIAO. Clear its split bonds first (next section), with the image built for
    the right half's own board.
-3. On battery, compare the reported millivolts with a meter at the cell. The
-   XIAO reads the cell through a resistor divider on P0.31, not VDDH.
+3. Unplug USB from both halves and connect the configurator over Bluetooth.
+   Compare each battery badge's mV reading with a meter at that cell. The
+   XIAO reads the cell through a resistor divider on P0.31, not VDDH. Allow
+   one reporting interval (default 300 s) for a fresh right-half reading;
+   refreshing the configurator does not force a new ADC sample.
 4. Measure System OFF current. The on-board QSPI flash should be in deep
    power-down and the battery divider should account for about 2.8 uA.
 

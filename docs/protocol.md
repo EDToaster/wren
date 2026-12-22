@@ -276,6 +276,7 @@ ReconnectDiagnostics
 14. `EnterBootloader`
 15. `GetDiagnostics` — optional; existing firmware can reject this with `CodecError` or `Unsupported`. Do not change the v1 status or identity layouts.
 16. `GetReconnectDiagnostics` — optional in the same way: firmware without it answers `CodecError`, and the dongle (no host radio) answers `Unsupported`. Reading it is not activity.
+17. `GetStatusWithBattery` — optional read of cached measurements. Use this instead of polling twice. On `CodecError` or `Unsupported`, use `GetStatus` for the rest of the connection.
 
 ### `RpcError` (enum)
 0. `InvalidLayer`
@@ -299,6 +300,9 @@ ReconnectDiagnostics
 8. `Error(RpcError)`
 9. `Diagnostics(LinkDiagnostics)` — at most 156 bytes, or 10 chunks at ATT MTU 23 (16 data bytes per chunk).
 10. `ReconnectDiagnostics(ReconnectDiagnostics)` — at most 21 bytes.
+11. `StatusWithBattery { status: LiveStatus, central_battery_mv: u16, peripheral_battery_mv: u16 }`
+
+Response 11 carries the unchanged `LiveStatus` followed by two postcard unsigned varints, left then right. Zero means no sample is available (including a disconnected half). A nonzero measurement is independent of the percentage: for example, USB power suppresses the percentage (255), not the measured voltage. Existing `GetStatus` and split messages are unchanged.
 
 ## Split Link PDUs
 

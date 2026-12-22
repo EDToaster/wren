@@ -71,6 +71,8 @@ export interface MockFirmwareOptions {
    * 16). Defaults to `legacyDiagnostics`: a build without 15 lacks 16 too.
    */
   legacyReconnect?: "CodecError" | "Unsupported";
+  /** Simulate firmware without request 17. */
+  legacyStatus?: "CodecError" | "Unsupported";
 }
 
 const U16_MAX = 0xffff;
@@ -154,6 +156,7 @@ export class MockFirmware {
   private readonly simulatePower: boolean;
   private readonly legacyDiagnostics: MockFirmwareOptions["legacyDiagnostics"];
   private readonly legacyReconnect: MockFirmwareOptions["legacyReconnect"];
+  private readonly legacyStatus: MockFirmwareOptions["legacyStatus"];
   private counters = seededCounters();
   /** Residency has been added to `counters` up to this instant. */
   private accountedAt: number;
@@ -169,6 +172,7 @@ export class MockFirmware {
     this.simulatePower = opts.simulatePower ?? true;
     this.legacyDiagnostics = opts.legacyDiagnostics;
     this.legacyReconnect = opts.legacyReconnect ?? opts.legacyDiagnostics;
+    this.legacyStatus = opts.legacyStatus ?? this.legacyReconnect;
   }
 
   private get limits(): DeviceLimits {
@@ -310,7 +314,7 @@ export class MockFirmware {
     const lim = this.limits;
     // Read-only telemetry must not look like key activity, or reading it would
     // itself keep the simulated keyboard out of its idle tiers.
-    if (req.kind !== "GetStatus" && req.kind !== "Ping" && req.kind !== "GetDiagnostics" && req.kind !== "GetReconnectDiagnostics") {
+    if (!["GetStatus", "GetStatusWithBattery", "Ping", "GetDiagnostics", "GetReconnectDiagnostics"].includes(req.kind)) {
       this.touch();
     }
 
@@ -321,6 +325,14 @@ export class MockFirmware {
         return { kind: "DeviceInfo", info: { ...this.info } };
       case "GetStatus":
         return { kind: "Status", status: this.status() };
+      case "GetStatusWithBattery": {
+        if (this.legacyStatus) return err(this.legacyStatus);
+        const status = this.status();
+        return {
+          kind: "StatusWithBattery",
+          status: { ...status, central_battery_mv: 4103, peripheral_battery_mv: status.split_connected ? 4031 : 0 },
+        };
+      }
       case "GetLayer": {
         if (req.layer >= lim.layerCount) return err("InvalidLayer");
         return { kind: "Layer", layer: req.layer, keys: this.ram.layers[req.layer]!.map((a) => ({ ...a })) };
