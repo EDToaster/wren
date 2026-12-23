@@ -356,8 +356,8 @@ fn simulate(input: &[Edge], p: Profile, optimized: bool) -> Stats {
             };
             for (pos, stream) in changes.iter_mut().enumerate() {
                 let usage = pos as u8 + 4;
-                let down = report.keys.contains(&usage);
-                if down != last.keys.contains(&usage) {
+                let down = report.contains(usage);
+                if down != last.contains(usage) {
                     stream.push(down);
                 }
             }

@@ -294,41 +294,129 @@ fn modifier_only_chord_is_held_like_a_modifier() {
     assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
 }
 
-#[test]
-fn seventh_key_waits_for_a_free_slot() {
-    let mut rig = Rig::corne();
-    let keys = [Q, W, E, R, T, Y, U];
-    for (at, key) in keys.iter().enumerate() {
-        let _ = rig.press(*key, at as u64 * 10);
+/// `report` with `keys` added to the overflow bitmap.
+fn overflow(mut report: HidReport, keys: &[KeyCode]) -> HidReport {
+    for key in keys {
+        let usage = key.hid_usage().expect("a keyboard page key");
+        report.overflow[usize::from(usage / 8)] |= 1 << (usage % 8);
     }
-    let first_six = [
-        KeyCode::Q,
-        KeyCode::W,
-        KeyCode::E,
-        KeyCode::R,
-        KeyCode::T,
-        KeyCode::Y,
-    ];
-    assert_eq!(rig.engine.current_report(), kb(NONE, &first_six));
+    report
+}
 
-    // Releasing one of the six makes room for the seventh.
+const FIRST_SIX: [KeyCode; 6] = [
+    KeyCode::Q,
+    KeyCode::W,
+    KeyCode::E,
+    KeyCode::R,
+    KeyCode::T,
+    KeyCode::Y,
+];
+
+#[test]
+fn seventh_key_goes_to_overflow_and_stays_there() {
+    let mut rig = Rig::corne();
+    for (at, key) in [Q, W, E, R, T, Y].into_iter().enumerate() {
+        let _ = rig.press(key, at as u64 * 10);
+    }
+    assert_eq!(rig.engine.current_report(), kb(NONE, &FIRST_SIX));
+
+    let out = rig.press(U, 60);
+    assert_eq!(
+        out.reports.as_slice(),
+        [overflow(kb(NONE, &FIRST_SIX), &[KeyCode::U])]
+    );
+
+    // A freed slot does not pull the overflow key back in; the keyboard
+    // report stays packed.
+    let rest = [KeyCode::W, KeyCode::E, KeyCode::R, KeyCode::T, KeyCode::Y];
     let out = rig.release(Q, 100);
     assert_eq!(
         out.reports.as_slice(),
-        [kb(
-            NONE,
-            &[
-                KeyCode::W,
-                KeyCode::E,
-                KeyCode::R,
-                KeyCode::T,
-                KeyCode::Y,
-                KeyCode::U
-            ]
+        [overflow(kb(NONE, &rest), &[KeyCode::U])]
+    );
+
+    // The next new key takes the free slot.
+    let out = rig.press(I, 110);
+    let mut with_i = rest.to_vec();
+    with_i.push(KeyCode::I);
+    assert_eq!(
+        out.reports.as_slice(),
+        [overflow(kb(NONE, &with_i), &[KeyCode::U])]
+    );
+
+    let out = rig.release(U, 120);
+    assert_eq!(out.reports.as_slice(), [kb(NONE, &with_i)]);
+    for (at, key) in [W, E, R, T, Y, I].into_iter().enumerate() {
+        let _ = rig.release(key, 200 + at as u64);
+    }
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn key_beyond_the_overflow_bitmap_waits_for_a_free_slot() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, O, Action::key(KeyCode::F13));
+    for (at, key) in [Q, W, E, R, T, Y].into_iter().enumerate() {
+        let _ = rig.press(key, at as u64 * 10);
+    }
+    let out = rig.press(O, 60);
+    assert!(out.reports.is_empty(), "F13 cannot overflow");
+    let out = rig.press(I, 70);
+    assert_eq!(
+        out.reports.as_slice(),
+        [overflow(kb(NONE, &FIRST_SIX), &[KeyCode::I])]
+    );
+
+    // The waiting key is older than I, so it takes the freed slot.
+    let out = rig.release(Q, 80);
+    assert_eq!(
+        out.reports.as_slice(),
+        [overflow(
+            kb(
+                NONE,
+                &[
+                    KeyCode::W,
+                    KeyCode::E,
+                    KeyCode::R,
+                    KeyCode::T,
+                    KeyCode::Y,
+                    KeyCode::F13
+                ]
+            ),
+            &[KeyCode::I]
         )]
     );
-    for (at, key) in keys.iter().enumerate().skip(1) {
-        let _ = rig.release(*key, 200 + at as u64);
+}
+
+#[test]
+fn every_key_can_be_held_at_once() {
+    let mut rig = Rig::corne();
+    let count = rig.config.key_count;
+    let usage = |key: u8| KeyCode(0x04 + u16::from(key));
+    for key in 0..count {
+        rig.set_key(0, key, Action::key(usage(key)));
+    }
+
+    for key in 0..count {
+        let out = rig.press(key, u64::from(key) * 10);
+        let [report] = out.reports.as_slice() else {
+            panic!("key {key}: expected one report");
+        };
+        for held in 0..count {
+            let usage = usage(held).hid_usage().unwrap();
+            assert_eq!(report.contains(usage), held <= key, "key {key}");
+            assert!(!(report.keys.contains(&usage) && report.overflow_contains(usage)));
+        }
+    }
+    let first_six: Vec<KeyCode> = (0..6).map(usage).collect();
+    let rest: Vec<KeyCode> = (6..count).map(usage).collect();
+    assert_eq!(
+        rig.engine.current_report(),
+        overflow(kb(NONE, &first_six), &rest)
+    );
+
+    for key in 0..count {
+        let _ = rig.release(key, 1_000 + u64::from(key));
     }
     assert!(rig.engine.is_idle());
 }
@@ -435,6 +523,31 @@ fn retrigger_inside_a_hold_tap_replay_keeps_both_key_downs() {
             kb(NONE, &[KeyCode::EQUAL]),
         ]
     );
+}
+
+#[test]
+fn overflow_key_with_another_chord_is_pressed_again() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, I, Action::key_with_mods(KeyCode::EQUAL, SHIFT));
+    rig.set_key(0, O, Action::key(KeyCode::EQUAL));
+    for (at, key) in [Q, W, E, R, T, Y].into_iter().enumerate() {
+        let _ = rig.press(key, at as u64 * 10);
+    }
+    let six = kb(NONE, &FIRST_SIX);
+    let _ = rig.press(I, 100);
+    assert_eq!(
+        rig.engine.current_report(),
+        overflow(kb(SHIFT, &FIRST_SIX), &[KeyCode::EQUAL])
+    );
+    let out = rig.press(O, 110);
+    assert_eq!(
+        out.reports.as_slice(),
+        [kb(SHIFT, &FIRST_SIX), overflow(six, &[KeyCode::EQUAL])]
+    );
+    let out = rig.release(I, 120);
+    assert!(out.reports.is_empty());
+    let out = rig.release(O, 130);
+    assert_eq!(out.reports.as_slice(), [six]);
 }
 
 #[test]
