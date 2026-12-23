@@ -1,5 +1,5 @@
 import { desktop } from "../transport/native";
-import { BATTERY_UNKNOWN, SPLIT_BASE_INTERVAL_MS, type LiveStatus, type OutputMode, type PowerState } from "../protocol";
+import { BATTERY_UNKNOWN, SPLIT_BASE_INTERVAL_MS, type DeviceStatus, type OutputMode, type PowerState } from "../protocol";
 import { connectionLabel, isWebBluetoothSupported, isWebHidSupported } from "../transport";
 import { useDevice } from "../state/device";
 import { Badge, Button, Segmented, cx } from "./ui";
@@ -18,20 +18,25 @@ const POWER_LABEL: Record<PowerState, string> = {
   CoordinatedSleep: "Sleeping",
 };
 
-function Battery({ label, pct }: { label: string; pct: number }) {
+function Battery({ label, pct, mv = 0 }: { label: string; pct: number; mv?: number }) {
   const unknown = pct === BATTERY_UNKNOWN || pct > 100;
   const tone = unknown ? "neutral" : pct <= 15 ? "bad" : pct <= 35 ? "warn" : "good";
+  const title = mv > 0
+    ? `${label} half · Last measured voltage. USB power can affect this reading.`
+    : `${label} half battery`;
+  const level = unknown ? (mv > 0 ? "" : "—") : `${pct}%`;
   return (
-    <Badge tone={tone} title={`${label} half battery`}>
+    <Badge tone={tone} title={title}>
       <span className="batt" aria-hidden="true">
         <span className="batt-fill" style={{ width: unknown ? 0 : `${pct}%` }} />
       </span>
-      {label} {unknown ? "—" : `${pct}%`}
+      {label} {level}
+      {mv > 0 && <span className="battery-mv">{unknown ? "" : "· "}{mv} mV</span>}
     </Badge>
   );
 }
 
-function StatusBadges({ status }: { status: LiveStatus }) {
+function StatusBadges({ status }: { status: DeviceStatus }) {
   const { setOutputMode } = useDevice();
   const subrateMs = SPLIT_BASE_INTERVAL_MS * Math.max(1, status.split_subrate_factor);
   return (
@@ -50,8 +55,12 @@ function StatusBadges({ status }: { status: LiveStatus }) {
           { value: "Ble", label: `BLE${status.output_mode === "Ble" || status.ble_connected ? ` ${status.active_bt_profile}` : ""}` },
         ]}
       />
-      <Battery label="L" pct={status.central_battery_pct} />
-      <Battery label="R" pct={status.split_connected ? status.peripheral_battery_pct : BATTERY_UNKNOWN} />
+      <Battery label="L" pct={status.central_battery_pct} mv={status.central_battery_mv} />
+      <Battery
+        label="R"
+        pct={status.split_connected ? status.peripheral_battery_pct : BATTERY_UNKNOWN}
+        mv={status.split_connected ? status.peripheral_battery_mv : 0}
+      />
       <Badge
         tone={status.split_connected ? "neutral" : "bad"}
         title={status.split_connected ? `Split link subrate factor ${status.split_subrate_factor} → ${subrateMs.toFixed(1)} ms effective interval` : "Peripheral half not connected"}

@@ -5,7 +5,7 @@ import type {
   DeviceInfo,
   HoldTapProfile,
   LinkDiagnostics,
-  LiveStatus,
+  DeviceStatus,
   OutputMode,
   PowerPolicy,
   ReconnectDiagnostics,
@@ -36,6 +36,8 @@ export class UnexpectedResponseError extends Error {
 type ResponseOf<K extends RpcResponseKind> = Extract<RpcResponse, { kind: K }>;
 
 export class WrenClient {
+  private legacyStatus = false;
+
   constructor(readonly transport: WrenTransport) {}
 
   async call<K extends RpcResponseKind>(req: RpcRequest, expect: K): Promise<ResponseOf<K>> {
@@ -51,7 +53,15 @@ export class WrenClient {
   async deviceInfo(): Promise<DeviceInfo> {
     return (await this.call({ kind: "GetDeviceInfo" }, "DeviceInfo")).info;
   }
-  async status(): Promise<LiveStatus> {
+  async status(): Promise<DeviceStatus> {
+    if (!this.legacyStatus) {
+      const res = await this.transport.request({ kind: "GetStatusWithBattery" });
+      if (res.kind === "StatusWithBattery") return res.status;
+      if (res.kind !== "Error") throw new UnexpectedResponseError("StatusWithBattery", res.kind);
+      if (res.error !== "CodecError" && res.error !== "Unsupported") throw new RpcRemoteError(res.error, "GetStatusWithBattery");
+      // One probe per connection, not a failed request on every poll.
+      this.legacyStatus = true;
+    }
     return (await this.call({ kind: "GetStatus" }, "Status")).status;
   }
   async layer(layer: number): Promise<Action[]> {

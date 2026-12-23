@@ -218,7 +218,7 @@ export function PowerTab() {
               sliderMax={1800}
               step={10}
               suffix="s"
-              hint={`SAADC VDDH/5 sample every ${formatDuration(draft.battery_report_interval_s * 1000)}.`}
+              hint={`Battery voltage measured every ${formatDuration(draft.battery_report_interval_s * 1000)}.`}
             />
             <div className="grid-2">
               <RangeField label="Debounce press" value={draft.debounce_press_ms} onChange={(v) => set({ debounce_press_ms: v })} min={0} max={50} suffix="ms" hint="Eager: report on first edge." />

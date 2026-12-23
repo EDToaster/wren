@@ -353,8 +353,10 @@ impl Central<'_> {
             if cfg!(feature = "dongle") && slot == 1 {
                 // The left satellite stands in for the central half.
                 self.rpc.status.central_battery_pct = 255;
+                self.rpc.central_battery_mv = 0;
             } else if slot == 0 {
                 self.rpc.status.peripheral_battery_pct = 255;
+                self.rpc.peripheral_battery_mv = 0;
                 if was_up && !cfg!(feature = "dongle") {
                     // BLE hosts stop showing a stale level, as with ZMK.
                     PERIPHERAL_BATTERY.sender().send(0);
@@ -592,13 +594,19 @@ pub async fn central(
                 {
                     c.keys(slot, &edges, t)
                 }
-                Event::Remote(slot, Remote::BatteryLevel { percent, .. })
-                    if c.links.get(slot as usize) == Some(&true) =>
-                {
+                Event::Remote(
+                    slot,
+                    Remote::BatteryLevel {
+                        percent,
+                        millivolts,
+                    },
+                ) if c.links.get(slot as usize) == Some(&true) => {
                     if cfg!(feature = "dongle") && slot == 1 {
                         c.rpc.status.central_battery_pct = percent;
+                        c.rpc.central_battery_mv = millivolts;
                     } else if slot == 0 {
                         c.rpc.status.peripheral_battery_pct = percent;
+                        c.rpc.peripheral_battery_mv = millivolts;
                         if !cfg!(feature = "dongle") {
                             PERIPHERAL_BATTERY.sender().send(percent);
                         }
@@ -608,11 +616,12 @@ pub async fn central(
                 Event::Remote(slot, Remote::SleepAck) => c.ack_sleep(slot, t),
                 Event::Split(slot, up) => c.split(slot, up, t),
                 Event::Host(slot, up) => c.host_link(slot, up, t),
-                Event::Battery(pct, _) => {
+                Event::Battery(pct, mv) => {
                     // A dongle has no battery of its own; its central level
                     // comes from the left satellite.
                     if !cfg!(feature = "dongle") {
                         c.rpc.status.central_battery_pct = pct;
+                        c.rpc.central_battery_mv = mv;
                         BATTERY.sender().send(pct);
                     }
                     false

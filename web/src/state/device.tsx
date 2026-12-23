@@ -8,7 +8,7 @@ import {
   type DeviceInfo,
   type HoldTapProfile,
   type LinkDiagnostics,
-  type LiveStatus,
+  type DeviceStatus,
   type OutputMode,
   type PowerPolicy,
   type ReconnectDiagnostics,
@@ -72,7 +72,7 @@ export interface DeviceState {
   /** Why the last connection attempt failed; stays up until dismissed or the next attempt. */
   connectError: string | null;
   config: DeviceConfig | null;
-  status: LiveStatus | null;
+  status: DeviceStatus | null;
   diagnostics: DiagnosticsState;
   traffic: TrafficEvent[];
   toasts: Toast[];
@@ -168,7 +168,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
   const [connection, setConnection] = useState<ConnectionInfo | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [config, setConfig] = useState<DeviceConfig | null>(null);
-  const [status, setStatus] = useState<LiveStatus | null>(null);
+  const [status, setStatus] = useState<DeviceStatus | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsState>(NO_DIAGNOSTICS);
   const diagnosticsInFlight = useRef(false);
   const [traffic, setTraffic] = useState<TrafficEvent[]>([]);

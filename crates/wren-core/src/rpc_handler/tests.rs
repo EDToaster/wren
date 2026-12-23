@@ -144,6 +144,28 @@ fn new_state_reports_a_freshly_booted_keyboard() {
 }
 
 #[test]
+fn battery_status_keeps_voltage_even_when_charge_is_unknown() {
+    let (mut config, mut state) = setup();
+    let status = state.status;
+    for left in [0, 4187] {
+        state.central_battery_mv = left;
+        let before = state;
+        assert_eq!(
+            handle_rpc_request(RpcRequest::GetStatusWithBattery, &mut config, &mut state),
+            (
+                RpcResponse::StatusWithBattery {
+                    status,
+                    central_battery_mv: left,
+                    peripheral_battery_mv: 0,
+                },
+                RpcSideEffect::None
+            )
+        );
+        assert_eq!(state, before);
+    }
+}
+
+#[test]
 fn status_returns_what_the_firmware_last_stored() {
     let (mut config, mut state) = setup();
     state.status = LiveStatus {
@@ -163,6 +185,19 @@ fn status_returns_what_the_firmware_last_stored() {
     assert_eq!(
         handle_rpc_request(RpcRequest::GetStatus, &mut config, &mut state),
         (RpcResponse::Status(status), RpcSideEffect::None)
+    );
+    state.central_battery_mv = 4021;
+    state.peripheral_battery_mv = 3812;
+    assert_eq!(
+        handle_rpc_request(RpcRequest::GetStatusWithBattery, &mut config, &mut state),
+        (
+            RpcResponse::StatusWithBattery {
+                status,
+                central_battery_mv: 4021,
+                peripheral_battery_mv: 3812,
+            },
+            RpcSideEffect::None
+        )
     );
     assert_eq!(state.status, status);
 }

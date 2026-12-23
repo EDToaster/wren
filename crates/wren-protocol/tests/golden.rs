@@ -227,6 +227,11 @@ fn rpc_request_remaining_variants() {
         &RpcRequest::GetDeviceInfo,
         "01",
     );
+    assert_golden(
+        "RpcRequest::GetStatusWithBattery",
+        &RpcRequest::GetStatusWithBattery,
+        "11",
+    );
     assert_golden("RpcRequest::GetStatus", &RpcRequest::GetStatus, "02");
     assert_golden(
         "RpcRequest::GetLayer",
@@ -428,6 +433,15 @@ fn rpc_response_status() {
         "RpcResponse::Status",
         &RpcResponse::Status(idle_ble_status()),
         "03 01 02 00 01 01 01 03 57 ff 04 01",
+    );
+    assert_golden(
+        "RpcResponse::StatusWithBattery",
+        &RpcResponse::StatusWithBattery {
+            status: idle_ble_status(),
+            central_battery_mv: 4021,
+            peripheral_battery_mv: 4187,
+        },
+        "0b 01 02 00 01 01 01 03 57 ff 04 01 b5 1f db 20",
     );
 }
 
@@ -782,8 +796,8 @@ fn decode_rejects_trailing_bytes() {
 #[test]
 fn decode_rejects_malformed_input() {
     // Discriminants one past the last variant of each enum.
-    assert_eq!(decode_rpc_request(&hex("11")), Err(CodecError::Malformed));
-    assert_eq!(decode_rpc_response(&hex("0b")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_request(&hex("12")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_response(&hex("0c")), Err(CodecError::Malformed));
     // ReconnectDiagnostics with DirectedOutcome 5 and ReconnectPath 3.
     assert_eq!(
         decode_rpc_response(&hex("0a 00 00 05 00 00 00 00 00")),

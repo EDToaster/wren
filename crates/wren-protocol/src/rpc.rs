@@ -70,6 +70,8 @@ pub enum RpcRequest {
     GetDiagnostics,
     /// `16`: read how fast this boot reached a host.
     GetReconnectDiagnostics,
+    /// `17`: read status and both battery voltages in one snapshot.
+    GetStatusWithBattery,
 }
 
 impl RpcRequest {
@@ -154,6 +156,15 @@ pub enum RpcResponse {
     Diagnostics(LinkDiagnostics),
     /// `10`: answer to [`RpcRequest::GetReconnectDiagnostics`].
     ReconnectDiagnostics(ReconnectDiagnostics),
+    /// `11`: answer to [`RpcRequest::GetStatusWithBattery`].
+    StatusWithBattery {
+        /// The unchanged v1 status.
+        status: LiveStatus,
+        /// Last left voltage, or zero if unavailable.
+        central_battery_mv: u16,
+        /// Last right voltage, or zero if unavailable.
+        peripheral_battery_mv: u16,
+    },
 }
 
 impl From<RpcError> for RpcResponse {

@@ -123,6 +123,15 @@ export interface LiveStatus {
   config_dirty: boolean;
 }
 
+/** Zero means not yet sampled or disconnected, not an empty battery. */
+export interface BatteryVoltages {
+  central_battery_mv: number;
+  peripheral_battery_mv: number;
+}
+
+/** Older firmware only supplies the original LiveStatus fields. */
+export type DeviceStatus = LiveStatus & Partial<BatteryVoltages>;
+
 // ---- Link diagnostics (optional RPC, added without changing v1 layouts) ----
 
 /** Host connection-parameter negotiation status. */
@@ -237,7 +246,8 @@ export type RpcRequest =
   /** Optional: firmware built before discriminant 15 answers `Error(CodecError)` or `Error(Unsupported)`. */
   | { kind: "GetDiagnostics" }
   /** Optional: firmware built before discriminant 16 answers `Error(CodecError)` or `Error(Unsupported)`. */
-  | { kind: "GetReconnectDiagnostics" };
+  | { kind: "GetReconnectDiagnostics" }
+  | { kind: "GetStatusWithBattery" };
 
 export type RpcRequestKind = RpcRequest["kind"];
 
@@ -259,6 +269,7 @@ export const RPC_REQUEST_VARIANTS = [
   "EnterBootloader",
   "GetDiagnostics",
   "GetReconnectDiagnostics",
+  "GetStatusWithBattery",
 ] as const satisfies readonly RpcRequestKind[];
 
 export const RPC_ERRORS = [
@@ -284,7 +295,8 @@ export type RpcResponse =
   | { kind: "PowerPolicy"; policy: PowerPolicy }
   | { kind: "Error"; error: RpcError }
   | { kind: "Diagnostics"; diagnostics: LinkDiagnostics }
-  | { kind: "ReconnectDiagnostics"; reconnect: ReconnectDiagnostics };
+  | { kind: "ReconnectDiagnostics"; reconnect: ReconnectDiagnostics }
+  | { kind: "StatusWithBattery"; status: LiveStatus & BatteryVoltages };
 
 export type RpcResponseKind = RpcResponse["kind"];
 
@@ -300,6 +312,7 @@ export const RPC_RESPONSE_VARIANTS = [
   "Error",
   "Diagnostics",
   "ReconnectDiagnostics",
+  "StatusWithBattery",
 ] as const satisfies readonly RpcResponseKind[];
 
 // ---- Split link PDUs -------------------------------------------------------

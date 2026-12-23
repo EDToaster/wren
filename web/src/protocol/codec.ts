@@ -428,6 +428,7 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
       return;
     case "GetDeviceInfo":
     case "GetStatus":
+    case "GetStatusWithBattery":
     case "GetPowerPolicy":
     case "SaveConfig":
     case "ResetDefaults":
@@ -471,6 +472,7 @@ export function readRpcRequest(r: R): RpcRequest {
       return { kind, value: r.u32() };
     case "GetDeviceInfo":
     case "GetStatus":
+    case "GetStatusWithBattery":
     case "GetPowerPolicy":
     case "SaveConfig":
     case "ResetDefaults":
@@ -537,6 +539,11 @@ export function writeRpcResponse(w: W, res: RpcResponse): void {
     case "ReconnectDiagnostics":
       writeReconnectDiagnostics(w, res.reconnect);
       return;
+    case "StatusWithBattery":
+      writeLiveStatus(w, res.status);
+      w.u16(res.status.central_battery_mv);
+      w.u16(res.status.peripheral_battery_mv);
+      return;
     default:
       unreachable(res);
   }
@@ -567,6 +574,8 @@ export function readRpcResponse(r: R): RpcResponse {
       return { kind, diagnostics: readLinkDiagnostics(r) };
     case "ReconnectDiagnostics":
       return { kind, reconnect: readReconnectDiagnostics(r) };
+    case "StatusWithBattery":
+      return { kind, status: { ...readLiveStatus(r), central_battery_mv: r.u16(), peripheral_battery_mv: r.u16() } };
     default:
       return unreachable(kind);
   }
