@@ -33,7 +33,9 @@ export type Action =
   | { kind: "Bootloader" }
   | { kind: "SleepNow" }
   /** Drop the live link to one BLE host profile (`0..MAX_BT_PROFILES`) while keeping its bond. Discriminant 12. */
-  | { kind: "BtDisconnect"; profile: number };
+  | { kind: "BtDisconnect"; profile: number }
+  /** Reboot the chosen board, whichever half the key is on. Replaces `Bootloader`, which has no target. */
+  | { kind: "BootloaderOn"; component: Component };
 
 export type ActionKind = Action["kind"];
 
@@ -51,6 +53,7 @@ export const ACTION_VARIANTS = [
   "Bootloader",
   "SleepNow",
   "BtDisconnect",
+  "BootloaderOn",
 ] as const satisfies readonly ActionKind[];
 
 export const HOLD_TAP_FLAVORS = ["HoldPreferred", "Balanced", "TapPreferred"] as const;

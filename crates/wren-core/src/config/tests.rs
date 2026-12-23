@@ -5,9 +5,9 @@ use std::vec;
 use std::vec::Vec;
 
 use wren_protocol::{
-    Action, CodecError, ComboDef, ComboKeys, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_COMBOS,
-    MAX_HOLD_TAP_PROFILES, MAX_KEYS, MAX_LAYERS, Modifiers, PROTOCOL_VERSION, PowerPolicy,
-    RpcError,
+    Action, CodecError, ComboDef, ComboKeys, Component, HoldTapFlavor, HoldTapProfile, KeyCode,
+    MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_KEYS, MAX_LAYERS, Modifiers, PROTOCOL_VERSION,
+    PowerPolicy, RpcError,
 };
 
 use super::{
@@ -358,6 +358,7 @@ fn set_key_validates_layer_key_and_action() {
         Action::BtClear,
         Action::OutputToggle,
         Action::Bootloader,
+        Action::BootloaderOn(Component::Right),
         Action::SleepNow,
     ];
     for (n, action) in good_actions.into_iter().enumerate() {

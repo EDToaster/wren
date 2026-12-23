@@ -333,13 +333,8 @@ impl Central<'_> {
                         self.sync_route();
                     }
                 }
-                SystemEvent::Bootloader(half) => {
-                    let component = match half {
-                        Some(SplitHalf::Left) => Component::Left,
-                        Some(SplitHalf::Right) => Component::Right,
-                        None => LOCAL,
-                    };
-                    reboot_to_bootloader(component, self.links);
+                SystemEvent::Bootloader(target) => {
+                    reboot_to_bootloader(target.unwrap_or(LOCAL), self.links);
                 }
                 SystemEvent::SleepNow => {
                     if apply(self.power.request_sleep_now(t), self.links) {

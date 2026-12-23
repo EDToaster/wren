@@ -108,6 +108,9 @@ export function writeAction(w: W, a: Action): void {
     case "BtDisconnect":
       w.u8(a.profile);
       return;
+    case "BootloaderOn":
+      writeUnitEnum(w, COMPONENTS, a.component, "Component");
+      return;
     default:
       unreachable(a);
   }
@@ -148,6 +151,8 @@ export function readAction(r: R): Action {
     case "BtSelect":
     case "BtDisconnect":
       return { kind, profile: r.u8() };
+    case "BootloaderOn":
+      return { kind, component: readUnitEnum(r, COMPONENTS, "Component") };
     default:
       return unreachable(kind);
   }

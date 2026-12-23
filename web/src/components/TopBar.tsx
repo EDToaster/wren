@@ -1,6 +1,6 @@
 import { desktop } from "../transport/native";
 import { useState } from "react";
-import { BATTERY_UNKNOWN, COMPONENTS, SPLIT_BASE_INTERVAL_MS, isConnected, type Component, type Components, type DeviceStatus, type OutputMode, type PowerState } from "../protocol";
+import { BATTERY_UNKNOWN, COMPONENTS, COMPONENT_LABELS, SPLIT_BASE_INTERVAL_MS, isConnected, type Component, type Components, type DeviceStatus, type OutputMode, type PowerState } from "../protocol";
 import { connectionLabel, isWebBluetoothSupported, isWebHidSupported } from "../transport";
 import { useDevice } from "../state/device";
 import { Badge, Button, Segmented, cx } from "./ui";
@@ -17,12 +17,6 @@ const POWER_LABEL: Record<PowerState, string> = {
   ShortIdle: "Short idle",
   DeepIdle: "Deep idle",
   CoordinatedSleep: "Sleeping",
-};
-
-const COMPONENT_LABEL: Record<Component, string> = {
-  Dongle: "Dongle",
-  Left: "Left half",
-  Right: "Right half",
 };
 
 function Battery({ label, pct, mv = 0 }: { label: string; pct: number; mv?: number }) {
@@ -90,7 +84,7 @@ export function TopBar() {
   const onMenuToggle = async (open: boolean) => setComponents(open ? await readComponents() : null);
 
   const rebootToBootloader = (button: HTMLElement, component: Component, local: boolean) => {
-    const name = COMPONENT_LABEL[component].toLowerCase();
+    const name = COMPONENT_LABELS[component].toLowerCase();
     const consequence = local
       ? "The configurator will disconnect."
       : "It stops typing until it restarts, and flashing it needs its own USB cable.";
@@ -145,7 +139,7 @@ export function TopBar() {
                 {components &&
                   COMPONENTS.filter((c) => isConnected(components, c)).map((c) => (
                     <button type="button" key={c} onClick={(e) => rebootToBootloader(e.currentTarget, c, c === components.local)}>
-                      {COMPONENT_LABEL[c]} bootloader…
+                      {COMPONENT_LABELS[c]} bootloader…
                     </button>
                   ))}
                 <hr />
