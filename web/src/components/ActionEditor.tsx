@@ -1,21 +1,24 @@
 import { useEffect, useState } from "react";
 import {
   ACTION_KIND_LABELS,
+  COMPONENT_LABELS,
   MAX_BT_PROFILES,
   actionLabel,
   kc,
   type Action,
   type ActionKind,
+  type Component,
   type HoldTapProfile,
 } from "../protocol";
 import { KeyChip, KeyPicker, ModifierPicker } from "./KeyPicker";
+import { useDevice } from "../state/device";
 import { cx } from "./ui";
 
 const GROUPS: { label: string; kinds: ActionKind[] }[] = [
   { label: "Keys", kinds: ["Key", "HoldTap", "LayerTap"] },
   { label: "Layers", kinds: ["MomentaryLayer", "ToggleLayer"] },
   { label: "Wireless", kinds: ["BtSelect", "BtDisconnect", "BtClear", "OutputToggle"] },
-  { label: "System", kinds: ["Bootloader", "SleepNow"] },
+  { label: "System", kinds: ["BootloaderOn", "SleepNow"] },
   { label: "Pass", kinds: ["Transparent", "NoOp"] },
 ];
 
@@ -51,9 +54,45 @@ export function convertAction(from: Action, kind: ActionKind): Action {
     case "BtSelect":
     case "BtDisconnect":
       return { kind, profile: from.kind === "BtSelect" || from.kind === "BtDisconnect" ? from.profile : 0 };
+    case "BootloaderOn":
+      return { kind, component: "Left" };
     default:
       return { kind } as Action;
   }
+}
+
+/** `value` is `null` for a key saved before bootloader keys had a target. */
+function BootloaderTarget({ value, onChange }: { value: Component | null; onChange: (c: Component) => void }) {
+  const { readComponents } = useDevice();
+  const [hasDongle, setHasDongle] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void readComponents().then((c) => live && setHasDongle(c?.local === "Dongle"));
+    return () => {
+      live = false;
+    };
+  }, [readComponents]);
+  // A half that is offline right now can still be chosen.
+  const options: Component[] = hasDongle || value === "Dongle" ? ["Left", "Right", "Dongle"] : ["Left", "Right"];
+  return (
+    <div className="action-fields">
+      <div className="field-row">
+        <span className="field-label">Reboot</span>
+        <div className="layer-pills" role="radiogroup" aria-label="Board to reboot">
+          {options.map((c) => (
+            <button key={c} type="button" role="radio" aria-checked={c === value} className={cx("chip", c === value && "active")} onClick={() => onChange(c)}>
+              {COMPONENT_LABELS[c]}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="muted small action-note">
+        {value
+          ? "Reboots this board into its UF2 bootloader so you can drag-and-drop new firmware. Does nothing if the board isn't connected."
+          : "Choose which board to reboot. Until you do, this key reboots the dongle, or the left half without one."}
+      </p>
+    </div>
+  );
 }
 
 export function ActionEditor({
@@ -128,7 +167,7 @@ export function ActionEditor({
                 <button
                   key={k}
                   type="button"
-                  className={cx("chip", action.kind === k && "active")}
+                  className={cx("chip", (action.kind === k || (action.kind === "Bootloader" && k === "BootloaderOn")) && "active")}
                   onClick={() => action.kind !== k && onChange(convertAction(action, k))}
                 >
                   {ACTION_KIND_LABELS[k]}
@@ -225,9 +264,12 @@ export function ActionEditor({
         </div>
       )}
 
-      {(action.kind === "Bootloader" || action.kind === "SleepNow" || action.kind === "BtClear" || action.kind === "OutputToggle") && (
+      {(action.kind === "Bootloader" || action.kind === "BootloaderOn") && (
+        <BootloaderTarget value={action.kind === "BootloaderOn" ? action.component : null} onChange={(component) => onChange({ kind: "BootloaderOn", component })} />
+      )}
+
+      {(action.kind === "SleepNow" || action.kind === "BtClear" || action.kind === "OutputToggle") && (
         <p className="muted small action-note">
-          {action.kind === "Bootloader" && "Reboots the half this key is on into its UF2 bootloader so you can drag-and-drop new firmware. A combo across both halves reboots the dongle, or the left half without one."}
           {action.kind === "SleepNow" && "Both halves coordinate and enter System OFF immediately; any key press wakes them."}
           {action.kind === "BtClear" && "Clears the bond for the currently selected BLE host profile."}
           {action.kind === "OutputToggle" && "Toggles host output preference between USB and BLE."}

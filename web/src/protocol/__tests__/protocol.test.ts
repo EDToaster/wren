@@ -281,7 +281,6 @@ describe("Action::BtDisconnect (discriminant 12)", () => {
 
   it("is appended after SleepNow with postcard discriminant 0x0c", () => {
     expect(ACTION_VARIANTS.indexOf("BtDisconnect")).toBe(12);
-    expect(ACTION_VARIANTS.at(-1)).toBe("BtDisconnect");
     expect(ACTION_VARIANTS.indexOf("BtSelect")).toBe(7);
   });
 
@@ -312,7 +311,7 @@ describe("Action::BtDisconnect (discriminant 12)", () => {
     expect(() => encodeAction({ kind: "BtDisconnect", profile: 256 })).toThrow(PostcardError);
     expect(() => decodeAction(fromHex("0c"))).toThrow(/unexpected end/);
     expect(() => decodeAction(fromHex("0c 00 00"))).toThrow(/trailing/);
-    expect(() => decodeAction(fromHex("0d 00"))).toThrow(/discriminant/);
+    expect(() => decodeAction(fromHex("0e 00"))).toThrow(/discriminant/);
   });
 
   it("frames inside SetKey requests", () => {

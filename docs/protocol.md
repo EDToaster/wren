@@ -93,11 +93,12 @@ Standard USB HID Usage Page `0x07` keyboard usages (`0x0000..=0x00E7`), plus Con
 7. `BtSelect(u8)` — switch active BLE host profile (`0..4`) without dropping other connected BLE hosts
 8. `BtClear` — disconnect the active BLE host profile and erase its bond
 9. `OutputToggle` — toggle USB vs BLE host output preference
-10. `Bootloader` — reboot the half the key is on into the Adafruit UF2 bootloader (GPREGRET = `0x57`). A combo spanning both halves reboots the central
+10. `Bootloader` — reboot the board running the keymap (the dongle, or the left half without one) into the Adafruit UF2 bootloader (GPREGRET = `0x57`). Kept so keymaps already in flash decode; assign `BootloaderOn` instead
 11. `SleepNow` — trigger immediate coordinated deep sleep
 12. `BtDisconnect(u8)` — disconnect one BLE host profile slot (`0..4`) without erasing its bond
+13. `BootloaderOn(Component)` — reboot the chosen board into its UF2 bootloader, whichever half the key is on. Does nothing if that board is not connected
 
-`BtDisconnect` was appended after the original variants, so discriminants `0..=11` and every config already stored in flash keep their encoding. On the wire, `BtDisconnect(n)` is the two bytes `0x0C, n`. Firmware built before the variant existed rejects discriminant `12` with `RpcError::CodecError`.
+`BtDisconnect` and `BootloaderOn` were appended after the original variants, so discriminants `0..=11` and every config already stored in flash keep their encoding. On the wire, `BtDisconnect(n)` is the two bytes `0x0C, n`. Likewise, `BootloaderOn(c)` is `0x0D, c`. Firmware built before a variant existed rejects its discriminant with `RpcError::CodecError`.
 
 #### Bluetooth profile actions
 

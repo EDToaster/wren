@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::constants::MAX_COMBO_KEYS;
+use crate::device::Component;
 use crate::keycode::KeyCode;
 use crate::modifiers::Modifiers;
 
@@ -62,8 +63,11 @@ pub enum Action {
     BtClear,
     /// `9`: toggles the USB versus BLE host output preference.
     OutputToggle,
-    /// `10`: reboots into the Adafruit UF2 bootloader
+    /// `10`: reboots the board running the keymap (the dongle, or the left
+    /// half without one) into the Adafruit UF2 bootloader
     /// ([`BOOTLOADER_GPREGRET_MAGIC`](crate::constants::BOOTLOADER_GPREGRET_MAGIC)).
+    /// Kept so keymaps already in flash still decode; the configurator now
+    /// assigns [`Action::BootloaderOn`].
     Bootloader,
     /// `11`: triggers an immediate coordinated deep sleep.
     SleepNow,
@@ -76,6 +80,9 @@ pub enum Action {
     /// Appended after the original variants so that discriminants `0..=11`,
     /// and every config already stored in flash, keep their encoding.
     BtDisconnect(u8),
+    /// `13`: reboots the chosen board into its UF2 bootloader, whichever half
+    /// the key is on. Does nothing if that board is not connected.
+    BootloaderOn(Component),
 }
 
 impl Action {
@@ -266,6 +273,7 @@ mod tests {
             (Action::Bootloader, 1),
             (Action::SleepNow, 1),
             (Action::BtDisconnect(u8::MAX), 2),
+            (Action::BootloaderOn(Component::Right), 2),
         ];
         let mut buf = [0u8; 16];
         for (action, expected_len) in worst_cases {

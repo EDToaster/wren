@@ -484,6 +484,7 @@ pub fn validate_action(action: &Action) -> Result<(), RpcError> {
         | Action::BtClear
         | Action::OutputToggle
         | Action::Bootloader
+        | Action::BootloaderOn(_)
         | Action::SleepNow => Ok(()),
         Action::Key { code, .. } => codes_ok(code.is_valid()),
         Action::MomentaryLayer(layer) | Action::ToggleLayer(layer) => layer_ok(layer),

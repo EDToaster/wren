@@ -114,7 +114,7 @@ fn idle_ble_status() -> LiveStatus {
 }
 
 /// One of every `Action` variant, in discriminant order.
-fn every_action() -> [Action; 13] {
+fn every_action() -> [Action; 14] {
     [
         Action::NoOp,
         Action::Transparent,
@@ -129,6 +129,7 @@ fn every_action() -> [Action; 13] {
         Action::Bootloader,
         Action::SleepNow,
         Action::BtDisconnect(2),
+        Action::BootloaderOn(Component::Right),
     ]
 }
 
@@ -520,12 +521,42 @@ fn action_bt_disconnect_is_discriminant_12() {
         "04 02 05 0c 03",
     );
 
-    // The slot byte is required, and 13 is still not an Action.
+    // The slot byte is required.
     assert_eq!(
         codec::decode::<Action>(&[12]),
         Err(CodecError::UnexpectedEnd)
     );
-    assert_eq!(codec::decode::<Action>(&[13]), Err(CodecError::Malformed));
+}
+
+#[test]
+fn action_bootloader_on_is_discriminant_13() {
+    assert_golden(
+        "Action::BootloaderOn(Dongle)",
+        &Action::BootloaderOn(Component::Dongle),
+        "0d 00",
+    );
+    assert_golden(
+        "Action::BootloaderOn(Left)",
+        &Action::BootloaderOn(Component::Left),
+        "0d 01",
+    );
+    assert_golden(
+        "Action::BootloaderOn(Right)",
+        &Action::BootloaderOn(Component::Right),
+        "0d 02",
+    );
+
+    // The board is required and must be one of the three, and 14 is still
+    // not an Action.
+    assert_eq!(
+        codec::decode::<Action>(&[13]),
+        Err(CodecError::UnexpectedEnd)
+    );
+    assert_eq!(
+        codec::decode::<Action>(&[13, 3]),
+        Err(CodecError::Malformed)
+    );
+    assert_eq!(codec::decode::<Action>(&[14]), Err(CodecError::Malformed));
 }
 
 #[test]
@@ -536,7 +567,7 @@ fn rpc_response_layer_covers_every_action_variant() {
             layer: 1,
             keys: LayerKeys::from_slice(&every_action()).unwrap(),
         },
-        "04 01 0d 00 01 02 04 00 03 01 04 02 05 01 e7 01 00 33 00 06 00 02 2c 00 07 03 08 09 0a 0b 0c 02",
+        "04 01 0e 00 01 02 04 00 03 01 04 02 05 01 e7 01 00 33 00 06 00 02 2c 00 07 03 08 09 0a 0b 0c 02 0d 02",
     );
 }
 
@@ -837,9 +868,9 @@ fn decode_rejects_malformed_input() {
         Err(CodecError::Malformed)
     );
     assert_eq!(decode_split_command(&hex("06")), Err(CodecError::Malformed));
-    // SetKey with Action discriminant 13.
+    // SetKey with Action discriminant 14.
     assert_eq!(
-        decode_rpc_request(&hex("04 00 00 0d")),
+        decode_rpc_request(&hex("04 00 00 0e")),
         Err(CodecError::Malformed)
     );
     // SetOutputMode with OutputMode discriminant 3.

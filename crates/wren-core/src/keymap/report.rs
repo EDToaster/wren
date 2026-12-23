@@ -1,8 +1,7 @@
 //! What the keymap engine produces: HID reports and system events.
 
 use heapless::Vec;
-
-use crate::corne::SplitHalf;
+use wren_protocol::Component;
 
 /// Most HID reports one engine step can return.
 ///
@@ -100,10 +99,9 @@ pub enum SystemEvent {
     BtClear,
     /// Toggle the USB versus BLE host output preference.
     OutputToggle,
-    /// Reboot this half into the UF2 bootloader: the one the key is on.
-    /// `None` for a combo spanning both halves, which addresses the board
-    /// running the engine.
-    Bootloader(Option<SplitHalf>),
+    /// Reboot this board into the UF2 bootloader; `None` is the one running
+    /// the engine.
+    Bootloader(Option<Component>),
     /// Enter coordinated deep sleep now
     /// ([`PowerManager::request_sleep_now`](crate::PowerManager::request_sleep_now)).
     SleepNow,

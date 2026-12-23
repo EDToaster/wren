@@ -46,6 +46,9 @@ export const ACTION_VECTORS: [string, Action, string][] = [
   ["BtDisconnect(1)", { kind: "BtDisconnect", profile: 1 }, "0c 01"],
   ["BtDisconnect(2)", { kind: "BtDisconnect", profile: 2 }, "0c 02"],
   ["BtDisconnect(3)", { kind: "BtDisconnect", profile: 3 }, "0c 03"],
+  ["BootloaderOn(Dongle)", { kind: "BootloaderOn", component: "Dongle" }, "0d 00"],
+  ["BootloaderOn(Left)", { kind: "BootloaderOn", component: "Left" }, "0d 01"],
+  ["BootloaderOn(Right)", { kind: "BootloaderOn", component: "Right" }, "0d 02"],
 ];
 
 export const HML_HEX = "00 01 98 02 af 01 96 01 01 c0 9f f0 87 fc 71";

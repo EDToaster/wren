@@ -96,7 +96,6 @@ use wren_protocol::{
 };
 
 use crate::config::DynamicConfig;
-use crate::corne::{CorneMatrixMap, SplitHalf};
 use combo::ComboState;
 
 pub use report::{
@@ -590,29 +589,12 @@ impl KeymapEngine {
             }
             Action::BtClear => out.push_system_event(SystemEvent::BtClear),
             Action::OutputToggle => out.push_system_event(SystemEvent::OutputToggle),
-            Action::Bootloader => {
-                let half = Self::half_pressing(position, config);
-                out.push_system_event(SystemEvent::Bootloader(half));
+            Action::Bootloader => out.push_system_event(SystemEvent::Bootloader(None)),
+            Action::BootloaderOn(component) => {
+                out.push_system_event(SystemEvent::Bootloader(Some(component)));
             }
             Action::SleepNow => out.push_system_event(SystemEvent::SleepNow),
         }
-    }
-
-    /// The half `position` is on. A combo is on a half if all of its keys
-    /// are.
-    fn half_pressing(position: u8, config: &DynamicConfig) -> Option<SplitHalf> {
-        if position < COMBO_POSITION_BASE {
-            return CorneMatrixMap::half_of(position);
-        }
-        let combo = config
-            .combos
-            .get(usize::from(position - COMBO_POSITION_BASE))?;
-        let half = CorneMatrixMap::half_of(*combo.keys.first()?)?;
-        combo
-            .keys
-            .iter()
-            .all(|key| CorneMatrixMap::half_of(*key) == Some(half))
-            .then_some(half)
     }
 
     /// The action a press of `position` performs right now.

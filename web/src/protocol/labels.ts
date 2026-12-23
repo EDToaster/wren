@@ -1,6 +1,6 @@
 /** Human-readable rendering of `Action`s for keycaps, tooltips and lists. */
 import { chordExpression, chordLabel, keyName } from "./keycodes";
-import type { Action, ActionKind } from "./types";
+import type { Action, ActionKind, Component } from "./types";
 
 export interface ActionLabel {
   /** Main keycap legend (tap behavior). */
@@ -13,6 +13,12 @@ export interface ActionLabel {
   tone: "key" | "mod" | "layer" | "holdtap" | "bt" | "system" | "trans" | "none";
 }
 
+export const COMPONENT_LABELS: Record<Component, string> = {
+  Dongle: "Dongle",
+  Left: "Left half",
+  Right: "Right half",
+};
+
 export const ACTION_KIND_LABELS: Record<ActionKind, string> = {
   Key: "Key",
   HoldTap: "Hold-Tap",
@@ -24,6 +30,7 @@ export const ACTION_KIND_LABELS: Record<ActionKind, string> = {
   BtDisconnect: "BT Disconnect",
   OutputToggle: "Output Toggle",
   Bootloader: "Bootloader",
+  BootloaderOn: "Bootloader",
   SleepNow: "Sleep Now",
   Transparent: "Transparent",
   NoOp: "None (NoOp)",
@@ -75,7 +82,9 @@ export function actionLabel(a: Action, layerNames: readonly string[] = [], profi
     case "OutputToggle":
       return { tap: "OUT", hold: "USB/BLE", title: "Toggle USB / BLE output", tone: "system" };
     case "Bootloader":
-      return { tap: "BOOT", title: "Reboot into UF2 bootloader", tone: "system" };
+      return { tap: "BOOT", title: "Reboot into UF2 bootloader (no board chosen)", tone: "system" };
+    case "BootloaderOn":
+      return { tap: "BOOT", hold: a.component.toUpperCase(), title: `Reboot the ${COMPONENT_LABELS[a.component].toLowerCase()} into its UF2 bootloader`, tone: "system" };
     case "SleepNow":
       return { tap: "SLEEP", title: "Coordinated deep sleep now", tone: "system" };
   }
