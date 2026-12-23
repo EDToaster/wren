@@ -74,7 +74,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use trouble_host::prelude::*;
-use wren_core::{AdvMode, HidReport};
+use wren_core::{AdvMode, HidReport, ReportKind, ReportsEnabled};
 use wren_protocol::framing::{self, BLE_MAX_CHUNK_SIZE, FrameReassembler};
 use wren_protocol::{
     DirectedOutcome, MAX_BT_PROFILES, MAX_RPC_PAYLOAD, ParamTuneState, PowerState, ReconnectPath,
@@ -1322,13 +1322,13 @@ async fn advertise_directed<'a>(
 
 type Gatt<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
 
-/// The input reports a key press can change, in the order they are sent
-/// unless the overflow report has to go first.
-#[derive(Clone, Copy)]
-enum KeyReport {
-    Keyboard,
-    Overflow,
-    Consumer,
+/// The key reports this link's host is subscribed to.
+fn enabled(server: &HostServer<'_>, gatt: &Gatt<'_, '_>) -> ReportsEnabled {
+    ReportsEnabled {
+        keyboard: server.hid.keyboard.should_notify(gatt),
+        overflow: server.hid.overflow.should_notify(gatt),
+        consumer: server.hid.consumer.should_notify(gatt),
+    }
 }
 
 /// Handles of the subscription descriptors, with their `SUB_*` bits.
@@ -1768,26 +1768,39 @@ async fn serve<'a>(
         let mut unsent = false;
         let mut hold = NOTIFY_HOLD_MIN;
         loop {
+            // New reports are taken only while no release is owed: they
+            // belong to the session that follows it. A switch away and back
+            // during the wait signals `reports_wake` before its first report
+            // can be queued, and `reports_wake` is polled first, so that
+            // report stays queued until the release is out.
+            let session = slot.active.get() && !slot.release_pending.get();
+            let report = async {
+                if session {
+                    slot.hid.receive().await
+                } else {
+                    pending().await
+                }
+            };
             if unsent {
                 // Offer the state again after a growing pause, or a newer
                 // one. Never parks: a background slot owes its host an
                 // all-keys-up report until the pool takes it.
                 match select4(
-                    Timer::after(hold),
-                    slot.hid.receive(),
-                    resync.wait(),
                     slot.reports_wake.wait(),
+                    resync.wait(),
+                    report,
+                    Timer::after(hold),
                 )
                 .await
                 {
-                    Either4::Second(report) => wanted = report,
-                    Either4::First(()) => hold = (hold * 2).min(NOTIFY_HOLD_MAX),
+                    Either4::Third(report) => wanted = report,
+                    Either4::Fourth(()) => hold = (hold * 2).min(NOTIFY_HOLD_MAX),
                     _ => {}
                 }
-            } else if slot.active.get() && !slot.release_pending.get() {
+            } else if session {
                 // A host that subscribes late still gets the current state.
-                let woken = select3(slot.hid.receive(), resync.wait(), slot.reports_wake.wait());
-                if let Either3::First(report) = woken.await {
+                let woken = select3(slot.reports_wake.wait(), resync.wait(), report);
+                if let Either3::Third(report) = woken.await {
                     wanted = report;
                 }
             }
@@ -1802,51 +1815,34 @@ async fn serve<'a>(
                 wanted = HidReport::EMPTY;
             }
             unsent = false;
-            let mut order = [
-                KeyReport::Keyboard,
-                KeyReport::Overflow,
-                KeyReport::Consumer,
-            ];
-            if wanted.overflow_goes_first(&told) {
-                order.swap(0, 1);
-            }
             let mut gone = false;
-            for report in order {
+            while let Some((kind, next)) = wanted.next_report(&told, enabled(server, &gatt)) {
                 // Never stored in the table, which the other links can read.
-                let sent = match report {
-                    KeyReport::Keyboard => {
-                        if !wanted.keyboard_changed(&told) || !keyboard.should_notify(&gatt) {
-                            continue;
-                        }
-                        let next = wanted.keyboard_bytes();
-                        notify_report(|| keyboard.notify(&gatt, &next, false))
+                // A notify to a host that unsubscribed while it waited for
+                // the pool returns `Ok` without sending: not told.
+                let sent = match kind {
+                    ReportKind::Keyboard => {
+                        let bytes = next.keyboard_bytes();
+                        notify_report(|| keyboard.notify(&gatt, &bytes, false))
                             .await
-                            .map(|()| {
-                                told.modifiers = wanted.modifiers;
-                                told.keys = wanted.keys;
-                            })
+                            .map(|()| keyboard.should_notify(&gatt))
                     }
-                    KeyReport::Overflow => {
-                        if !wanted.overflow_changed(&told) || !overflow.should_notify(&gatt) {
-                            continue;
-                        }
-                        let next = wanted.overflow_bytes();
-                        notify_report(|| overflow.notify(&gatt, &next, false))
+                    ReportKind::Overflow => {
+                        let bytes = next.overflow_bytes();
+                        notify_report(|| overflow.notify(&gatt, &bytes, false))
                             .await
-                            .map(|()| told.overflow = wanted.overflow)
+                            .map(|()| overflow.should_notify(&gatt))
                     }
-                    KeyReport::Consumer => {
-                        if !wanted.consumer_changed(&told) || !consumer.should_notify(&gatt) {
-                            continue;
-                        }
-                        let next = wanted.consumer_bytes();
-                        notify_report(|| consumer.notify(&gatt, &next, false))
+                    ReportKind::Consumer => {
+                        let bytes = next.consumer_bytes();
+                        notify_report(|| consumer.notify(&gatt, &bytes, false))
                             .await
-                            .map(|()| told.consumer_usage = wanted.consumer_usage)
+                            .map(|()| consumer.should_notify(&gatt))
                     }
                 };
                 match sent {
-                    Ok(()) => {}
+                    Ok(true) => told = next,
+                    Ok(false) => {}
                     // Later reports wait, so the host never sees them out of
                     // order.
                     Err(trouble_host::Error::OutOfMemory) => {

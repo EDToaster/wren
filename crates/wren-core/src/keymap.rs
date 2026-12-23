@@ -131,7 +131,8 @@ use crate::config::DynamicConfig;
 use combo::ComboState;
 
 pub use report::{
-    BOOT_REPORT_KEYS, EngineOutputs, HidReport, MAX_OUTPUT_REPORTS, MAX_SYSTEM_EVENTS, SystemEvent,
+    BOOT_REPORT_KEYS, EngineOutputs, HidReport, MAX_OUTPUT_REPORTS, MAX_SYSTEM_EVENTS, ReportKind,
+    ReportsEnabled, SystemEvent,
 };
 
 /// Most key events held back behind one undecided hold-tap.

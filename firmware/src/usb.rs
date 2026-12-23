@@ -45,10 +45,10 @@ use embassy_usb::{
     control::OutResponse,
 };
 use nrf_mpsl::Hfclk;
-use wren_core::HidReport;
 use wren_core::hid::{
     CONSUMER_REPORT_ID, HID_REPORT_MAP, KEYBOARD_REPORT_ID, OVERFLOW_REPORT_ID, RAW_HID_REPORT_MAP,
 };
+use wren_core::{HidReport, ReportKind, ReportsEnabled};
 use wren_protocol::{
     MAX_RPC_PAYLOAD, USB_PID, USB_RAW_HID_REPORT_SIZE, USB_VID, framing::FrameReassembler,
 };
@@ -213,27 +213,15 @@ pub async fn run(usbd: Peri<'static, USBD>, mpsl: &'static Radio) -> ! {
                 // The write below completes once the host resumes polling.
                 WAKE.signal(());
             }
-            let overflow_first = latest.overflow_goes_first(&sent);
-            if overflow_first {
-                write_overflow(&mut keyboard, &latest, &mut sent).await;
-            }
-            if latest.keyboard_changed(&sent) {
-                let mut buf = [KEYBOARD_REPORT_ID; KEYBOARD_REPORT_LEN];
-                buf[1..].copy_from_slice(&latest.keyboard_bytes());
-                if keyboard.write(&buf).await.is_ok() {
-                    sent.modifiers = latest.modifiers;
-                    sent.keys = latest.keys;
+            while let Some((kind, next)) = latest.next_report(&sent, ReportsEnabled::ALL) {
+                let mut buf = [0u8; INTERFACE_0_REPORT_LEN];
+                let report = encode(kind, &next, &mut buf);
+                if keyboard.write(report).await.is_err() {
+                    // Later reports wait for the next pass, so the host never
+                    // sees them out of order.
+                    break;
                 }
-            }
-            if !overflow_first {
-                write_overflow(&mut keyboard, &latest, &mut sent).await;
-            }
-            if latest.consumer_changed(&sent) {
-                let mut buf = [CONSUMER_REPORT_ID; CONSUMER_REPORT_LEN];
-                buf[1..].copy_from_slice(&latest.consumer_bytes());
-                if keyboard.write(&buf).await.is_ok() {
-                    sent.consumer_usage = latest.consumer_usage;
-                }
+                sent = next;
             }
         }
     };
@@ -280,20 +268,28 @@ pub async fn run(usbd: Peri<'static, USBD>, mpsl: &'static Radio) -> ! {
     unreachable!()
 }
 
-/// Sends the overflow report of `latest` if it differs from what the host
-/// was `sent`, and records it once written.
-async fn write_overflow<'d, D: embassy_usb::driver::Driver<'d>>(
-    keyboard: &mut HidWriter<'d, D, INTERFACE_0_REPORT_LEN>,
-    latest: &HidReport,
-    sent: &mut HidReport,
-) {
-    if latest.overflow_changed(sent) {
-        let mut buf = [OVERFLOW_REPORT_ID; OVERFLOW_REPORT_LEN];
-        buf[1..].copy_from_slice(&latest.overflow_bytes());
-        if keyboard.write(&buf).await.is_ok() {
-            sent.overflow = latest.overflow;
+/// The `kind` report of `report` on the wire, report ID first.
+fn encode<'b>(
+    kind: ReportKind,
+    report: &HidReport,
+    buf: &'b mut [u8; INTERFACE_0_REPORT_LEN],
+) -> &'b [u8] {
+    let (id, len) = match kind {
+        ReportKind::Keyboard => {
+            buf[1..KEYBOARD_REPORT_LEN].copy_from_slice(&report.keyboard_bytes());
+            (KEYBOARD_REPORT_ID, KEYBOARD_REPORT_LEN)
         }
-    }
+        ReportKind::Overflow => {
+            buf[1..OVERFLOW_REPORT_LEN].copy_from_slice(&report.overflow_bytes());
+            (OVERFLOW_REPORT_ID, OVERFLOW_REPORT_LEN)
+        }
+        ReportKind::Consumer => {
+            buf[1..CONSUMER_REPORT_LEN].copy_from_slice(&report.consumer_bytes());
+            (CONSUMER_REPORT_ID, CONSUMER_REPORT_LEN)
+        }
+    };
+    buf[0] = id;
+    &buf[..len]
 }
 
 /// [`HardwareVbusDetect`] plus MPSL-arbitrated HFXO: the crystal is

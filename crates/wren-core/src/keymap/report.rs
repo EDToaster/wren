@@ -120,16 +120,43 @@ impl HidReport {
         self.overflow != previous.overflow
     }
 
-    /// Which of the two key reports to send first when both changed.
+    /// The next input report that brings a host that was `told` closer to
+    /// `self`, and what the host was told once it is sent; `None` when
+    /// every report in `enabled` is up to date. Send it, record the new
+    /// state, and ask again: at most four sends bring the host to `self`.
+    /// A report the host does not take is never returned, so it is never
+    /// recorded as told either.
     ///
-    /// Modifiers live in the keyboard report, so it goes first when an
-    /// overflow key goes down and last when one goes up: a key's own
-    /// modifiers are then down for as long as the key is.
-    pub fn overflow_goes_first(&self, previous: &Self) -> bool {
-        self.overflow
-            .iter()
-            .zip(&previous.overflow)
-            .any(|(now, before)| before & !now != 0)
+    /// Modifiers live in the keyboard report, so overflow keys go up before
+    /// it and come down after it: a key's own modifiers are then down for as
+    /// long as the key is. The order is overflow releases, keyboard,
+    /// overflow presses, consumer.
+    pub fn next_report(&self, told: &Self, enabled: ReportsEnabled) -> Option<(ReportKind, Self)> {
+        let mut next = *told;
+        if enabled.overflow {
+            let mut released = false;
+            for (now, before) in self.overflow.iter().zip(next.overflow.iter_mut()) {
+                released |= *before & !now != 0;
+                *before &= now;
+            }
+            if released {
+                return Some((ReportKind::Overflow, next));
+            }
+        }
+        if enabled.keyboard && self.keyboard_changed(told) {
+            next.modifiers = self.modifiers;
+            next.keys = self.keys;
+            return Some((ReportKind::Keyboard, next));
+        }
+        if enabled.overflow && self.overflow_changed(told) {
+            next.overflow = self.overflow;
+            return Some((ReportKind::Overflow, next));
+        }
+        if enabled.consumer && self.consumer_changed(told) {
+            next.consumer_usage = self.consumer_usage;
+            return Some((ReportKind::Consumer, next));
+        }
+        None
     }
 
     /// `true` if the keyboard part (modifiers and the six key slots) differs
@@ -148,6 +175,39 @@ impl HidReport {
     pub fn is_empty(&self) -> bool {
         *self == Self::EMPTY
     }
+}
+
+/// One of the input reports a [`HidReport`] travels in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ReportKind {
+    /// [`HidReport::keyboard_bytes`].
+    Keyboard,
+    /// [`HidReport::overflow_bytes`].
+    Overflow,
+    /// [`HidReport::consumer_bytes`].
+    Consumer,
+}
+
+/// The input reports a host takes, for [`HidReport::next_report`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ReportsEnabled {
+    /// The keyboard report.
+    pub keyboard: bool,
+    /// The overflow report.
+    pub overflow: bool,
+    /// The consumer control report.
+    pub consumer: bool,
+}
+
+impl ReportsEnabled {
+    /// Every report.
+    pub const ALL: Self = Self {
+        keyboard: true,
+        overflow: true,
+        consumer: true,
+    };
 }
 
 /// A non-HID action for the firmware to carry out.
@@ -246,13 +306,185 @@ mod tests {
         assert!(!report.keyboard_changed(&HidReport::EMPTY));
     }
 
+    /// Every report `next_report` sends to bring a host from `told` to
+    /// `wanted`, checking that no key goes down while the host has stale
+    /// modifiers.
+    fn sends(
+        wanted: &HidReport,
+        told: &HidReport,
+        enabled: ReportsEnabled,
+    ) -> (std::vec::Vec<ReportKind>, HidReport) {
+        let mut host = *told;
+        let mut kinds = std::vec::Vec::new();
+        while let Some((kind, next)) = wanted.next_report(&host, enabled) {
+            assert!(kinds.len() < 4, "{wanted:?} from {told:?}: {kinds:?}");
+            for usage in 1..=u8::MAX {
+                if next.contains(usage) && !host.contains(usage) {
+                    assert!(wanted.contains(usage));
+                    assert_eq!(
+                        next.modifiers, wanted.modifiers,
+                        "{usage:#x} down with stale modifiers: {wanted:?} from {told:?}"
+                    );
+                }
+            }
+            if next.consumer_usage != host.consumer_usage && next.consumer_usage != 0 {
+                assert_eq!(next.modifiers, wanted.modifiers);
+            }
+            kinds.push(kind);
+            host = next;
+        }
+        (kinds, host)
+    }
+
+    fn keyboard(modifiers: u8, keys: &[u8]) -> HidReport {
+        let mut report = HidReport::EMPTY;
+        report.modifiers = modifiers;
+        report.keys[..keys.len()].copy_from_slice(keys);
+        report
+    }
+
+    const SIX: [u8; 6] = [0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
+    const SHIFT: u8 = 0x02;
+    const G: u8 = 0x0A;
+    const H: u8 = 0x0B;
+
+    fn six_and_overflow(modifiers: u8, usages: &[u8]) -> HidReport {
+        let mut report = with_overflow(usages);
+        report.modifiers = modifiers;
+        report.keys = SIX;
+        report
+    }
+
     #[test]
-    fn overflow_is_sent_first_only_when_it_loses_a_key() {
-        let one = with_overflow(&[0x04]);
-        let two = with_overflow(&[0x04, 0x05]);
-        assert!(!two.overflow_goes_first(&one));
-        assert!(one.overflow_goes_first(&two));
-        assert!(with_overflow(&[0x05]).overflow_goes_first(&one));
-        assert!(!one.overflow_goes_first(&one));
+    fn up_to_six_keys_send_keyboard_then_consumer_as_before() {
+        use ReportKind::{Consumer, Keyboard};
+        let a = keyboard(0, &[0x04]);
+        let mut a_vol = keyboard(SHIFT, &[0x04]);
+        a_vol.consumer_usage = 0xE9;
+        assert_eq!(
+            sends(&a, &HidReport::EMPTY, ReportsEnabled::ALL).0,
+            [Keyboard]
+        );
+        assert_eq!(
+            sends(&a_vol, &a, ReportsEnabled::ALL).0,
+            [Keyboard, Consumer]
+        );
+        assert_eq!(
+            sends(&HidReport::EMPTY, &a_vol, ReportsEnabled::ALL).0,
+            [Keyboard, Consumer]
+        );
+        let mut vol = HidReport::EMPTY;
+        vol.consumer_usage = 0xE9;
+        assert_eq!(
+            sends(&vol, &HidReport::EMPTY, ReportsEnabled::ALL).0,
+            [Consumer]
+        );
+        assert_eq!(sends(&a, &a, ReportsEnabled::ALL).0, []);
+    }
+
+    #[test]
+    fn overflow_presses_follow_the_keyboard_report_and_releases_precede_it() {
+        use ReportKind::{Keyboard, Overflow};
+        let six = six_and_overflow(0, &[]);
+        let shift_g = six_and_overflow(SHIFT, &[G]);
+        assert_eq!(
+            sends(&shift_g, &six, ReportsEnabled::ALL).0,
+            [Keyboard, Overflow]
+        );
+        assert_eq!(
+            sends(&six, &shift_g, ReportsEnabled::ALL).0,
+            [Overflow, Keyboard]
+        );
+        // Only the bitmap changes.
+        let g = six_and_overflow(0, &[G]);
+        assert_eq!(sends(&g, &six, ReportsEnabled::ALL).0, [Overflow]);
+        assert_eq!(sends(&six, &g, ReportsEnabled::ALL).0, [Overflow]);
+    }
+
+    #[test]
+    fn coalesced_release_and_press_send_the_release_before_the_modifiers() {
+        use ReportKind::{Keyboard, Overflow};
+        // Shift+G was told; G is up and an unmodified H down since.
+        let told = six_and_overflow(SHIFT, &[G]);
+        let wanted = six_and_overflow(0, &[H]);
+        let mut host = told;
+        let mut steps = std::vec::Vec::new();
+        while let Some((kind, next)) = wanted.next_report(&host, ReportsEnabled::ALL) {
+            steps.push((kind, next));
+            host = next;
+        }
+        assert_eq!(
+            steps,
+            [
+                (Overflow, six_and_overflow(SHIFT, &[])),
+                (Keyboard, six_and_overflow(0, &[])),
+                (Overflow, wanted),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disabled_report_is_never_sent_or_told() {
+        let told = six_and_overflow(SHIFT, &[G]);
+        let mut wanted = six_and_overflow(0, &[H]);
+        wanted.consumer_usage = 0xE9;
+        let no_overflow = ReportsEnabled {
+            overflow: false,
+            ..ReportsEnabled::ALL
+        };
+        let (kinds, host) = sends(&wanted, &told, no_overflow);
+        assert_eq!(kinds, [ReportKind::Keyboard, ReportKind::Consumer]);
+        assert_eq!(host.overflow, told.overflow);
+        let keyboard_only = ReportsEnabled {
+            keyboard: true,
+            overflow: false,
+            consumer: false,
+        };
+        assert_eq!(
+            sends(&wanted, &told, keyboard_only).0,
+            [ReportKind::Keyboard]
+        );
+    }
+
+    /// A small xorshift, so the test needs no dependencies.
+    fn random_state(seed: &mut u32) -> HidReport {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 17;
+            *seed ^= *seed << 5;
+            *seed
+        };
+        let mut report = HidReport::EMPTY;
+        report.modifiers = [0, SHIFT, 0x01, 0x03][(next() % 4) as usize];
+        report.consumer_usage = [0, 0xE9, 0xEA][(next() % 3) as usize];
+        // Few usages, so told and wanted share keys in every combination;
+        // the last two are above the bitmap.
+        let mut slots = 0;
+        for usage in [
+            0x04, 0x05, 0x06, 0x07, 0x08, 0x09, G, H, 0x66, 0x67, 0x70, 0x71,
+        ] {
+            match next() % 3 {
+                1 if slots < BOOT_REPORT_KEYS => {
+                    report.keys[slots] = usage;
+                    slots += 1;
+                }
+                2 if usage < HidReport::OVERFLOW_USAGES => {
+                    report.overflow[usize::from(usage / 8)] |= 1 << (usage % 8);
+                }
+                _ => {}
+            }
+        }
+        report
+    }
+
+    #[test]
+    fn random_states_converge_in_four_sends_without_stale_modifiers() {
+        let mut seed = 0x2545_F491;
+        for _ in 0..20_000 {
+            let told = random_state(&mut seed);
+            let wanted = random_state(&mut seed);
+            let (_, host) = sends(&wanted, &told, ReportsEnabled::ALL);
+            assert_eq!(host, wanted);
+        }
     }
 }
