@@ -128,7 +128,7 @@ fn parse(mut bytes: &[u8]) -> BTreeMap<u8, Report> {
 }
 
 fn maps() -> [&'static [u8]; 2] {
-    [&HID_REPORT_MAP[..], &BLE_HID_REPORT_MAP[..]]
+    [HID_REPORT_MAP, BLE_HID_REPORT_MAP]
 }
 
 #[test]
