@@ -227,7 +227,7 @@ export function ActionEditor({
 
       {(action.kind === "Bootloader" || action.kind === "SleepNow" || action.kind === "BtClear" || action.kind === "OutputToggle") && (
         <p className="muted small action-note">
-          {action.kind === "Bootloader" && "Reboots into the Adafruit UF2 bootloader (GPREGRET = 0x57) so you can drag-and-drop new firmware."}
+          {action.kind === "Bootloader" && "Reboots the half this key is on into its UF2 bootloader so you can drag-and-drop new firmware. A combo across both halves reboots the dongle, or the left half without one."}
           {action.kind === "SleepNow" && "Both halves coordinate and enter System OFF immediately; any key press wakes them."}
           {action.kind === "BtClear" && "Clears the bond for the currently selected BLE host profile."}
           {action.kind === "OutputToggle" && "Toggles host output preference between USB and BLE."}

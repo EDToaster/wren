@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, ComboDef, HoldTapProfile};
 use crate::constants::MAX_KEYS;
-use crate::device::{DeviceInfo, LinkDiagnostics, LiveStatus, ReconnectDiagnostics};
+use crate::device::{
+    Component, Components, DeviceInfo, LinkDiagnostics, LiveStatus, ReconnectDiagnostics,
+};
 use crate::power::{OutputMode, PowerPolicy};
 
 /// The actions of one layer, indexed by key position.
@@ -64,14 +66,17 @@ pub enum RpcRequest {
     ResetDefaults,
     /// `13`: set the host output preference.
     SetOutputMode(OutputMode),
-    /// `14`: reboot into the UF2 bootloader.
-    EnterBootloader,
+    /// `14`: reboot one board into the UF2 bootloader. Fails with
+    /// [`RpcError::NotConnected`] if it cannot be reached.
+    EnterBootloader(Component),
     /// `15`: read a snapshot of link, queue and power diagnostics.
     GetDiagnostics,
     /// `16`: read how fast this boot reached a host.
     GetReconnectDiagnostics,
     /// `17`: read status and both battery voltages in one snapshot.
     GetStatusWithBattery,
+    /// `18`: read which boards are connected.
+    GetComponents,
 }
 
 impl RpcRequest {
@@ -101,6 +106,8 @@ pub enum RpcError {
     CodecError,
     /// `7`: the request is valid but not supported by this firmware.
     Unsupported,
+    /// `8`: the addressed board is not connected.
+    NotConnected,
 }
 
 impl fmt::Display for RpcError {
@@ -114,6 +121,7 @@ impl fmt::Display for RpcError {
             Self::StorageError => "storage error",
             Self::CodecError => "codec error",
             Self::Unsupported => "unsupported request",
+            Self::NotConnected => "component not connected",
         })
     }
 }
@@ -165,6 +173,8 @@ pub enum RpcResponse {
         /// Last right voltage, or zero if unavailable.
         peripheral_battery_mv: u16,
     },
+    /// `12`: answer to [`RpcRequest::GetComponents`].
+    Components(Components),
 }
 
 impl From<RpcError> for RpcResponse {

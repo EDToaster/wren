@@ -93,7 +93,7 @@ Standard USB HID Usage Page `0x07` keyboard usages (`0x0000..=0x00E7`), plus Con
 7. `BtSelect(u8)` — switch active BLE host profile (`0..4`) without dropping other connected BLE hosts
 8. `BtClear` — disconnect the active BLE host profile and erase its bond
 9. `OutputToggle` — toggle USB vs BLE host output preference
-10. `Bootloader` — reboot into Adafruit UF2 bootloader (GPREGRET = `0x57`)
+10. `Bootloader` — reboot the half the key is on into the Adafruit UF2 bootloader (GPREGRET = `0x57`). A combo spanning both halves reboots the central
 11. `SleepNow` — trigger immediate coordinated deep sleep
 12. `BtDisconnect(u8)` — disconnect one BLE host profile slot (`0..4`) without erasing its bond
 
@@ -188,6 +188,22 @@ split_subrate_factor: u16        // currently active BLE subrate factor
 config_dirty: bool               // true if RAM config has unsaved changes
 ```
 
+### `Component` (enum)
+0. `Dongle`
+1. `Left`
+2. `Right`
+
+### `Components` (struct)
+```rust
+struct Components {
+  local: Component, // The board answering: the dongle, or the left half without one.
+  left: bool,       // The left half is `local` or its split link is up.
+  right: bool,      // The right half's split link is up.
+}
+```
+
+A half is left or right according to the firmware image it runs.
+
 ### `LinkDiagnostics` and nested records
 
 All records below are shown in exact wire order. Four host records are inline (no length prefix); disconnected/unobserved fields default to zero. `BlePhy` discriminants: 0 unknown, 1 LE 1M, 2 LE 2M, 3 LE Coded. `ParamTuneState`: 0 idle, 1 negotiating, 2 interval ≤15 ms with latency, 3 interval ≤15 ms without latency, 4 slow host override after fallbacks.
@@ -273,10 +289,11 @@ ReconnectDiagnostics
 11. `SaveConfig` — persist active `DynamicConfig` to internal flash
 12. `ResetDefaults` — restore factory Corne defaults (RAM + flash)
 13. `SetOutputMode(OutputMode)`
-14. `EnterBootloader`
+14. `EnterBootloader(Component)` — reboot one board into its UF2 bootloader. `NotConnected` if it cannot be reached; nothing reboots then. The board answering replies before it reboots. Firmware built before the target was added takes no payload and rejects this with `CodecError`
 15. `GetDiagnostics` — optional; existing firmware can reject this with `CodecError` or `Unsupported`. Do not change the v1 status or identity layouts.
 16. `GetReconnectDiagnostics` — optional in the same way: firmware without it answers `CodecError`, and the dongle (no host radio) answers `Unsupported`. Reading it is not activity.
 17. `GetStatusWithBattery` — optional read of cached measurements. Use this instead of polling twice. On `CodecError` or `Unsupported`, use `GetStatus` for the rest of the connection.
+18. `GetComponents` — read which boards are connected
 
 ### `RpcError` (enum)
 0. `InvalidLayer`
@@ -287,6 +304,7 @@ ReconnectDiagnostics
 5. `StorageError`
 6. `CodecError`
 7. `Unsupported`
+8. `NotConnected`
 
 ### `RpcResponse` (enum)
 0. `Pong(u32)`
@@ -301,6 +319,7 @@ ReconnectDiagnostics
 9. `Diagnostics(LinkDiagnostics)` — at most 156 bytes, or 10 chunks at ATT MTU 23 (16 data bytes per chunk).
 10. `ReconnectDiagnostics(ReconnectDiagnostics)` — at most 21 bytes.
 11. `StatusWithBattery { status: LiveStatus, central_battery_mv: u16, peripheral_battery_mv: u16 }`
+12. `Components(Components)`
 
 Response 11 carries the unchanged `LiveStatus` followed by two postcard unsigned varints, left then right. Zero means no sample is available (including a disconnected half). A nonzero measurement is independent of the percentage: for example, USB power suppresses the percentage (255), not the measured voltage. Existing `GetStatus` and split messages are unchanged.
 
@@ -323,3 +342,4 @@ Response 11 carries the unchanged `LiveStatus` followed by two postcard unsigned
 2. `SetDebounce { press_ms: u8, release_ms: u8 }`
 3. `SetBatteryInterval(u16)`
 4. `Ping(u16)`
+5. `EnterBootloader` — close the link, then reboot into the UF2 bootloader. Not acknowledged

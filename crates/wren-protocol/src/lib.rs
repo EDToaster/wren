@@ -57,8 +57,9 @@ pub use codec::{
 };
 pub use constants::*;
 pub use device::{
-    BATTERY_UNKNOWN, BlePhy, DeviceInfo, DirectedOutcome, HostLinkDiag, LinkDiagnostics,
-    LiveStatus, ParamTuneState, ReconnectDiagnostics, ReconnectPath, SplitLinkDiag,
+    BATTERY_UNKNOWN, BlePhy, Component, Components, DeviceInfo, DirectedOutcome, HostLinkDiag,
+    LinkDiagnostics, LiveStatus, ParamTuneState, ReconnectDiagnostics, ReconnectPath,
+    SplitLinkDiag,
 };
 pub use framing::{
     CHUNK_HEADER_SIZE, Chunk, ChunkHeader, Chunks, FrameError, FrameReassembler, HidReports,

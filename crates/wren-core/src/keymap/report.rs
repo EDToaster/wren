@@ -2,6 +2,8 @@
 
 use heapless::Vec;
 
+use crate::corne::SplitHalf;
+
 /// Most HID reports one engine step can return.
 ///
 /// A step normally produces one or two reports. Resolving a hold-tap replays
@@ -98,8 +100,10 @@ pub enum SystemEvent {
     BtClear,
     /// Toggle the USB versus BLE host output preference.
     OutputToggle,
-    /// Reboot into the UF2 bootloader.
-    Bootloader,
+    /// Reboot this half into the UF2 bootloader: the one the key is on.
+    /// `None` for a combo spanning both halves, which addresses the board
+    /// running the engine.
+    Bootloader(Option<SplitHalf>),
     /// Enter coordinated deep sleep now
     /// ([`PowerManager::request_sleep_now`](crate::PowerManager::request_sleep_now)).
     SleepNow,

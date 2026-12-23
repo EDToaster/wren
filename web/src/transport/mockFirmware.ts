@@ -6,6 +6,7 @@
  */
 import {
   BATTERY_UNKNOWN,
+  isConnected,
   DEFAULT_POWER_POLICY,
   MOCK_DEVICE_INFO,
   defaultCombos,
@@ -17,6 +18,7 @@ import {
   validatePowerPolicy,
   type Action,
   type ComboDef,
+  type Components,
   type DeviceInfo,
   type DeviceLimits,
   type HoldTapProfile,
@@ -161,8 +163,10 @@ export class MockFirmware {
   /** Residency has been added to `counters` up to this instant. */
   private accountedAt: number;
   private touches = 0;
-  /** Set by `EnterBootloader`; the transport drops the link when true. */
+  /** Set when this board enters the bootloader; the transport then drops the link. */
   rebootRequested = false;
+  /** The simulated right half is in its bootloader, so the split link is down. */
+  private rightInBootloader = false;
 
   constructor(opts: MockFirmwareOptions = {}) {
     this.now = opts.now ?? (() => Date.now());
@@ -241,19 +245,28 @@ export class MockFirmware {
     const subrate = power_state === "ShortIdle" ? p.short_idle_subrate : power_state === "DeepIdle" ? p.deep_idle_subrate : 1;
     const minutes = (this.now() - this.bootAt) / 60_000;
     const usb = true;
+    const split = this.splitConnected();
     return {
       power_state,
       output_mode: this.outputMode,
       usb_connected: usb,
       ble_connected: power_state !== "CoordinatedSleep",
       active_bt_profile: 0,
-      split_connected: power_state !== "CoordinatedSleep",
+      split_connected: split,
       active_layer_mask: 0b001,
       central_battery_pct: Math.max(0, 94 - Math.floor(minutes / 20)),
-      peripheral_battery_pct: power_state === "CoordinatedSleep" ? BATTERY_UNKNOWN : Math.max(0, 88 - Math.floor(minutes / 25)),
-      split_subrate_factor: power_state === "CoordinatedSleep" ? 0 : subrate,
+      peripheral_battery_pct: split ? Math.max(0, 88 - Math.floor(minutes / 25)) : BATTERY_UNKNOWN,
+      split_subrate_factor: split ? subrate : 0,
       config_dirty: this.dirty,
     };
+  }
+
+  components(): Components {
+    return { local: "Left", left: true, right: this.splitConnected() };
+  }
+
+  private splitConnected(): boolean {
+    return !this.rightInBootloader && this.powerState() !== "CoordinatedSleep";
   }
 
   diagnostics(): LinkDiagnostics {
@@ -314,7 +327,7 @@ export class MockFirmware {
     const lim = this.limits;
     // Read-only telemetry must not look like key activity, or reading it would
     // itself keep the simulated keyboard out of its idle tiers.
-    if (!["GetStatus", "GetStatusWithBattery", "Ping", "GetDiagnostics", "GetReconnectDiagnostics"].includes(req.kind)) {
+    if (!["GetStatus", "GetStatusWithBattery", "Ping", "GetDiagnostics", "GetReconnectDiagnostics", "GetComponents"].includes(req.kind)) {
       this.touch();
     }
 
@@ -389,8 +402,12 @@ export class MockFirmware {
         this.outputMode = req.mode;
         return { kind: "Ok" };
       case "EnterBootloader":
-        this.rebootRequested = true;
+        if (!isConnected(this.components(), req.component)) return err("NotConnected");
+        if (req.component === "Right") this.rightInBootloader = true;
+        else this.rebootRequested = true;
         return { kind: "Ok" };
+      case "GetComponents":
+        return { kind: "Components", components: this.components() };
       case "GetDiagnostics":
         if (this.legacyDiagnostics) return err(this.legacyDiagnostics);
         return { kind: "Diagnostics", diagnostics: this.diagnostics() };
@@ -405,6 +422,7 @@ export class MockFirmware {
     this.ram = cloneConfig(this.flash);
     this.dirty = false;
     this.rebootRequested = false;
+    this.rightInBootloader = false;
     // Diagnostics count from boot.
     for (const key of Object.keys(this.counters) as (keyof DiagCounters)[]) this.counters[key] = 0;
     this.touches = 0;

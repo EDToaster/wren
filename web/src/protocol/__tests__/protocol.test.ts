@@ -181,8 +181,8 @@ describe("postcard primitives", () => {
     expect(() => new PostcardReader(fromHex("80")).u16()).toThrow(/unexpected end/);
     expect(() => w().u16(70_000)).toThrow(PostcardError);
     expect(() => w().i8(200)).toThrow(PostcardError);
-    expect(() => decodeRpcRequest(fromHex("12"))).toThrow(/discriminant/);
-    expect(() => decodeRpcResponse(fromHex("0c"))).toThrow(/discriminant/);
+    expect(() => decodeRpcRequest(fromHex("13"))).toThrow(/discriminant/);
+    expect(() => decodeRpcResponse(fromHex("0d"))).toThrow(/discriminant/);
     expect(() => decodeRpcRequest(fromHex("02 00"))).toThrow(/trailing/);
     expect(() => decodeComboDef(fromHex("00 01 ff 32 05 01 02 03 04 05 00"))).toThrow(/capacity/);
   });
@@ -644,10 +644,24 @@ describe("MockWrenTransport end-to-end", () => {
     await t.connect();
     const reasons: string[] = [];
     t.onDisconnect((r) => reasons.push(r));
-    await new WrenClient(t).enterBootloader();
+    await new WrenClient(t).enterBootloader("Left");
     await new Promise((r) => setTimeout(r, 0));
     expect(t.connected).toBe(false);
     expect(reasons).toHaveLength(1);
   });
 
+  it("keeps the link when another component enters the bootloader", async () => {
+    const t = new MockWrenTransport({ simulatePower: false });
+    await t.connect();
+    const c = new WrenClient(t);
+    expect(await c.components()).toEqual({ local: "Left", left: true, right: true });
+    await c.enterBootloader("Right");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.connected).toBe(true);
+    expect((await c.status()).split_connected).toBe(false);
+    expect(await c.components()).toEqual({ local: "Left", left: true, right: false });
+    await expect(c.enterBootloader("Right")).rejects.toMatchObject({ error: "NotConnected" });
+    await expect(c.enterBootloader("Dongle")).rejects.toMatchObject({ error: "NotConnected" });
+    expect(t.connected).toBe(true);
+  });
 });

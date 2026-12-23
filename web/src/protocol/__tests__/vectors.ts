@@ -222,10 +222,11 @@ export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["SaveConfig", { kind: "SaveConfig" }, "0b"],
   ["ResetDefaults", { kind: "ResetDefaults" }, "0c"],
   ["SetOutputMode(Ble)", { kind: "SetOutputMode", mode: "Ble" }, "0d 02"],
-  ["EnterBootloader", { kind: "EnterBootloader" }, "0e"],
+  ["EnterBootloader(Right)", { kind: "EnterBootloader", component: "Right" }, "0e 02"],
   ["GetDiagnostics", { kind: "GetDiagnostics" }, "0f"],
   ["GetReconnectDiagnostics", { kind: "GetReconnectDiagnostics" }, "10"],
   ["GetStatusWithBattery", { kind: "GetStatusWithBattery" }, "11"],
+  ["GetComponents", { kind: "GetComponents" }, "12"],
 ];
 
 export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
@@ -238,6 +239,7 @@ export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
     { kind: "StatusWithBattery", status: { ...SAMPLE_STATUS, central_battery_mv: 4021, peripheral_battery_mv: 4187 } },
     `0b ${SAMPLE_STATUS_HEX} b5 1f db 20`,
   ],
+  ["Components", { kind: "Components", components: { local: "Dongle", left: false, right: true } }, "0c 00 00 01"],
   [
     "Layer{1,[ESC, &trans, &mo 2]}",
     { kind: "Layer", layer: 1, keys: [{ kind: "Key", code: 0x29, mods: 0 }, { kind: "Transparent" }, { kind: "MomentaryLayer", layer: 2 }] },
@@ -290,4 +292,5 @@ export const SPLIT_COMMAND_VECTORS: [string, SplitCentralCommand, string][] = [
   ["SetDebounce{1,10}", { kind: "SetDebounce", press_ms: 1, release_ms: 10 }, "02 01 0a"],
   ["SetBatteryInterval(300)", { kind: "SetBatteryInterval", seconds: 300 }, "03 ac 02"],
   ["Ping(7)", { kind: "Ping", value: 7 }, "04 07"],
+  ["EnterBootloader", { kind: "EnterBootloader" }, "05"],
 ];

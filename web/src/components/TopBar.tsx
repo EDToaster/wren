@@ -1,5 +1,6 @@
 import { desktop } from "../transport/native";
-import { BATTERY_UNKNOWN, SPLIT_BASE_INTERVAL_MS, type DeviceStatus, type OutputMode, type PowerState } from "../protocol";
+import { useState } from "react";
+import { BATTERY_UNKNOWN, COMPONENTS, SPLIT_BASE_INTERVAL_MS, isConnected, type Component, type Components, type DeviceStatus, type OutputMode, type PowerState } from "../protocol";
 import { connectionLabel, isWebBluetoothSupported, isWebHidSupported } from "../transport";
 import { useDevice } from "../state/device";
 import { Badge, Button, Segmented, cx } from "./ui";
@@ -16,6 +17,12 @@ const POWER_LABEL: Record<PowerState, string> = {
   ShortIdle: "Short idle",
   DeepIdle: "Deep idle",
   CoordinatedSleep: "Sleeping",
+};
+
+const COMPONENT_LABEL: Record<Component, string> = {
+  Dongle: "Dongle",
+  Left: "Left half",
+  Right: "Right half",
 };
 
 function Battery({ label, pct, mv = 0 }: { label: string; pct: number; mv?: number }) {
@@ -72,11 +79,25 @@ function StatusBadges({ status }: { status: DeviceStatus }) {
 }
 
 export function TopBar() {
-  const { phase, connection, status, connect, disconnect, save, resetDefaults, busy, enterBootloader, refresh } = useDevice();
+  const { phase, connection, status, connect, disconnect, save, resetDefaults, busy, readComponents, enterBootloader, refresh } = useDevice();
   const hid = desktop || isWebHidSupported();
   const ble = desktop || isWebBluetoothSupported();
   const ready = phase === "ready";
   const dirty = !!status?.config_dirty;
+  const [components, setComponents] = useState<Components | null>(null);
+
+  // Read when the menu opens rather than on the status poll: nothing else needs it.
+  const onMenuToggle = async (open: boolean) => setComponents(open ? await readComponents() : null);
+
+  const rebootToBootloader = (button: HTMLElement, component: Component, local: boolean) => {
+    const name = COMPONENT_LABEL[component].toLowerCase();
+    const consequence = local
+      ? "The configurator will disconnect."
+      : "It stops typing until it restarts, and flashing it needs its own USB cable.";
+    if (!confirm(`Reboot the ${name} into its UF2 bootloader? ${consequence}`)) return;
+    button.closest("details")?.removeAttribute("open");
+    void enterBootloader(component, local);
+  };
 
   return (
     <header className="topbar">
@@ -114,20 +135,19 @@ export function TopBar() {
             >
               Reset Defaults
             </Button>
-            <details className="menu">
+            <details className="menu" onToggle={(e) => void onMenuToggle(e.currentTarget.open)}>
               <summary className="btn btn-ghost" aria-label="More actions">
                 ⋯
               </summary>
               <div className="menu-pop">
                 <button type="button" onClick={() => void refresh()}>Reload from keyboard</button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (confirm("Reboot the keyboard into the UF2 bootloader? The connection will drop.")) void enterBootloader();
-                  }}
-                >
-                  Enter bootloader…
-                </button>
+                {components && <hr />}
+                {components &&
+                  COMPONENTS.filter((c) => isConnected(components, c)).map((c) => (
+                    <button type="button" key={c} onClick={(e) => rebootToBootloader(e.currentTarget, c, c === components.local)}>
+                      {COMPONENT_LABEL[c]} bootloader…
+                    </button>
+                  ))}
                 <hr />
                 <button type="button" onClick={() => void disconnect()}>Disconnect</button>
               </div>

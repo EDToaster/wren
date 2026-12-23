@@ -62,6 +62,45 @@ pub struct LiveStatus {
     pub config_dirty: bool,
 }
 
+/// One board of the keyboard that runs its own firmware image.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Component {
+    /// `0`: the USB dongle.
+    Dongle,
+    /// `1`: the left half.
+    Left,
+    /// `2`: the right half.
+    Right,
+}
+
+/// Which boards can be reached right now.
+///
+/// Left and right come from the firmware image each half runs, not from the
+/// board itself.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Components {
+    /// The board answering the request: the dongle, or the left half on a
+    /// keyboard without one.
+    pub local: Component,
+    /// `true` if the left half is `local` or its split link is up.
+    pub left: bool,
+    /// `true` if the right half's split link is up.
+    pub right: bool,
+}
+
+impl Components {
+    /// `true` if `component` is part of this keyboard and reachable.
+    pub const fn contains(&self, component: Component) -> bool {
+        match component {
+            Component::Dongle => matches!(self.local, Component::Dongle),
+            Component::Left => self.left,
+            Component::Right => self.right,
+        }
+    }
+}
+
 /// Host parameter-negotiation status.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]

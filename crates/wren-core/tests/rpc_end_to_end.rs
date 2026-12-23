@@ -12,7 +12,7 @@
 
 use wren_core::protocol::framing::{self, FrameReassembler};
 use wren_core::protocol::{
-    Action, ComboDef, ComboKeys, HoldTapFlavor, HoldTapProfile, KeyCode, LiveStatus,
+    Action, ComboDef, ComboKeys, Component, HoldTapFlavor, HoldTapProfile, KeyCode, LiveStatus,
     MAX_RPC_PAYLOAD, Modifiers, OutputMode, PowerPolicy, RpcError, RpcRequest, RpcResponse,
     USB_RAW_HID_REPORT_SIZE, decode_rpc_response, encode_rpc_request,
 };
@@ -703,7 +703,10 @@ fn reset_defaults_output_mode_and_bootloader() {
         );
         assert_eq!(session.status().output_mode, OutputMode::Ble);
 
-        assert_eq!(session.call(&RpcRequest::EnterBootloader), RpcResponse::Ok);
+        assert_eq!(
+            session.call(&RpcRequest::EnterBootloader(Component::Left)),
+            RpcResponse::Ok
+        );
 
         assert_eq!(
             session.effects,
@@ -711,7 +714,7 @@ fn reset_defaults_output_mode_and_bootloader() {
                 RpcSideEffect::ApplyPowerPolicy,
                 RpcSideEffect::PersistConfigAndApplyPowerPolicy,
                 RpcSideEffect::SetOutputMode(OutputMode::Ble),
-                RpcSideEffect::EnterBootloader,
+                RpcSideEffect::EnterBootloader(Component::Left),
             ]
         );
     }

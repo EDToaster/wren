@@ -7,6 +7,7 @@ import { PostcardError, PostcardReader, PostcardWriter } from "./postcard";
 import {
   ACTION_VARIANTS,
   BLE_PHYS,
+  COMPONENTS,
   DIAG_HOST_SLOTS,
   DIRECTED_OUTCOMES,
   HOLD_TAP_FLAVORS,
@@ -432,7 +433,7 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
     case "GetPowerPolicy":
     case "SaveConfig":
     case "ResetDefaults":
-    case "EnterBootloader":
+    case "GetComponents":
     case "GetDiagnostics":
     case "GetReconnectDiagnostics":
       return;
@@ -460,6 +461,9 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
     case "SetOutputMode":
       writeUnitEnum(w, OUTPUT_MODES, req.mode, "OutputMode");
       return;
+    case "EnterBootloader":
+      writeUnitEnum(w, COMPONENTS, req.component, "Component");
+      return;
     default:
       unreachable(req);
   }
@@ -476,7 +480,7 @@ export function readRpcRequest(r: R): RpcRequest {
     case "GetPowerPolicy":
     case "SaveConfig":
     case "ResetDefaults":
-    case "EnterBootloader":
+    case "GetComponents":
     case "GetDiagnostics":
     case "GetReconnectDiagnostics":
       return { kind };
@@ -495,6 +499,8 @@ export function readRpcRequest(r: R): RpcRequest {
       return { kind, policy: readPowerPolicy(r) };
     case "SetOutputMode":
       return { kind, mode: readUnitEnum(r, OUTPUT_MODES, "OutputMode") };
+    case "EnterBootloader":
+      return { kind, component: readUnitEnum(r, COMPONENTS, "Component") };
     default:
       return unreachable(kind);
   }
@@ -544,6 +550,11 @@ export function writeRpcResponse(w: W, res: RpcResponse): void {
       w.u16(res.status.central_battery_mv);
       w.u16(res.status.peripheral_battery_mv);
       return;
+    case "Components":
+      writeUnitEnum(w, COMPONENTS, res.components.local, "Component");
+      w.bool(res.components.left);
+      w.bool(res.components.right);
+      return;
     default:
       unreachable(res);
   }
@@ -576,6 +587,8 @@ export function readRpcResponse(r: R): RpcResponse {
       return { kind, reconnect: readReconnectDiagnostics(r) };
     case "StatusWithBattery":
       return { kind, status: { ...readLiveStatus(r), central_battery_mv: r.u16(), peripheral_battery_mv: r.u16() } };
+    case "Components":
+      return { kind, components: { local: readUnitEnum(r, COMPONENTS, "Component"), left: r.bool(), right: r.bool() } };
     default:
       return unreachable(kind);
   }
@@ -645,6 +658,7 @@ export function writeSplitCentralCommand(w: W, c: SplitCentralCommand): void {
   w.variant(variantIndex(SPLIT_CENTRAL_COMMAND_VARIANTS, c.kind, "SplitCentralCommand"));
   switch (c.kind) {
     case "EnterSleep":
+    case "EnterBootloader":
       return;
     case "SetTxPower":
       w.i8(c.dbm);
@@ -667,6 +681,7 @@ export function readSplitCentralCommand(r: R): SplitCentralCommand {
   const kind = readUnitEnum(r, SPLIT_CENTRAL_COMMAND_VARIANTS, "SplitCentralCommand");
   switch (kind) {
     case "EnterSleep":
+    case "EnterBootloader":
       return { kind };
     case "SetTxPower":
       return { kind, dbm: r.i8() };
