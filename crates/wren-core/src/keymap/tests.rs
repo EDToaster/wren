@@ -2534,3 +2534,217 @@ fn combo_on_the_same_hand_taps_home_row_mods() {
         ]
     );
 }
+
+/// `J` held while num is released behind it, then `Q W` typed: the combo
+/// `Q+W -> Esc` is enabled on the layers in `combo_layers`.
+fn combo_after_queued_layer_release(combo_layers: u8) -> Vec<(u8, u8)> {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+    rig.config.combos[0].layer_mask = combo_layers;
+    key_downs(&play(
+        &mut rig,
+        &[
+            (0, MO_NUM, true),
+            (10, J, true),
+            (20, MO_NUM, false),
+            (25, Q, true),
+            (30, W, true),
+            (35, Q, false),
+            (40, W, false),
+            (45, J, false),
+        ],
+    ))
+}
+
+#[test]
+fn combo_layer_is_the_one_physically_held_not_a_queued_release() {
+    // Num is physically up when `Q W` are pressed: the base-layer combo
+    // fires and the num-only one does not.
+    assert_eq!(
+        combo_after_queued_layer_release(0b100),
+        [down(GUI, KeyCode::Q), down(GUI, KeyCode::W)]
+    );
+    assert_eq!(
+        combo_after_queued_layer_release(0b001),
+        [down(GUI, KeyCode::ESC)]
+    );
+}
+
+#[test]
+fn combo_layer_still_held_behind_a_hold_tap_counts() {
+    // Num is still down when `Q W` are pressed.
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+    rig.config.combos[0].layer_mask = 0b100;
+    let reports = play(
+        &mut rig,
+        &[
+            (0, MO_NUM, true),
+            (10, J, true),
+            (25, Q, true),
+            (30, W, true),
+            (35, Q, false),
+            (40, W, false),
+            (45, MO_NUM, false),
+            (50, J, false),
+        ],
+    );
+    assert_eq!(key_downs(&reports), [down(GUI, KeyCode::ESC)]);
+}
+
+/// As [`combo_after_queued_layer_release`], with the num layer held by the
+/// combo `A+29` instead of a key.
+fn combo_after_queued_combo_layer_release(combo_layers: u8) -> Vec<(u8, u8)> {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+    rig.config.combos[0].layer_mask = combo_layers;
+    rig.set_combo(1, &[A, 29], Action::MomentaryLayer(2));
+    key_downs(&play(
+        &mut rig,
+        &[
+            (0, A, true),
+            (10, 29, true),
+            (100, J, true),
+            (110, A, false),
+            (115, 29, false),
+            (120, Q, true),
+            (125, W, true),
+            (130, Q, false),
+            (135, W, false),
+            (140, J, false),
+        ],
+    ))
+}
+
+#[test]
+fn combo_layer_ignores_a_queued_release_of_a_combo_layer() {
+    assert_eq!(
+        combo_after_queued_combo_layer_release(0b100),
+        [down(GUI, KeyCode::Q), down(GUI, KeyCode::W)]
+    );
+    assert_eq!(
+        combo_after_queued_combo_layer_release(0b001),
+        [down(GUI, KeyCode::ESC)]
+    );
+}
+
+/// `D` is a Ctrl/D home-row mod whose bilateral rule looks at the first key
+/// pressed (280 ms tapping term); `Q+W -> Esc` exists if `with_combo`.
+fn on_press_home_row_rig(with_combo: bool) -> Rig {
+    let mut rig = Rig::corne();
+    let mut profile = rig.config.hold_tap_profiles[0];
+    profile.hold_trigger_on_release = false;
+    rig.config.set_hold_tap_profile(profile).unwrap();
+    rig.set_key(0, D, Action::hold_tap(0, KeyCode::LCTRL, KeyCode::D));
+    if with_combo {
+        rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+    }
+    rig
+}
+
+#[test]
+fn unused_combo_does_not_let_the_tapping_term_overtake_a_press() {
+    let script = [
+        (0, D, true),
+        (270, Q, true),
+        (290, Q, false),
+        (300, D, false),
+    ];
+    for with_combo in [false, true] {
+        let mut rig = on_press_home_row_rig(with_combo);
+        assert_eq!(
+            key_downs(&play(&mut rig, &script)),
+            [down(NONE, KeyCode::D), down(NONE, KeyCode::Q)],
+            "with combo: {with_combo}"
+        );
+    }
+}
+
+#[test]
+fn tapping_term_waits_for_a_pending_combo_key_until_the_combo_timeout() {
+    let mut rig = on_press_home_row_rig(true);
+    let _ = rig.press(D, 0);
+    assert_eq!(rig.deadline(), Some(280));
+    assert!(rig.press(Q, 270).is_empty());
+    // The tapping term waits for `Q`, which waits for its combo.
+    assert_eq!(rig.deadline(), Some(320));
+    assert!(rig.tick(280).is_empty());
+    assert_eq!(rig.deadline(), Some(320));
+
+    // The combo times out: `Q` goes to `D` first, then the tapping term
+    // ends; `Q` is on the same hand, so `D` is a tap.
+    let out = rig.tick(320);
+    assert_eq!(
+        out.reports.as_slice(),
+        [kb(NONE, &[KeyCode::D]), kb(NONE, &[KeyCode::D, KeyCode::Q])]
+    );
+    assert_eq!(rig.deadline(), None);
+    let _ = rig.release(Q, 330);
+    let _ = rig.release(D, 340);
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn combo_completed_after_the_tapping_term_counts_from_its_first_key() {
+    let mut rig = on_press_home_row_rig(true);
+    let reports = play(
+        &mut rig,
+        &[
+            (0, D, true),
+            (270, Q, true),
+            (290, W, true),
+            (300, Q, false),
+            (305, W, false),
+            (310, D, false),
+        ],
+    );
+    assert_eq!(
+        key_downs(&reports),
+        [down(NONE, KeyCode::D), down(NONE, KeyCode::ESC)]
+    );
+}
+
+#[test]
+fn combo_key_pressed_at_the_tapping_term_comes_after_it() {
+    let script = [
+        (0, D, true),
+        (280, Q, true),
+        (290, Q, false),
+        (300, D, false),
+    ];
+    for with_combo in [false, true] {
+        let mut rig = on_press_home_row_rig(with_combo);
+        assert_eq!(
+            key_downs(&play(&mut rig, &script)),
+            [down(CTRL, KeyCode::Q)],
+            "with combo: {with_combo}"
+        );
+    }
+}
+
+#[test]
+fn plain_release_past_a_waiting_tapping_term_does_not_decide_it() {
+    // `K` was down before `D`; its release after the tapping term must not
+    // end the term before `Q`, pressed earlier, is seen.
+    let script = [
+        (0, K, true),
+        (200, D, true),
+        (470, Q, true),
+        (490, K, false),
+        (500, Q, false),
+        (510, D, false),
+    ];
+    let expected = [
+        down(NONE, KeyCode::K),
+        down(NONE, KeyCode::D),
+        down(NONE, KeyCode::Q),
+    ];
+    for with_combo in [false, true] {
+        let mut rig = on_press_home_row_rig(with_combo);
+        assert_eq!(
+            key_downs(&play(&mut rig, &script)),
+            expected,
+            "with combo: {with_combo}"
+        );
+    }
+}

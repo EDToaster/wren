@@ -108,6 +108,11 @@ impl ComboState {
         self.deadline_ms
     }
 
+    /// Press time of the oldest key held back.
+    pub(super) fn first_pending_ms(&self) -> Option<u64> {
+        self.pending.first().map(|key| key.time_ms)
+    }
+
     pub(super) fn is_idle(&self) -> bool {
         self.pending.is_empty() && self.active.is_empty()
     }
@@ -304,7 +309,9 @@ impl KeymapEngine {
     /// time. 0 means `key` cannot join.
     fn combo_candidates_with(&self, key: PendingKey, config: &DynamicConfig) -> u16 {
         let pending = &self.combos.pending;
-        let layer_bit = 1u8 << self.highest_active_layer();
+        // Bit 0 is always set, so `leading_zeros` is at most 7.
+        let layers = self.physical_layer_mask();
+        let layer_bit = 1u8 << (u8::BITS - 1 - layers.leading_zeros());
         let first = pending.first().copied().unwrap_or(key);
         let set = if pending.is_empty() {
             u16::MAX

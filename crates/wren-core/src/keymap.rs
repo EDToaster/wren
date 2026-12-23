@@ -79,10 +79,16 @@
 //! or a layer: then the release keeps its place in the queue so the
 //! modifier or layer still applies to the keys typed before it.
 //!
+//! If a key pressed before the tapping term ends is still held back by the
+//! combo stage, the tapping term waits for it, at most until the combo
+//! times out, so the hold-tap sees the press as if there were no combo.
+//!
 //! # Combos
 //!
 //! See [`ComboDef`](wren_protocol::ComboDef). A press of a key that belongs
-//! to an enabled combo for the highest active layer is held back for up to
+//! to an enabled combo for the highest active layer, as the keys are
+//! physically held (a layer whose release waits behind a hold-tap no longer
+//! counts), is held back for up to
 //! `timeout_ms`. If every key of the combo is pressed in that window, the
 //! combo's action is pressed in their place; it is released when the first
 //! of its keys is released. Otherwise the held-back presses pass through in
@@ -364,7 +370,7 @@ impl KeymapEngine {
     /// When [`KeymapEngine::tick`] must be called next, or `None` if the
     /// engine is not waiting on a timer.
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        let hold_tap = self.undecided.as_ref().map(Undecided::deadline_ms);
+        let hold_tap = self.hold_tap_deadline_ms();
         match (hold_tap, self.combos.deadline_ms()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -425,15 +431,25 @@ impl KeymapEngine {
         self.down >> key_index & 1 == 1
     }
 
+    /// When the undecided hold-tap's tapping term ends, unless the combo
+    /// stage still holds back a press made before that: the hold-tap must
+    /// see the press first, so its timeout waits until the combo stage lets
+    /// go, at the latest at the combo timeout.
+    fn hold_tap_deadline_ms(&self) -> Option<u64> {
+        let deadline = self.undecided.as_ref()?.deadline_ms();
+        let waits = self.combos.deadline_ms().is_some()
+            && self
+                .combos
+                .first_pending_ms()
+                .is_some_and(|pressed| pressed < deadline);
+        (!waits).then_some(deadline)
+    }
+
     /// Processes timers due at `now_ms` in deadline order.
     fn run_timers(&mut self, now_ms: u64, config: &DynamicConfig, out: &mut EngineOutputs) {
         for _ in 0..TIMER_STEP_LIMIT {
             let due = |deadline: &u64| *deadline <= now_ms;
-            let hold_tap = self
-                .undecided
-                .as_ref()
-                .map(Undecided::deadline_ms)
-                .filter(due);
+            let hold_tap = self.hold_tap_deadline_ms().filter(due);
             let combo = self.combos.deadline_ms().filter(due);
             match (hold_tap, combo) {
                 (None, None) => return,
@@ -484,15 +500,25 @@ impl KeymapEngine {
                 return;
             };
 
-            if event.time_ms >= deadline_ms {
+            // Release of a key that was down before the hold-tap.
+            let earlier_key_up = !event.pressed
+                && event.position != hold_tap_position
+                && !self.pressed_after_hold_tap(event.position);
+            // While the tapping term waits for a press still in the combo
+            // stage, a release that changes nothing passes through without
+            // ending the term before that press is seen.
+            let passes_waiting_term = earlier_key_up
+                && !self.shapes_later_keys(event.position)
+                && self.hold_tap_deadline_ms().is_none();
+
+            if event.time_ms >= deadline_ms && !passes_waiting_term {
                 // The tapping term ran out before this event happened.
                 self.resolve(timeout, out);
             } else if event.position == hold_tap_position {
                 // Its own release. The release stays queued behind the keys
                 // typed before it.
                 self.resolve(Decision::Tap, out);
-            } else if !event.pressed && !self.pressed_after_hold_tap(event.position) {
-                // Release of a key that was down before the hold-tap.
+            } else if earlier_key_up {
                 if self.shapes_later_keys(event.position) {
                     self.observed += 1;
                 } else {
@@ -798,6 +824,25 @@ impl KeymapEngine {
             Held::Key { .. } => self.emit_report(out),
             Held::Layer(_) => self.update_layers(),
         }
+    }
+
+    /// Active layers as the keys are physically held: like `layer_mask`, but
+    /// without layers whose release is still queued behind an undecided
+    /// hold-tap. Presses still queued are not known to be layers yet.
+    fn physical_layer_mask(&self) -> u8 {
+        self.held
+            .iter()
+            .enumerate()
+            .fold(1 | self.toggled_layers, |mask, (position, held)| {
+                let released = self
+                    .captured
+                    .iter()
+                    .any(|event| !event.pressed && usize::from(event.position) == position);
+                match held {
+                    Held::Layer(layer) if !released => mask | 1 << layer,
+                    _ => mask,
+                }
+            })
     }
 
     fn update_layers(&mut self) {
