@@ -23,7 +23,7 @@ const CENTRAL_STACK_RESERVE: u32 = if cfg!(feature = "dongle") {
 } else {
     STACK_RESERVE_CENTRAL
 };
-// Worst cases at the time of writing: central 39.3 KB, dongle 36.6 KB,
+// Worst cases at the time of writing: central 40.8 KB, dongle 36.6 KB,
 // peripheral 12.4 KB (the 32 KB floor already covers it). Re-run the
 // analyzer after any change to the futures in this file.
 const STACK_RESERVE_CENTRAL: u32 = 60 * 1024;

@@ -89,8 +89,9 @@ use crate::board::corne::enter_bootloader;
 use crate::bus::{self, Bytes, Event, HostCmd, RpcReply, Transport};
 use crate::diag;
 use crate::storage::SharedStore;
-use crate::usb::{
-    BLE_HID_REPORT_MAP, CONSUMER_REPORT_ID, KEYBOARD_REPORT_ID, MANUFACTURER, PRODUCT,
+use crate::usb::{MANUFACTURER, PRODUCT};
+use wren_core::hid::{
+    BLE_HID_REPORT_MAP, CONSUMER_REPORT_ID, KEYBOARD_REPORT_ID, OVERFLOW_REPORT_ID,
     RAW_HID_REPORT_ID,
 };
 
@@ -140,6 +141,9 @@ const SUB_BATTERY: u8 = 1 << 2;
 const SUB_CONFIG: u8 = 1 << 3;
 const SUB_PERIPHERAL_BATTERY: u8 = 1 << 4;
 const SUB_RAW_HID: u8 = 1 << 5;
+/// Masks stored before the overflow report existed leave this bit clear, so
+/// that report stays off until the host enables it.
+const SUB_OVERFLOW: u8 = 1 << 6;
 /// Subscriptions that want the current battery levels as soon as they are
 /// enabled.
 const SUB_BATTERIES: u8 = SUB_BATTERY | SUB_PERIPHERAL_BATTERY;
@@ -263,8 +267,12 @@ mod server {
 
     /// Report ID 1 is the keyboard (8-byte input, 1-byte LED output), report
     /// ID 2 the 2-byte consumer input, report ID 3 the 64-byte vendor Raw
-    /// HID input and output carrying the configuration RPC, as described by
-    /// `BLE_HID_REPORT_MAP`.
+    /// HID input and output carrying the configuration RPC, report ID 4 the
+    /// 13-byte overflow key bitmap, as described by `BLE_HID_REPORT_MAP`.
+    ///
+    /// There is no Service Changed characteristic, so bonded hosts may keep
+    /// an old attribute table: new characteristics go last, where they move
+    /// no handle of this service.
     #[gatt_service(uuid = "1812")]
     pub(super) struct Hid {
         #[characteristic(uuid = "2a4a", read, value = HID_INFORMATION, permissions(encrypted))]
@@ -313,6 +321,9 @@ mod server {
             permissions(encrypted)
         )]
         pub(super) raw_hid_out: [u8; USB_RAW_HID_REPORT_SIZE],
+        #[descriptor(uuid = "2908", read = encrypted, value = [OVERFLOW_REPORT_ID, INPUT_REPORT])]
+        #[characteristic(uuid = "2a4d", read, notify, permissions(encrypted))]
+        pub(super) overflow: [u8; HidReport::OVERFLOW_REPORT_LEN],
     }
 
     #[gatt_service(uuid = CONFIG_SERVICE)]
@@ -1311,8 +1322,17 @@ async fn advertise_directed<'a>(
 
 type Gatt<'a, 'b> = GattConnection<'a, 'b, DefaultPacketPool>;
 
+/// The input reports a key press can change, in the order they are sent
+/// unless the overflow report has to go first.
+#[derive(Clone, Copy)]
+enum KeyReport {
+    Keyboard,
+    Overflow,
+    Consumer,
+}
+
 /// Handles of the subscription descriptors, with their `SUB_*` bits.
-fn subscription_handles(server: &HostServer<'_>) -> [(u8, Option<u16>); 6] {
+fn subscription_handles(server: &HostServer<'_>) -> [(u8, Option<u16>); 7] {
     [
         (SUB_KEYBOARD, server.hid.keyboard.cccd_handle),
         (SUB_CONSUMER, server.hid.consumer.cccd_handle),
@@ -1323,6 +1343,7 @@ fn subscription_handles(server: &HostServer<'_>) -> [(u8, Option<u16>); 6] {
             server.peripheral_battery.level.cccd_handle,
         ),
         (SUB_RAW_HID, server.hid.raw_hid_in.cccd_handle),
+        (SUB_OVERFLOW, server.hid.overflow.cccd_handle),
     ]
 }
 
@@ -1338,6 +1359,7 @@ fn subscriptions(server: &HostServer<'_>, gatt: &Gatt<'_, '_>) -> u8 {
             server.peripheral_battery.level.should_notify(gatt),
         ),
         (SUB_RAW_HID, server.hid.raw_hid_in.should_notify(gatt)),
+        (SUB_OVERFLOW, server.hid.overflow.should_notify(gatt)),
     ];
     enabled
         .into_iter()
@@ -1735,11 +1757,12 @@ async fn serve<'a>(
     let reports = async {
         let keyboard = &server.hid.keyboard;
         let consumer = &server.hid.consumer;
+        let overflow = &server.hid.overflow;
         // What the host is meant to see, and what it was last told. A host
-        // starts every link with nothing pressed.
+        // starts every link with nothing pressed. A report the host is not
+        // subscribed to is never told, and goes out once it subscribes.
         let mut wanted = HidReport::EMPTY;
-        let mut keyboard_told = wanted.keyboard_bytes();
-        let mut consumer_told = wanted.consumer_bytes();
+        let mut told = HidReport::EMPTY;
         // The packet pool stayed full through every retry, so the host has
         // not seen `wanted` yet.
         let mut unsent = false;
@@ -1779,22 +1802,65 @@ async fn serve<'a>(
                 wanted = HidReport::EMPTY;
             }
             unsent = false;
-            // Never stored in the table, which the other links can read.
-            let next = wanted.keyboard_bytes();
-            if next != keyboard_told && keyboard.should_notify(&gatt) {
-                match notify_report(|| keyboard.notify(&gatt, &next, false)).await {
-                    Ok(()) => keyboard_told = next,
-                    Err(trouble_host::Error::OutOfMemory) => unsent = true,
-                    Err(_) => break,
+            let mut order = [
+                KeyReport::Keyboard,
+                KeyReport::Overflow,
+                KeyReport::Consumer,
+            ];
+            if wanted.overflow_goes_first(&told) {
+                order.swap(0, 1);
+            }
+            let mut gone = false;
+            for report in order {
+                // Never stored in the table, which the other links can read.
+                let sent = match report {
+                    KeyReport::Keyboard => {
+                        if !wanted.keyboard_changed(&told) || !keyboard.should_notify(&gatt) {
+                            continue;
+                        }
+                        let next = wanted.keyboard_bytes();
+                        notify_report(|| keyboard.notify(&gatt, &next, false))
+                            .await
+                            .map(|()| {
+                                told.modifiers = wanted.modifiers;
+                                told.keys = wanted.keys;
+                            })
+                    }
+                    KeyReport::Overflow => {
+                        if !wanted.overflow_changed(&told) || !overflow.should_notify(&gatt) {
+                            continue;
+                        }
+                        let next = wanted.overflow_bytes();
+                        notify_report(|| overflow.notify(&gatt, &next, false))
+                            .await
+                            .map(|()| told.overflow = wanted.overflow)
+                    }
+                    KeyReport::Consumer => {
+                        if !wanted.consumer_changed(&told) || !consumer.should_notify(&gatt) {
+                            continue;
+                        }
+                        let next = wanted.consumer_bytes();
+                        notify_report(|| consumer.notify(&gatt, &next, false))
+                            .await
+                            .map(|()| told.consumer_usage = wanted.consumer_usage)
+                    }
+                };
+                match sent {
+                    Ok(()) => {}
+                    // Later reports wait, so the host never sees them out of
+                    // order.
+                    Err(trouble_host::Error::OutOfMemory) => {
+                        unsent = true;
+                        break;
+                    }
+                    Err(_) => {
+                        gone = true;
+                        break;
+                    }
                 }
             }
-            let next = wanted.consumer_bytes();
-            if next != consumer_told && consumer.should_notify(&gatt) {
-                match notify_report(|| consumer.notify(&gatt, &next, false)).await {
-                    Ok(()) => consumer_told = next,
-                    Err(trouble_host::Error::OutOfMemory) => unsent = true,
-                    Err(_) => break,
-                }
+            if gone {
+                break;
             }
             if unsent {
                 continue;

@@ -12,6 +12,8 @@
 //! - [`corne`]: the factory Corne 42-key layout and [`CorneMatrixMap`].
 //! - [`debounce`]: [`Debouncer`], an eager-press / deferred-release matrix
 //!   debouncer.
+//! - [`hid`]: the USB and BLE HID report descriptors and report IDs those
+//!   reports are sent with.
 //! - [`keymap`]: [`KeymapEngine`], which turns debounced key events into HID
 //!   reports: layers, chorded keys, ZMK-style bilateral hold-taps and combos.
 //! - [`power`]: [`PowerManager`], the tiered idle / coordinated sleep state
@@ -45,6 +47,7 @@ extern crate std;
 pub mod config;
 pub mod corne;
 pub mod debounce;
+pub mod hid;
 pub mod keymap;
 pub mod power;
 pub mod reconnect;
