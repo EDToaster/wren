@@ -1,16 +1,20 @@
 //! What the keymap engine produces: HID reports and system events.
 
 use heapless::Vec;
-use wren_protocol::Component;
+use wren_protocol::{Component, MAX_COMBO_KEYS};
+
+use super::MAX_CAPTURED_EVENTS;
 
 /// Most HID reports one engine step can return.
 ///
 /// A step normally produces one or two reports. Resolving a hold-tap replays
 /// the keys typed while it was undecided, which is where longer sequences
-/// come from. If a step ever produces more, the newest report replaces the
+/// come from. Each key event produces at most two, and one step can apply the
+/// undecided hold-tap, the captured events, the pending combo keys and the
+/// new event. If a step ever produced more, the newest report would replace the
 /// last stored one, so the final report always reflects the true key state
 /// and no key can stick.
-pub const MAX_OUTPUT_REPORTS: usize = 40;
+pub const MAX_OUTPUT_REPORTS: usize = 2 * (1 + MAX_CAPTURED_EVENTS + MAX_COMBO_KEYS + 1);
 
 /// Most system events one engine step can return; later ones are dropped.
 pub const MAX_SYSTEM_EVENTS: usize = 8;
