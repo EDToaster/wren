@@ -255,6 +255,18 @@ fn home_row() -> DynamicConfig {
 }
 
 #[test]
+fn pending_same_hand_press_precedes_hold_tap_deadline() {
+    let mut c = home_row();
+    let mut profile = c.hold_tap_profile(0).unwrap();
+    profile.hold_trigger_on_release = false;
+    c.set_hold_tap_profile(profile).unwrap();
+    let events = &[(0, 15), (270, 1), (290, -1), (300, -15)];
+    let expected = [(K::D, M::NONE), (K::Q, M::NONE)];
+    assert_eq!(replay(&c, events), expected);
+    assert_eq!(replay(&with_qw(c), events), expected);
+}
+
+#[test]
 fn home_row_mods_with_plain_i() {
     assert_eq!(
         replay(
