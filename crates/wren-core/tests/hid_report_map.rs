@@ -204,3 +204,39 @@ fn host_decodes_split_keyboard_across_slot_reuse() {
         }
     }
 }
+
+#[test]
+fn coalesced_overflow_swap_releases_g_before_shift_and_presses_h_after() {
+    use wren_core::{ReportKind, ReportsEnabled, protocol::Modifiers};
+    let mut c = DynamicConfig::corne_default();
+    for p in 0..8 {
+        c.set_key(0, p, Action::key(K::keyboard(p + 4))).unwrap();
+    }
+    c.set_key(0, 6, Action::key_with_mods(K::G, Modifiers::LSHIFT))
+        .unwrap();
+    let mut e = KeymapEngine::new();
+    for p in 0..7 {
+        let _ = e.handle_key_event(p, true, p.into(), &c);
+    }
+    let before = e.current_report();
+    // Both changes happen while suspended: the host misses the G-up snapshot.
+    let _ = e.handle_key_event(6, false, 10, &c);
+    let _ = e.handle_key_event(7, true, 11, &c);
+    for map in maps() {
+        let reports = parse(map);
+        let mut told = before;
+        let mut edges = Vec::new();
+        while let Some((kind, next)) = e.current_report().next_report(&told, ReportsEnabled::ALL) {
+            if kind == ReportKind::Overflow {
+                let mut keys = BTreeSet::new();
+                reports[&KEYBOARD_REPORT_ID].decode_keyboard(&told.keyboard_bytes(), &mut keys);
+                reports[&OVERFLOW_REPORT_ID].decode_keyboard(&next.overflow_bytes(), &mut keys);
+                let down = |k: K| keys.contains(&(k.0 as usize));
+                edges.push((down(K::G), down(K::H), down(K::LSHIFT)));
+            }
+            told = next;
+        }
+        assert_eq!(edges, [(false, false, true), (false, true, false)]);
+        assert_eq!(told, e.current_report());
+    }
+}
