@@ -37,13 +37,16 @@ Custom 128-bit UUID base: `5752454e-XXXX-4000-8000-00805f9b34fb` (`5752454E` = A
 
 ### BLE HID Service (HOGP `0x1812`) and Raw HID RPC
 
-The BLE HID service's Report Map is the USB interface 0 keyboard + consumer descriptor followed by the USB Raw HID vendor collection with a report ID added. USB keeps the two separate interfaces (Raw HID without a report ID), so USB hosts never enumerate two `0xFF60 / 0x61` collections.
+The BLE HID service's Report Map is the USB interface 0 keyboard + consumer + overflow descriptor followed by the USB Raw HID vendor collection with a report ID added. Both maps are `wren_core::hid`. USB keeps the two separate interfaces (Raw HID without a report ID), so USB hosts never enumerate two `0xFF60 / 0x61` collections.
 
 | Report ID | Usage Page / Usage | Direction | Size | Report Reference (`0x2908`) |
 | --- | --- | --- | --- | --- |
 | `1` | Generic Desktop `0x01` / Keyboard `0x06` | Input / Output (LEDs) | 8 B / 1 B | `[1, 1]` / `[1, 2]` |
 | `2` | Consumer `0x0C` / Consumer Control `0x01` | Input | 2 B | `[2, 1]` |
 | `3` | Vendor `0xFF60` / `0x61` (input usage `0x62`, output usage `0x63`) | Input (Notify) / Output (Write, Write Without Response) | 64 B / 64 B | `[3, 1]` / `[3, 2]` |
+| `4` | Generic Desktop `0x01` / Keyboard `0x06` (Keyboard page usages `0x00..=0x67`, one bit each) | Input | 13 B | `[4, 1]` |
+
+Report ID 4 is the overflow key bitmap (n-key rollover), in a Keyboard application collection of its own with no modifiers or LEDs: bit `u % 8` of byte `u / 8` is Keyboard page usage `u`. The first six held keys always travel in report ID 1, so with six or fewer keys held report ID 4 is never sent and a host that ignores it loses nothing; later keys go into the bitmap and stay there until released, even if a slot in report ID 1 frees up. Usages above `0x67` only travel in report ID 1. A usage is never in both reports. Changes go out in the order bitmap releases (4), keyboard (1), bitmap presses (4), consumer (2), so a key's modifiers are down for as long as the key is. Unchanged reports are never resent, and every report is cleared on output switch, disconnect and USB reset. On USB, report ID 4 is a 14-byte report on interface 0 (16-byte packets). Over BLE it is the last characteristic of the HID service, notified only to a host that enabled it; its subscription is persisted per profile with the other CCCDs.
 
 All HID characteristics and descriptors require an encrypted link with the profile's bonded host. Report ID 3 carries the same 64-byte chunked RPC framing as USB Raw HID (one chunk per report, zero padded to 64 bytes): WebHID hosts use `sendReport(3, ...)` and receive `inputreport` events with `reportId = 3` over BLE, versus `reportId = 0` over USB. Output writes shorter than 64 bytes are accepted (trailing padding is optional); writes are never stored in the shared GATT table. Responses go back on the channel the request arrived on (Raw HID report ID 3 or the Config service), and the two channels are reassembled independently. Raw HID responses are only sent when the link's ATT MTU is at least 67 (`3 + 64`), so a whole report fits in one notification.
 
@@ -52,6 +55,8 @@ All HID characteristics and descriptors require an encrypted link with the profi
 The advertising data carries Flags, the 16-bit HID service UUID `0x1812`, Appearance (Keyboard `0x03C1`) and, when it fits, the Complete Local Name (otherwise the name moves to the scan response). The scan response carries the 128-bit Wren Config Service UUID (`5752454e-0001-4000-8000-00805f9b34fb`) whenever it fits in the 31-byte scan response, so Web Bluetooth choosers filtering on it find the keyboard. The Config GATT service remains fully supported for Web Bluetooth hosts (e.g. Android, ChromeOS); WebHID over BLE (report ID 3) is the path for hosts such as macOS whose Web Bluetooth cannot open an already-bonded HID keyboard.
 
 Bonded hosts upgrading from firmware without Report ID 3 must Forget and re-pair the keyboard once, so the host refreshes its cached GATT table and HID Report Map.
+
+The stack has no Service Changed characteristic, so a host bonded to firmware without Report ID 4 keeps its cached attribute table and Report Map. The overflow characteristic is last in the HID service, so the handles that host knows for reports 1, 2 and 3 do not move: typing (up to six keys), media keys and WebHID RPC keep working, but the host never subscribes to report ID 4, so keys beyond the sixth are not sent to it. The Wren Config service follows the HID service and its handles moved by four, so Web Bluetooth configuration from such a host fails. Forget and re-pair the keyboard once to get both back.
 
 ## Chunked RPC Transport Framing
 

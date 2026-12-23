@@ -37,6 +37,22 @@
 //!   key-down with the new modifiers. With the same chord the usage simply
 //!   stays down until both keys are up.
 //!
+//! # Reports
+//!
+//! Each [`HidReport`] is a snapshot of the keyboard report (modifiers and
+//! six key slots), the overflow bitmap and the consumer usage:
+//!
+//! - A newly pressed key takes the first free slot of the six. If none is
+//!   free it goes to the overflow bitmap, so any number of keys can be held.
+//!   With six keys or fewer the overflow bitmap stays empty.
+//! - A key stays where the host first saw it until it is released, even if
+//!   a slot frees up, because moving it could look like a release and a
+//!   press. The six slots stay packed, oldest key first, and a usage is
+//!   never in both places.
+//! - A usage above `0x67` does not fit in the bitmap: it waits until a slot
+//!   is free, then takes it before any newer key.
+//! - Two held keys with the same usage are reported once.
+//!
 //! # Layers
 //!
 //! Layer 0 is always active. A press takes the action of the highest active
@@ -115,7 +131,8 @@ use crate::config::DynamicConfig;
 use combo::ComboState;
 
 pub use report::{
-    BOOT_REPORT_KEYS, EngineOutputs, HidReport, MAX_OUTPUT_REPORTS, MAX_SYSTEM_EVENTS, SystemEvent,
+    BOOT_REPORT_KEYS, EngineOutputs, HidReport, MAX_OUTPUT_REPORTS, MAX_SYSTEM_EVENTS, ReportKind,
+    ReportsEnabled, SystemEvent,
 };
 
 /// Most key events held back behind one undecided hold-tap.
@@ -789,9 +806,13 @@ impl KeymapEngine {
             up.consumer_usage = 0;
         } else {
             let usage = code.hid_usage().filter(|_| !code.is_modifier())?;
-            let at = up.keys.iter().position(|key| *key == usage)?;
-            up.keys.copy_within(at + 1.., at);
-            up.keys[BOOT_REPORT_KEYS - 1] = 0;
+            if up.overflow_contains(usage) {
+                up.overflow[usize::from(usage / 8)] &= !(1 << (usage % 8));
+            } else {
+                let at = up.keys.iter().position(|key| *key == usage)?;
+                up.keys.copy_within(at + 1.., at);
+                up.keys[BOOT_REPORT_KEYS - 1] = 0;
+            }
         }
         Some(up)
     }
@@ -864,11 +885,13 @@ impl KeymapEngine {
         }
     }
 
-    /// Derives the report from the keys currently held.
+    /// Derives the report from the keys currently held. Keys the host
+    /// already has down keep their place; see the module docs.
     fn build_report(&self) -> HidReport {
+        let previous = &self.report;
         let mut modifiers = Modifiers::NONE;
-        // Usages of the oldest held keys, sorted by press order.
-        let mut keys: Vec<(u32, u8), BOOT_REPORT_KEYS> = Vec::new();
+        // Bit `u` set: some held key has Keyboard page usage `u`.
+        let mut wanted = [0u8; 32];
         // Chord of the most recently pressed keyboard or consumer key.
         let mut chord: Option<(u32, Modifiers)> = None;
         let mut consumer: Option<(u32, u16)> = None;
@@ -891,18 +914,7 @@ impl KeymapEngine {
                 if newer(order, chord.map(|(order, _)| order)) {
                     chord = Some((order, mods));
                 }
-                if keys.iter().any(|(_, held_usage)| *held_usage == usage) {
-                    continue;
-                }
-                let at = keys.partition_point(|(held_order, _)| *held_order < order);
-                if keys.is_full() {
-                    if at == keys.len() {
-                        continue;
-                    }
-                    keys.pop();
-                }
-                // Cannot fail: a slot was just freed if the list was full.
-                let _ = keys.insert(at, (order, usage));
+                wanted[usize::from(usage / 8)] |= 1 << (usage % 8);
             } else {
                 // `KeyCode::NONE` with modifiers is a pure modifier chord.
                 modifiers |= mods;
@@ -917,8 +929,46 @@ impl KeymapEngine {
             consumer_usage: consumer.map_or(0, |(_, usage)| usage),
             ..HidReport::EMPTY
         };
-        for (slot, (_, usage)) in report.keys.iter_mut().zip(&keys) {
-            *slot = *usage;
+        let is_wanted = |usage: u8| wanted[usize::from(usage / 8)] >> (usage % 8) & 1 == 1;
+        // Keys stay where the host first saw them: moving one between the
+        // keyboard and overflow reports could look like a release and press.
+        let mut len = 0;
+        for usage in previous.keys {
+            if usage != 0 && is_wanted(usage) {
+                report.keys[len] = usage;
+                len += 1;
+            }
+        }
+        for (now, (before, wanted)) in report
+            .overflow
+            .iter_mut()
+            .zip(previous.overflow.iter().zip(wanted))
+        {
+            *now = before & wanted;
+        }
+        // New keys, oldest first, take a free slot, else go to overflow. A
+        // usage the overflow bitmap cannot carry waits for a free slot.
+        // There is rarely more than one, so look for them one at a time.
+        let mut placed: Option<u32> = None;
+        while let Some((order, usage)) = self
+            .held
+            .iter()
+            .filter_map(|held| match *held {
+                Held::Key { code, order, .. } if !code.is_modifier() => {
+                    Some((order, code.hid_usage()?))
+                }
+                _ => None,
+            })
+            .filter(|(order, usage)| newer(*order, placed) && !report.contains(*usage))
+            .min()
+        {
+            placed = Some(order);
+            if len < BOOT_REPORT_KEYS {
+                report.keys[len] = usage;
+                len += 1;
+            } else if usage < HidReport::OVERFLOW_USAGES {
+                report.overflow[usize::from(usage / 8)] |= 1 << (usage % 8);
+            }
         }
         report
     }

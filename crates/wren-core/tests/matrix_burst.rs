@@ -30,8 +30,8 @@ fn sixteen_switches_in_rapid_four_key_rolls_preserve_every_transition() {
                     panic!("missed or extra report")
                 };
                 let usage = (4 + group + i) as u8;
-                assert_eq!(next.keys.contains(&usage), pressed);
-                assert_ne!(last.keys.contains(&usage), pressed);
+                assert_eq!(next.contains(usage), pressed);
+                assert_ne!(last.contains(usage), pressed);
                 last = *next;
             }
             now += 1;
