@@ -75,6 +75,28 @@ fn num_release_cannot_overtake_buffered_q() {
 }
 
 #[test]
+fn layer_specific_combo_after_queued_num_release_uses_base() {
+    let events = &[
+        (0, 37),
+        (10, 19),
+        (20, -37),
+        (25, 1),
+        (30, 2),
+        (35, -1),
+        (40, -2),
+        (45, -19),
+    ];
+    let mut c = DynamicConfig::corne_default();
+    let mut qw = combo(0, &[1, 2], Action::key(K::ESC), 50);
+    qw.layer_mask = 1 << 2;
+    c.set_combo(qw.clone()).unwrap();
+    assert_eq!(replay(&c, events), [(K::Q, M::LGUI), (K::W, M::LGUI)]);
+    qw.layer_mask = 1;
+    c.set_combo(qw).unwrap();
+    assert_eq!(replay(&c, events), [(K::ESC, M::LGUI)]);
+}
+
+#[test]
 fn num_released_last() {
     assert_eq!(
         replay(
