@@ -226,6 +226,49 @@ fn same_chord_stays_down() {
 }
 
 #[test]
+fn full_capture_and_combo_buffers_preserve_every_chord_edge() {
+    let mut c = DynamicConfig::corne_default();
+    let mut profile = c.hold_tap_profile(2).unwrap();
+    profile.flavor = wren_core::protocol::HoldTapFlavor::TapPreferred;
+    c.set_hold_tap_profile(profile).unwrap();
+    c.set_key(0, 0, Action::hold_tap(2, K::EQUAL, K::TAB))
+        .unwrap();
+    let chord = |p: u8| if p % 2 == 1 { M::LSHIFT } else { M::NONE };
+    for p in 1..=21 {
+        c.set_key(0, p, Action::key_with_mods(K::EQUAL, chord(p)))
+            .unwrap();
+    }
+    c.set_key(0, 22, Action::key_with_mods(K::EQUAL, M::LSHIFT))
+        .unwrap();
+    // Two candidates keep four keys pending. Four active combos mean
+    // that even a complete match must fall back to individual presses.
+    for id in 0..2 {
+        c.set_combo(combo(id, &[17, 18, 19, 20], Action::key(K::ESC), 50))
+            .unwrap();
+    }
+    for id in 2..6 {
+        c.set_combo(combo(id, &[22 + 2 * id, 23 + 2 * id], Action::NoOp, 50))
+            .unwrap();
+    }
+    let mut e = KeymapEngine::new();
+    let mut reports = Vec::new();
+    for p in (26..34).chain([22]).chain(0..=20) {
+        reports.extend(e.handle_key_event(p, true, 0, &c).reports);
+    }
+    // The next press drains a hold-tap, 16 captured keys, four pending
+    // keys and itself. Each retrigger needs both an up and a down.
+    reports.extend(e.handle_key_event(21, true, 1, &c).reports);
+    for p in (0..=22).chain(26..34) {
+        reports.extend(e.handle_key_event(p, false, 2, &c).reports);
+    }
+    let expected: Vec<_> = std::iter::once((K::EQUAL, M::LSHIFT))
+        .chain((0..=21).map(|p| (K::EQUAL, chord(p))))
+        .collect();
+    assert_eq!(downs(&reports), expected);
+    assert!(e.is_idle());
+}
+
+#[test]
 fn stock_parenthesis_then_nine() {
     assert_eq!(
         replay(
