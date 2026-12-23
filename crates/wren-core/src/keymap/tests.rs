@@ -347,6 +347,107 @@ fn same_usage_on_two_keys_is_reported_once_until_both_are_up() {
     assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
 }
 
+/// Puts `first` on Q and `second` on W.
+fn rig_with(first: Action, second: Action) -> Rig {
+    let mut rig = Rig::corne();
+    rig.set_key(0, Q, first);
+    rig.set_key(0, W, second);
+    rig
+}
+
+#[test]
+fn same_usage_with_another_chord_is_pressed_again() {
+    let plus = Action::key_with_mods(KeyCode::EQUAL, SHIFT);
+    let equal = Action::key(KeyCode::EQUAL);
+    let lpar = Action::key_with_mods(KeyCode::N9, SHIFT);
+    let nine = Action::key(KeyCode::N9);
+    for (first, second, code, first_mods, second_mods) in [
+        (plus, equal, KeyCode::EQUAL, SHIFT, NONE),
+        (equal, plus, KeyCode::EQUAL, NONE, SHIFT),
+        (lpar, nine, KeyCode::N9, SHIFT, NONE),
+    ] {
+        let mut rig = rig_with(first, second);
+        let out = rig.press(Q, 0);
+        assert_eq!(out.reports.as_slice(), [kb(first_mods, &[code])]);
+        // The usage goes up, then down again under the new chord.
+        let out = rig.press(W, 10);
+        assert_eq!(
+            out.reports.as_slice(),
+            [kb(first_mods, &[]), kb(second_mods, &[code])]
+        );
+        // Releasing the older key changes nothing for the host.
+        let out = rig.release(Q, 20);
+        assert!(out.reports.is_empty());
+        let out = rig.release(W, 30);
+        assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+    }
+}
+
+#[test]
+fn releasing_the_newer_of_two_chords_on_one_usage_gives_no_key_down() {
+    let mut rig = rig_with(
+        Action::key_with_mods(KeyCode::EQUAL, SHIFT),
+        Action::key(KeyCode::EQUAL),
+    );
+    let _ = rig.press(Q, 0);
+    let _ = rig.press(W, 10);
+    // The older key's chord comes back, but the usage stays down.
+    let out = rig.release(W, 20);
+    assert_eq!(out.reports.as_slice(), [kb(SHIFT, &[KeyCode::EQUAL])]);
+    let out = rig.release(Q, 30);
+    assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+}
+
+#[test]
+fn chorded_repeat_under_a_held_modifier_is_pressed_again() {
+    let mut rig = rig_with(
+        Action::key_with_mods(KeyCode::EQUAL, SHIFT),
+        Action::key(KeyCode::EQUAL),
+    );
+    let _ = rig.press(LSHIFT, 0);
+    let _ = rig.press(Q, 500);
+    // Shift stays down throughout, yet the second key is a new key-down.
+    let out = rig.press(W, 510);
+    assert_eq!(
+        out.reports.as_slice(),
+        [kb(SHIFT, &[]), kb(SHIFT, &[KeyCode::EQUAL])]
+    );
+}
+
+#[test]
+fn retrigger_inside_a_hold_tap_replay_keeps_both_key_downs() {
+    let mut rig = rig_with(
+        Action::key_with_mods(KeyCode::EQUAL, SHIFT),
+        Action::key(KeyCode::EQUAL),
+    );
+    let _ = rig.press(F, 1000);
+    let _ = rig.press(Q, 1010);
+    let _ = rig.press(W, 1020);
+    // Rolling off F first makes it a tap; the replay types `+` then `=`.
+    let out = rig.release(F, 1030);
+    assert_eq!(
+        out.reports.as_slice(),
+        [
+            kb(NONE, &[KeyCode::F]),
+            kb(SHIFT, &[KeyCode::F, KeyCode::EQUAL]),
+            kb(SHIFT, &[KeyCode::F]),
+            kb(NONE, &[KeyCode::F, KeyCode::EQUAL]),
+            kb(NONE, &[KeyCode::EQUAL]),
+        ]
+    );
+}
+
+#[test]
+fn modifier_only_chords_never_retrigger() {
+    let mut rig = rig_with(
+        Action::key_with_mods(KeyCode::NONE, Modifiers::LCTRL),
+        Action::key_with_mods(KeyCode::NONE, SHIFT),
+    );
+    let _ = rig.press(Q, 0);
+    let out = rig.press(W, 10);
+    assert_eq!(out.reports.as_slice(), [kb(Modifiers::LCTRL | SHIFT, &[])]);
+}
+
 #[test]
 fn consumer_key_sets_the_consumer_usage() {
     let mut rig = Rig::corne();
@@ -365,6 +466,85 @@ fn consumer_key_sets_the_consumer_usage() {
 
     let out = rig.release(NAV_PLAY_PAUSE, 150);
     assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+}
+
+/// A consumer report with `mods` held in the keyboard report.
+fn consumer(mods: Modifiers, keys: &[KeyCode], usage: u16) -> HidReport {
+    HidReport {
+        consumer_usage: usage,
+        ..kb(mods, keys)
+    }
+}
+
+const VOL_UP: u16 = 0x00E9;
+
+#[test]
+fn consumer_key_sends_its_own_modifiers() {
+    let mut rig = Rig::corne();
+    let shift_alt = SHIFT | Modifiers::LALT;
+    rig.set_key(0, Q, Action::key_with_mods(KeyCode::C_VOL_UP, shift_alt));
+
+    let out = rig.press(Q, 0);
+    assert_eq!(out.reports.as_slice(), [consumer(shift_alt, &[], VOL_UP)]);
+    let out = rig.release(Q, 50);
+    assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+}
+
+#[test]
+fn consumer_and_keyboard_chords_follow_the_most_recent_key() {
+    let mut rig = Rig::corne();
+    let shift_alt = SHIFT | Modifiers::LALT;
+    rig.set_key(0, Q, Action::key_with_mods(KeyCode::C_VOL_UP, shift_alt));
+    rig.set_key(0, W, Action::key_with_mods(KeyCode::W, Modifiers::LCTRL));
+
+    let _ = rig.press(Q, 0);
+    let out = rig.press(W, 10);
+    assert_eq!(
+        out.reports.as_slice(),
+        [consumer(Modifiers::LCTRL, &[KeyCode::W], VOL_UP)]
+    );
+    let out = rig.release(W, 20);
+    assert_eq!(out.reports.as_slice(), [consumer(shift_alt, &[], VOL_UP)]);
+    let _ = rig.release(Q, 30);
+
+    let _ = rig.press(W, 100);
+    let out = rig.press(Q, 110);
+    assert_eq!(
+        out.reports.as_slice(),
+        [consumer(shift_alt, &[KeyCode::W], VOL_UP)]
+    );
+}
+
+#[test]
+fn consumer_chord_adds_to_held_modifiers() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, Q, Action::key_with_mods(KeyCode::C_VOL_UP, SHIFT));
+    rig.set_key(0, W, Action::key_with_mods(KeyCode::NONE, Modifiers::LCTRL));
+
+    let _ = rig.press(W, 0);
+    let out = rig.press(Q, 10);
+    assert_eq!(
+        out.reports.as_slice(),
+        [consumer(Modifiers::LCTRL | SHIFT, &[], VOL_UP)]
+    );
+    let out = rig.release(Q, 20);
+    assert_eq!(out.reports.as_slice(), [kb(Modifiers::LCTRL, &[])]);
+}
+
+#[test]
+fn consumer_usage_with_another_chord_is_pressed_again() {
+    let mut rig = rig_with(
+        Action::key(KeyCode::C_VOL_UP),
+        Action::key_with_mods(KeyCode::C_VOL_UP, SHIFT),
+    );
+    let _ = rig.press(Q, 0);
+    let out = rig.press(W, 10);
+    assert_eq!(
+        out.reports.as_slice(),
+        [HidReport::EMPTY, consumer(SHIFT, &[], VOL_UP)]
+    );
+    let out = rig.release(Q, 20);
+    assert!(out.reports.is_empty());
 }
 
 #[test]
