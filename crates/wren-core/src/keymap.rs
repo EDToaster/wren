@@ -891,8 +891,6 @@ impl KeymapEngine {
         let mut modifiers = Modifiers::NONE;
         // Bit `u` set: some held key has Keyboard page usage `u`.
         let mut wanted = [0u8; 32];
-        // Held usages the host does not have yet, with their press order.
-        let mut unplaced: Vec<(u32, u8), SLOT_COUNT> = Vec::new();
         // Chord of the most recently pressed keyboard or consumer key.
         let mut chord: Option<(u32, Modifiers)> = None;
         let mut consumer: Option<(u32, u16)> = None;
@@ -916,10 +914,6 @@ impl KeymapEngine {
                     chord = Some((order, mods));
                 }
                 wanted[usize::from(usage / 8)] |= 1 << (usage % 8);
-                if !previous.contains(usage) {
-                    // Cannot fail: one entry per held slot at most.
-                    let _ = unplaced.push((order, usage));
-                }
             } else {
                 // `KeyCode::NONE` with modifiers is a pure modifier chord.
                 modifiers |= mods;
@@ -953,11 +947,21 @@ impl KeymapEngine {
         }
         // New keys, oldest first, take a free slot, else go to overflow. A
         // usage the overflow bitmap cannot carry waits for a free slot.
-        unplaced.sort_unstable();
-        for (_, usage) in unplaced {
-            if report.contains(usage) {
-                continue;
-            }
+        // There is rarely more than one, so look for them one at a time.
+        let mut placed: Option<u32> = None;
+        while let Some((order, usage)) = self
+            .held
+            .iter()
+            .filter_map(|held| match *held {
+                Held::Key { code, order, .. } if !code.is_modifier() => {
+                    Some((order, code.hid_usage()?))
+                }
+                _ => None,
+            })
+            .filter(|(order, usage)| newer(*order, placed) && !report.contains(*usage))
+            .min()
+        {
+            placed = Some(order);
             if len < BOOT_REPORT_KEYS {
                 report.keys[len] = usage;
                 len += 1;
