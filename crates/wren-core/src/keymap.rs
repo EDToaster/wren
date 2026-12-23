@@ -28,9 +28,14 @@
 //! - A modifier key, and the modifiers of a hold-tap's hold side, are held
 //!   for as long as that key is.
 //! - The modifier chord of a non-modifier key, such as the shift of
-//!   `LS(N9)`, is only sent while that key is the most recently pressed
-//!   non-modifier key still held. Releasing it, or pressing another key,
-//!   drops the chord.
+//!   `LS(N9)` or of a shifted consumer key, is only sent while that key is
+//!   the most recently pressed keyboard or consumer key still held.
+//!   Releasing it, or pressing another key, drops the chord.
+//! - Pressing a key whose usage is already down for the most recent key
+//!   with that code but under a different chord, such as `=` while `+` is
+//!   held, first sends a report without the usage, so the host sees a new
+//!   key-down with the new modifiers. With the same chord the usage simply
+//!   stays down until both keys are up.
 //!
 //! # Layers
 //!
@@ -66,23 +71,34 @@
 //! rule does not apply, so one-handed shortcuts remain possible: hold the
 //! key past `tapping_term_ms` and then press the other key, or with
 //! `hold_trigger_on_release` keep both keys down past `tapping_term_ms`.
+//! A combo is on the hand of its trigger keys; one with trigger keys on
+//! both hands counts as the other hand for either side.
 //!
 //! While a hold-tap is undecided, the release of a key that was already
-//! down before it passes straight through, unless that key holds a modifier:
-//! then the release keeps its place in the queue so the modifier still
-//! applies to the keys typed before it.
+//! down before it passes straight through, unless that key holds a modifier
+//! or a layer: then the release keeps its place in the queue so the
+//! modifier or layer still applies to the keys typed before it.
+//!
+//! If a key pressed before the tapping term ends is still held back by the
+//! combo stage, the tapping term waits for it, at most until the combo
+//! times out, so the hold-tap sees the press as if there were no combo.
 //!
 //! # Combos
 //!
 //! See [`ComboDef`](wren_protocol::ComboDef). A press of a key that belongs
-//! to an enabled combo for the highest active layer is held back for up to
+//! to an enabled combo for the highest active layer, as the keys are
+//! physically held (a layer whose release waits behind a hold-tap no longer
+//! counts), is held back for up to
 //! `timeout_ms`. If every key of the combo is pressed in that window, the
 //! combo's action is pressed in their place; it is released when the first
 //! of its keys is released. Otherwise the held-back presses pass through in
-//! their original order: on timeout, on the release of one of them, on the
-//! release of a key that holds a modifier or a layer (so that they still
-//! take effect under it), or as soon as a key that fits no candidate combo
-//! is pressed.
+//! their original order: on timeout, on the release of one of them, on a
+//! release that could change what they do (so that they still take effect
+//! before it), or as soon as a key that fits no candidate combo is pressed.
+//! Such a release is that of a modifier or a layer, held by a key or a
+//! combo, or of a key whose press has not been applied yet, such as an
+//! undecided hold-tap. A combo fires with its action as it was when all of
+//! its keys were pressed, even if its slot is edited before it is applied.
 
 mod combo;
 mod report;
@@ -134,6 +150,25 @@ struct KeyEvent {
     pressed: bool,
     /// When the key physically changed state.
     time_ms: u64,
+    /// Bit `i` set: physical key `i` caused this event. A combo stands for
+    /// all of its trigger keys, which decides what hand it is on.
+    keys: u64,
+    /// The action of a combo press, fixed when the combo fired so that a
+    /// config change cannot alter a combo that was already matched.
+    action: Option<Action>,
+}
+
+impl KeyEvent {
+    /// The press or release of physical key `position`.
+    const fn physical(position: u8, pressed: bool, time_ms: u64) -> Self {
+        Self {
+            position,
+            pressed,
+            time_ms,
+            keys: 1 << position,
+            action: None,
+        }
+    }
 }
 
 /// What a held position is currently doing, and so what its release undoes.
@@ -169,8 +204,9 @@ struct Undecided {
     hold: HoldBinding,
     tap_code: KeyCode,
     tap_mods: Modifiers,
-    /// Position tested against `hold_trigger_mask`; see the module docs.
-    first_other: Option<u8>,
+    /// Physical keys of the event tested against `hold_trigger_mask`; see
+    /// the module docs.
+    first_other: Option<u64>,
 }
 
 impl Undecided {
@@ -186,7 +222,7 @@ impl Undecided {
         let positional = profile.hold_trigger_mask != 0;
 
         if self.first_other.is_none() && profile.hold_trigger_on_release != event.pressed {
-            self.first_other = Some(event.position);
+            self.first_other = Some(event.keys);
         }
 
         let interrupts = match profile.flavor {
@@ -221,11 +257,9 @@ impl Undecided {
     fn positional(&self, decision: Decision) -> Decision {
         let mask = self.profile.hold_trigger_mask;
         match self.first_other {
-            Some(position)
-                if mask != 0 && (u32::from(position) >= u64::BITS || mask >> position & 1 == 0) =>
-            {
-                Decision::Tap
-            }
+            // A combo with a trigger key on each hand is on the other hand
+            // for either side.
+            Some(keys) if mask != 0 && keys & mask == 0 => Decision::Tap,
             _ => decision,
         }
     }
@@ -336,7 +370,7 @@ impl KeymapEngine {
     /// When [`KeymapEngine::tick`] must be called next, or `None` if the
     /// engine is not waiting on a timer.
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        let hold_tap = self.undecided.as_ref().map(Undecided::deadline_ms);
+        let hold_tap = self.hold_tap_deadline_ms();
         match (hold_tap, self.combos.deadline_ms()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -397,15 +431,25 @@ impl KeymapEngine {
         self.down >> key_index & 1 == 1
     }
 
+    /// When the undecided hold-tap's tapping term ends, unless the combo
+    /// stage still holds back a press made before that: the hold-tap must
+    /// see the press first, so its timeout waits until the combo stage lets
+    /// go, at the latest at the combo timeout.
+    fn hold_tap_deadline_ms(&self) -> Option<u64> {
+        let deadline = self.undecided.as_ref()?.deadline_ms();
+        let waits = self.combos.deadline_ms().is_some()
+            && self
+                .combos
+                .first_pending_ms()
+                .is_some_and(|pressed| pressed < deadline);
+        (!waits).then_some(deadline)
+    }
+
     /// Processes timers due at `now_ms` in deadline order.
     fn run_timers(&mut self, now_ms: u64, config: &DynamicConfig, out: &mut EngineOutputs) {
         for _ in 0..TIMER_STEP_LIMIT {
             let due = |deadline: &u64| *deadline <= now_ms;
-            let hold_tap = self
-                .undecided
-                .as_ref()
-                .map(Undecided::deadline_ms)
-                .filter(due);
+            let hold_tap = self.hold_tap_deadline_ms().filter(due);
             let combo = self.combos.deadline_ms().filter(due);
             match (hold_tap, combo) {
                 (None, None) => return,
@@ -456,16 +500,26 @@ impl KeymapEngine {
                 return;
             };
 
-            if event.time_ms >= deadline_ms {
+            // Release of a key that was down before the hold-tap.
+            let earlier_key_up = !event.pressed
+                && event.position != hold_tap_position
+                && !self.pressed_after_hold_tap(event.position);
+            // While the tapping term waits for a press still in the combo
+            // stage, a release that changes nothing passes through without
+            // ending the term before that press is seen.
+            let passes_waiting_term = earlier_key_up
+                && !self.shapes_later_keys(event.position)
+                && self.hold_tap_deadline_ms().is_none();
+
+            if event.time_ms >= deadline_ms && !passes_waiting_term {
                 // The tapping term ran out before this event happened.
                 self.resolve(timeout, out);
             } else if event.position == hold_tap_position {
                 // Its own release. The release stays queued behind the keys
                 // typed before it.
                 self.resolve(Decision::Tap, out);
-            } else if !event.pressed && !self.pressed_after_hold_tap(event.position) {
-                // Release of a key that was down before the hold-tap.
-                if self.holds_modifier(event.position) {
+            } else if earlier_key_up {
+                if self.shapes_later_keys(event.position) {
                     self.observed += 1;
                 } else {
                     self.captured.remove(self.observed);
@@ -549,12 +603,16 @@ impl KeymapEngine {
             position,
             pressed,
             time_ms,
+            ..
         } = event;
         if !pressed {
             self.release(position, out);
             return;
         }
-        match self.resolve_action(position, config) {
+        let action = event
+            .action
+            .unwrap_or_else(|| self.resolve_action(position, config));
+        match action {
             Action::NoOp | Action::Transparent => {}
             Action::Key { code, mods } => self.press_key(position, code, mods, time_ms, out),
             Action::MomentaryLayer(layer) => self.press_layer(position, layer),
@@ -599,12 +657,9 @@ impl KeymapEngine {
 
     /// The action a press of `position` performs right now.
     fn resolve_action(&self, position: u8, config: &DynamicConfig) -> Action {
-        if position >= COMBO_POSITION_BASE {
-            let id = usize::from(position - COMBO_POSITION_BASE);
-            return config
-                .combos
-                .get(id)
-                .map_or(Action::NoOp, |combo| combo.action);
+        if usize::from(position) >= MAX_KEYS {
+            // Combo presses carry their own action.
+            return Action::NoOp;
         }
         (0..MAX_LAYERS)
             .rev()
@@ -688,6 +743,12 @@ impl KeymapEngine {
             self.last_tap_ms = Some(time_ms);
             self.last_tap_position = None;
         }
+        if let Some(up) = self.retrigger_report(code, mods) {
+            // The host already has this usage down under another chord; let
+            // it go up first so the new press is seen as a new key-down.
+            self.report = up;
+            out.push_report(up);
+        }
         self.press_order = self.press_order.wrapping_add(1);
         if let Some(slot) = self.held.get_mut(usize::from(position)) {
             *slot = Held::Key {
@@ -697,6 +758,42 @@ impl KeymapEngine {
             };
         }
         self.emit_report(out);
+    }
+
+    /// If pressing `code` with chord `mods` must first release the same
+    /// usage, because the host has it down for the latest held key with that
+    /// code and that key has a different chord, the current report without
+    /// that usage.
+    fn retrigger_report(&self, code: KeyCode, mods: Modifiers) -> Option<HidReport> {
+        let latest_chord = self
+            .held
+            .iter()
+            .filter_map(|held| match *held {
+                Held::Key {
+                    code: held_code,
+                    mods,
+                    order,
+                } if held_code == code => Some((order, mods)),
+                _ => None,
+            })
+            .max_by_key(|(order, _)| *order)?
+            .1;
+        if latest_chord == mods {
+            return None;
+        }
+        let mut up = self.report;
+        if let Some(usage) = code.consumer_usage() {
+            if up.consumer_usage != usage {
+                return None;
+            }
+            up.consumer_usage = 0;
+        } else {
+            let usage = code.hid_usage().filter(|_| !code.is_modifier())?;
+            let at = up.keys.iter().position(|key| *key == usage)?;
+            up.keys.copy_within(at + 1.., at);
+            up.keys[BOOT_REPORT_KEYS - 1] = 0;
+        }
+        Some(up)
     }
 
     fn press_layer(&mut self, position: u8, layer: u8) {
@@ -729,6 +826,25 @@ impl KeymapEngine {
         }
     }
 
+    /// Active layers as the keys are physically held: like `layer_mask`, but
+    /// without layers whose release is still queued behind an undecided
+    /// hold-tap. Presses still queued are not known to be layers yet.
+    fn physical_layer_mask(&self) -> u8 {
+        self.held
+            .iter()
+            .enumerate()
+            .fold(1 | self.toggled_layers, |mask, (position, held)| {
+                let released = self
+                    .captured
+                    .iter()
+                    .any(|event| !event.pressed && usize::from(event.position) == position);
+                match held {
+                    Held::Layer(layer) if !released => mask | 1 << layer,
+                    _ => mask,
+                }
+            })
+    }
+
     fn update_layers(&mut self) {
         self.layer_mask = self
             .held
@@ -753,7 +869,7 @@ impl KeymapEngine {
         let mut modifiers = Modifiers::NONE;
         // Usages of the oldest held keys, sorted by press order.
         let mut keys: Vec<(u32, u8), BOOT_REPORT_KEYS> = Vec::new();
-        // Chord of the most recently pressed non-modifier key.
+        // Chord of the most recently pressed keyboard or consumer key.
         let mut chord: Option<(u32, Modifiers)> = None;
         let mut consumer: Option<(u32, u16)> = None;
         let newer = |order: u32, than: Option<u32>| than.is_none_or(|than| order > than);
@@ -765,6 +881,9 @@ impl KeymapEngine {
             if let Some(mask) = code.modifier_mask() {
                 modifiers |= mask | mods;
             } else if let Some(usage) = code.consumer_usage() {
+                if newer(order, chord.map(|(order, _)| order)) {
+                    chord = Some((order, mods));
+                }
                 if newer(order, consumer.map(|(order, _)| order)) {
                     consumer = Some((order, usage));
                 }

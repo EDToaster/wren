@@ -8,7 +8,7 @@
 //! passing the presses on, as soon as the outcome is certain.
 
 use heapless::Vec;
-use wren_protocol::{ComboDef, MAX_COMBO_KEYS, MAX_COMBOS};
+use wren_protocol::{Action, ComboDef, MAX_COMBO_KEYS, MAX_COMBOS};
 
 use super::{COMBO_POSITION_BASE, EngineOutputs, KeyEvent, KeymapEngine};
 use crate::config::DynamicConfig;
@@ -36,12 +36,17 @@ struct PendingKey {
 
 impl PendingKey {
     const fn press(self) -> KeyEvent {
-        KeyEvent {
-            position: self.position,
-            pressed: true,
-            time_ms: self.time_ms,
-        }
+        KeyEvent::physical(self.position, true, self.time_ms)
     }
+}
+
+/// A combo whose keys are all pending, as it was defined at that moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Matched {
+    id: u8,
+    /// Number of trigger keys, the first pending keys.
+    len: usize,
+    action: Action,
 }
 
 /// A combo that fired and still has at least one trigger key down.
@@ -50,11 +55,25 @@ struct ActiveCombo {
     id: u8,
     /// Trigger keys as they were when the combo fired.
     keys: [u8; MAX_COMBO_KEYS],
+    /// The same trigger keys as a bit set of positions.
+    key_mask: u64,
     /// Bit `i` set: `keys[i]` is still physically down.
     held: u8,
     /// `true` until the combo's action is released, which happens when the
     /// first trigger key is released.
     pressed: bool,
+}
+
+impl ActiveCombo {
+    /// Index in `keys` of `position` if it is a trigger key still down.
+    fn trigger_index(&self, position: u8) -> Option<usize> {
+        let key = self.keys.iter().position(|key| *key == position)?;
+        (self.held >> key & 1 == 1).then_some(key)
+    }
+
+    fn is_held(&self, position: u8) -> bool {
+        self.trigger_index(position).is_some()
+    }
 }
 
 /// State of the combo stage.
@@ -66,8 +85,9 @@ pub(super) struct ComboState {
     /// timed out.
     candidates: u16,
     /// A combo whose keys are all pending, kept while a longer candidate
-    /// could still complete.
-    fully_pressed: Option<u8>,
+    /// could still complete. It is a copy, so editing the combo's slot in
+    /// the meantime cannot change what fires.
+    fully_pressed: Option<Matched>,
     /// When the earliest candidate times out.
     deadline_ms: Option<u64>,
     active: Vec<ActiveCombo, MAX_ACTIVE_COMBOS>,
@@ -86,6 +106,11 @@ impl ComboState {
 
     pub(super) const fn deadline_ms(&self) -> Option<u64> {
         self.deadline_ms
+    }
+
+    /// Press time of the oldest key held back.
+    pub(super) fn first_pending_ms(&self) -> Option<u64> {
+        self.pending.first().map(|key| key.time_ms)
     }
 
     pub(super) fn is_idle(&self) -> bool {
@@ -130,9 +155,20 @@ impl KeymapEngine {
         config: &DynamicConfig,
         out: &mut EngineOutputs,
     ) {
-        if !self.combos.pending.is_empty() && self.shapes_later_keys(position) {
-            // The pending keys were pressed under this modifier or layer, so
-            // they must take effect before it goes away.
+        // What the release undoes: the key itself, or the action of the combo
+        // it triggered unless that was already released.
+        let undoes = match self
+            .combos
+            .active
+            .iter()
+            .find(|combo| combo.is_held(position))
+        {
+            Some(combo) => combo.pressed.then_some(COMBO_POSITION_BASE + combo.id),
+            None => Some(position),
+        };
+        if !self.combos.pending.is_empty() && undoes.is_some_and(|p| self.release_keeps_order(p)) {
+            // The pending keys were pressed while this was still down, so
+            // they must take effect before its release does.
             let leftovers = self.combo_resolve(config, out);
             for key in leftovers {
                 self.feed(key.press(), config, out);
@@ -152,17 +188,12 @@ impl KeymapEngine {
 
         let active = &mut self.combos.active;
         let trigger = active.iter_mut().enumerate().find_map(|(slot, combo)| {
-            let key = combo.keys.iter().position(|key| *key == position)?;
-            (combo.held >> key & 1 == 1).then_some((slot, key, combo))
+            let key = combo.trigger_index(position)?;
+            Some((slot, key, combo))
         });
         let Some((slot, key, combo)) = trigger else {
             // An ordinary key.
-            let event = KeyEvent {
-                position,
-                pressed: false,
-                time_ms,
-            };
-            self.feed(event, config, out);
+            self.feed(KeyEvent::physical(position, false, time_ms), config, out);
             return;
         };
 
@@ -173,6 +204,8 @@ impl KeymapEngine {
             position: COMBO_POSITION_BASE + combo.id,
             pressed: false,
             time_ms,
+            keys: combo.key_mask,
+            action: None,
         });
         if combo.held == 0 {
             active.swap_remove(slot);
@@ -199,7 +232,10 @@ impl KeymapEngine {
         self.combos.candidates = alive;
         // Nothing left to wait for once no candidate remains, or the only
         // one remaining is already fully pressed.
-        let complete = self.combos.fully_pressed.map_or(0, |id| 1 << id);
+        let complete = self
+            .combos
+            .fully_pressed
+            .map_or(0, |matched| 1 << matched.id);
         if alive & !complete == 0 {
             let leftovers = self.combo_resolve(config, out);
             self.combo_replay(leftovers, config, out);
@@ -247,10 +283,14 @@ impl KeymapEngine {
             let pending = self.combos.pending.len();
             let complete = candidates(narrowed, config)
                 .find(|(_, combo)| combo.keys.len() == pending)
-                .map(|(id, _)| id);
-            if let Some(id) = complete {
-                self.combos.fully_pressed = Some(id);
-                if narrowed == 1 << id {
+                .map(|(id, combo)| Matched {
+                    id,
+                    len: pending,
+                    action: combo.action,
+                });
+            if let Some(matched) = complete {
+                self.combos.fully_pressed = Some(matched);
+                if narrowed == 1 << matched.id {
                     // No longer combo can still complete: fire right away.
                     // Keys are only left over if the combo could not fire;
                     // they then pass through as themselves.
@@ -269,7 +309,9 @@ impl KeymapEngine {
     /// time. 0 means `key` cannot join.
     fn combo_candidates_with(&self, key: PendingKey, config: &DynamicConfig) -> u16 {
         let pending = &self.combos.pending;
-        let layer_bit = 1u8 << self.highest_active_layer();
+        // Bit 0 is always set, so `leading_zeros` is at most 7.
+        let layers = self.physical_layer_mask();
+        let layer_bit = 1u8 << (u8::BITS - 1 - layers.leading_zeros());
         let first = pending.first().copied().unwrap_or(key);
         let set = if pending.is_empty() {
             u16::MAX
@@ -307,11 +349,10 @@ impl KeymapEngine {
         self.combos.deadline_ms = None;
 
         let consumed = fully_pressed
-            .and_then(|id| Some((id, config.combos.get(usize::from(id))?.keys.len())))
-            .filter(|(_, len)| *len <= pending.len())
-            .and_then(|(id, len)| {
-                self.combo_fire(id, &pending[..len], config, out)
-                    .then_some(len)
+            .filter(|matched| matched.len <= pending.len())
+            .and_then(|matched| {
+                self.combo_fire(matched, &pending[..matched.len], config, out)
+                    .then_some(matched.len)
             });
 
         let consumed = consumed.unwrap_or_else(|| {
@@ -323,11 +364,12 @@ impl KeymapEngine {
         pending.iter().skip(consumed).copied().collect()
     }
 
-    /// Presses the action of combo `id`, triggered by `keys`. Returns
-    /// `false`, without doing anything, if no more combos can be held.
+    /// Presses the action of the `matched` combo, triggered by `keys`.
+    /// Returns `false`, without doing anything, if no more combos can be
+    /// held.
     fn combo_fire(
         &mut self,
-        id: u8,
+        matched: Matched,
         keys: &[PendingKey],
         config: &DynamicConfig,
         out: &mut EngineOutputs,
@@ -336,12 +378,16 @@ impl KeymapEngine {
             return false;
         };
         let mut positions = [0; MAX_COMBO_KEYS];
+        let mut key_mask = 0;
         for (slot, key) in positions.iter_mut().zip(keys) {
             *slot = key.position;
+            key_mask |= 1 << key.position;
         }
+        let id = matched.id;
         let combo = ActiveCombo {
             id,
             keys: positions,
+            key_mask,
             held: (1u8 << keys.len()) - 1,
             pressed: true,
         };
@@ -352,9 +398,26 @@ impl KeymapEngine {
             position: COMBO_POSITION_BASE + id,
             pressed: true,
             time_ms: first.time_ms,
+            keys: key_mask,
+            action: Some(matched.action),
         };
         self.feed(press, config, out);
         true
+    }
+
+    /// `true` if releasing `position` can change what a press before it
+    /// does, so the release must not overtake pending presses: it holds a
+    /// modifier or a layer, or its own meaning is not settled yet because
+    /// it is an undecided hold-tap or still waits behind one.
+    fn release_keeps_order(&self, position: u8) -> bool {
+        self.shapes_later_keys(position)
+            || self
+                .undecided
+                .is_some_and(|hold_tap| hold_tap.position == position)
+            || self
+                .captured
+                .iter()
+                .any(|event| event.pressed && event.position == position)
     }
 
     /// Recomputes when the earliest candidate times out.
