@@ -22,8 +22,17 @@ pub const MAX_SYSTEM_EVENTS: usize = 8;
 /// Keys a boot keyboard report can carry besides the modifiers.
 pub const BOOT_REPORT_KEYS: usize = 6;
 
+/// Bytes in the overflow key bitmap ([`HidReport::overflow`]).
+pub const OVERFLOW_REPORT_BYTES: usize = 13;
+
 /// A snapshot of everything the keyboard is currently sending to the host:
-/// the 8-byte boot keyboard report plus the active Consumer page usage.
+/// the 8-byte boot keyboard report, the bitmap of keys that did not fit in
+/// it, and the active Consumer page usage.
+///
+/// The first six held keys travel in the keyboard report. Only the seventh
+/// and later keys use the overflow report, so ordinary typing sends nothing
+/// extra and a host that knows only the keyboard report still gets six keys.
+/// A key stays in the report it was first placed in until it is released.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct HidReport {
@@ -33,8 +42,12 @@ pub struct HidReport {
     /// Reserved byte of the boot keyboard report; always 0.
     pub reserved: u8,
     /// Keyboard page usage IDs of the held keys in press order, padded with
-    /// 0. If more than six keys are held the oldest six are reported.
+    /// 0. Keys that arrive while all six slots are taken go to `overflow`.
     pub keys: [u8; BOOT_REPORT_KEYS],
+    /// Held keys beyond the six in `keys`: bit `u % 8` of byte `u / 8` is
+    /// Keyboard page usage `u`, for usages below
+    /// [`HidReport::OVERFLOW_USAGES`]. Never repeats a usage in `keys`.
+    pub overflow: [u8; OVERFLOW_REPORT_BYTES],
     /// Consumer page usage ID of the most recently pressed consumer key that
     /// is still held, or 0.
     pub consumer_usage: u16,
@@ -47,11 +60,19 @@ impl HidReport {
     /// Size of [`HidReport::consumer_bytes`].
     pub const CONSUMER_REPORT_LEN: usize = 2;
 
+    /// Size of [`HidReport::overflow_bytes`].
+    pub const OVERFLOW_REPORT_LEN: usize = OVERFLOW_REPORT_BYTES;
+
+    /// Keyboard page usages the overflow bitmap covers: `0x00..=0x67`. A key
+    /// with a higher usage can only be reported in one of the six slots.
+    pub const OVERFLOW_USAGES: u8 = (OVERFLOW_REPORT_BYTES * 8) as u8;
+
     /// The report with nothing pressed.
     pub const EMPTY: Self = Self {
         modifiers: 0,
         reserved: 0,
         keys: [0; BOOT_REPORT_KEYS],
+        overflow: [0; OVERFLOW_REPORT_BYTES],
         consumer_usage: 0,
     };
 
@@ -75,8 +96,44 @@ impl HidReport {
         self.consumer_usage.to_le_bytes()
     }
 
-    /// `true` if the keyboard part (modifiers and keys) differs from
-    /// `previous`, so a keyboard report must be sent.
+    /// The overflow report: the key bitmap, lowest usage in the lowest bit of
+    /// the first byte.
+    pub const fn overflow_bytes(&self) -> [u8; Self::OVERFLOW_REPORT_LEN] {
+        self.overflow
+    }
+
+    /// `true` if `usage` is down in either the keyboard or the overflow
+    /// report. Usage 0 is never down.
+    pub fn contains(&self, usage: u8) -> bool {
+        usage != 0 && (self.keys.contains(&usage) || self.overflow_contains(usage))
+    }
+
+    /// `true` if `usage` is down in the overflow report.
+    pub const fn overflow_contains(&self, usage: u8) -> bool {
+        usage < Self::OVERFLOW_USAGES
+            && self.overflow[(usage / 8) as usize] & (1 << (usage % 8)) != 0
+    }
+
+    /// `true` if the overflow keys differ from `previous`, so an overflow
+    /// report must be sent.
+    pub fn overflow_changed(&self, previous: &Self) -> bool {
+        self.overflow != previous.overflow
+    }
+
+    /// Which of the two key reports to send first when both changed.
+    ///
+    /// Modifiers live in the keyboard report, so it goes first when an
+    /// overflow key goes down and last when one goes up: a key's own
+    /// modifiers are then down for as long as the key is.
+    pub fn overflow_goes_first(&self, previous: &Self) -> bool {
+        self.overflow
+            .iter()
+            .zip(&previous.overflow)
+            .any(|(now, before)| before & !now != 0)
+    }
+
+    /// `true` if the keyboard part (modifiers and the six key slots) differs
+    /// from `previous`, so a keyboard report must be sent.
     pub fn keyboard_changed(&self, previous: &Self) -> bool {
         self.modifiers != previous.modifiers || self.keys != previous.keys
     }
@@ -161,5 +218,41 @@ impl EngineOutputs {
         // A full queue drops the event; eight system keys in one step do not
         // happen in practice.
         let _ = self.system_events.push(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_overflow(usages: &[u8]) -> HidReport {
+        let mut report = HidReport::EMPTY;
+        for usage in usages {
+            report.overflow[usize::from(usage / 8)] |= 1 << (usage % 8);
+        }
+        report
+    }
+
+    #[test]
+    fn overflow_bitmap_layout_and_lookup() {
+        let report = with_overflow(&[0x04, 0x67]);
+        assert_eq!(report.overflow_bytes()[0], 0x10);
+        assert_eq!(report.overflow_bytes()[12], 0x80);
+        assert!(report.contains(0x04) && report.contains(0x67));
+        assert!(!report.contains(0x05));
+        assert!(!report.contains(0) && !report.contains(0x68) && !report.contains(0xFF));
+        assert!(!report.is_empty());
+        assert!(report.overflow_changed(&HidReport::EMPTY));
+        assert!(!report.keyboard_changed(&HidReport::EMPTY));
+    }
+
+    #[test]
+    fn overflow_is_sent_first_only_when_it_loses_a_key() {
+        let one = with_overflow(&[0x04]);
+        let two = with_overflow(&[0x04, 0x05]);
+        assert!(!two.overflow_goes_first(&one));
+        assert!(one.overflow_goes_first(&two));
+        assert!(with_overflow(&[0x05]).overflow_goes_first(&one));
+        assert!(!one.overflow_goes_first(&one));
     }
 }
