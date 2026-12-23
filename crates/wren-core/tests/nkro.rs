@@ -72,6 +72,33 @@ fn above_bitmap_range_waits_for_a_slot() {
 }
 
 #[test]
+fn queued_high_usages_wait_in_press_order_without_moving_overflow() {
+    let mut c = layout(42);
+    // The first two extra keys share a usage, so its first release must
+    // neither clear the bitmap nor let that usage claim a free slot.
+    for (p, usage) in [(6, 0x67), (7, 0x67), (8, 0x68), (9, 0x69), (10, 0x6a)] {
+        c.set_key(0, p, Action::key(K::keyboard(usage))).unwrap();
+    }
+    let mut e = KeymapEngine::new();
+    let full = press(&mut e, &c, 8);
+    assert!(full.overflow_contains(0x67));
+    for p in [10, 8, 9] {
+        assert!(e.handle_key_event(p, true, 10, &c).reports.is_empty());
+    }
+    for p in [6, 8] {
+        assert!(e.handle_key_event(p, false, 11, &c).reports.is_empty());
+    }
+    for (p, expected) in [(0, [5, 6, 7, 8, 9, 0x6a]), (2, [5, 7, 8, 9, 0x6a, 0x69])] {
+        let out = e.handle_key_event(p, false, 12, &c);
+        let report = out.last_report().unwrap();
+        assert_eq!(report.keys, expected);
+        assert_eq!(report.overflow, full.overflow);
+    }
+    let _ = e.handle_key_event(7, false, 13, &c);
+    assert_eq!(e.current_report().overflow, HidReport::EMPTY.overflow);
+}
+
+#[test]
 fn overflow_usage_retriggers_with_new_chord() {
     let mut c = layout(42);
     c.set_key(0, 6, Action::key(K::EQUAL)).unwrap();
