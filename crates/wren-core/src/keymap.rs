@@ -71,11 +71,13 @@
 //! rule does not apply, so one-handed shortcuts remain possible: hold the
 //! key past `tapping_term_ms` and then press the other key, or with
 //! `hold_trigger_on_release` keep both keys down past `tapping_term_ms`.
+//! A combo is on the hand of its trigger keys; one with trigger keys on
+//! both hands counts as the other hand for either side.
 //!
 //! While a hold-tap is undecided, the release of a key that was already
-//! down before it passes straight through, unless that key holds a modifier:
-//! then the release keeps its place in the queue so the modifier still
-//! applies to the keys typed before it.
+//! down before it passes straight through, unless that key holds a modifier
+//! or a layer: then the release keeps its place in the queue so the
+//! modifier or layer still applies to the keys typed before it.
 //!
 //! # Combos
 //!
@@ -84,10 +86,13 @@
 //! `timeout_ms`. If every key of the combo is pressed in that window, the
 //! combo's action is pressed in their place; it is released when the first
 //! of its keys is released. Otherwise the held-back presses pass through in
-//! their original order: on timeout, on the release of one of them, on the
-//! release of a key that holds a modifier or a layer (so that they still
-//! take effect under it), or as soon as a key that fits no candidate combo
-//! is pressed.
+//! their original order: on timeout, on the release of one of them, on a
+//! release that could change what they do (so that they still take effect
+//! before it), or as soon as a key that fits no candidate combo is pressed.
+//! Such a release is that of a modifier or a layer, held by a key or a
+//! combo, or of a key whose press has not been applied yet, such as an
+//! undecided hold-tap. A combo fires with its action as it was when all of
+//! its keys were pressed, even if its slot is edited before it is applied.
 
 mod combo;
 mod report;
@@ -139,6 +144,25 @@ struct KeyEvent {
     pressed: bool,
     /// When the key physically changed state.
     time_ms: u64,
+    /// Bit `i` set: physical key `i` caused this event. A combo stands for
+    /// all of its trigger keys, which decides what hand it is on.
+    keys: u64,
+    /// The action of a combo press, fixed when the combo fired so that a
+    /// config change cannot alter a combo that was already matched.
+    action: Option<Action>,
+}
+
+impl KeyEvent {
+    /// The press or release of physical key `position`.
+    const fn physical(position: u8, pressed: bool, time_ms: u64) -> Self {
+        Self {
+            position,
+            pressed,
+            time_ms,
+            keys: 1 << position,
+            action: None,
+        }
+    }
 }
 
 /// What a held position is currently doing, and so what its release undoes.
@@ -174,8 +198,9 @@ struct Undecided {
     hold: HoldBinding,
     tap_code: KeyCode,
     tap_mods: Modifiers,
-    /// Position tested against `hold_trigger_mask`; see the module docs.
-    first_other: Option<u8>,
+    /// Physical keys of the event tested against `hold_trigger_mask`; see
+    /// the module docs.
+    first_other: Option<u64>,
 }
 
 impl Undecided {
@@ -191,7 +216,7 @@ impl Undecided {
         let positional = profile.hold_trigger_mask != 0;
 
         if self.first_other.is_none() && profile.hold_trigger_on_release != event.pressed {
-            self.first_other = Some(event.position);
+            self.first_other = Some(event.keys);
         }
 
         let interrupts = match profile.flavor {
@@ -226,11 +251,9 @@ impl Undecided {
     fn positional(&self, decision: Decision) -> Decision {
         let mask = self.profile.hold_trigger_mask;
         match self.first_other {
-            Some(position)
-                if mask != 0 && (u32::from(position) >= u64::BITS || mask >> position & 1 == 0) =>
-            {
-                Decision::Tap
-            }
+            // A combo with a trigger key on each hand is on the other hand
+            // for either side.
+            Some(keys) if mask != 0 && keys & mask == 0 => Decision::Tap,
             _ => decision,
         }
     }
@@ -470,7 +493,7 @@ impl KeymapEngine {
                 self.resolve(Decision::Tap, out);
             } else if !event.pressed && !self.pressed_after_hold_tap(event.position) {
                 // Release of a key that was down before the hold-tap.
-                if self.holds_modifier(event.position) {
+                if self.shapes_later_keys(event.position) {
                     self.observed += 1;
                 } else {
                     self.captured.remove(self.observed);
@@ -554,12 +577,16 @@ impl KeymapEngine {
             position,
             pressed,
             time_ms,
+            ..
         } = event;
         if !pressed {
             self.release(position, out);
             return;
         }
-        match self.resolve_action(position, config) {
+        let action = event
+            .action
+            .unwrap_or_else(|| self.resolve_action(position, config));
+        match action {
             Action::NoOp | Action::Transparent => {}
             Action::Key { code, mods } => self.press_key(position, code, mods, time_ms, out),
             Action::MomentaryLayer(layer) => self.press_layer(position, layer),
@@ -604,12 +631,9 @@ impl KeymapEngine {
 
     /// The action a press of `position` performs right now.
     fn resolve_action(&self, position: u8, config: &DynamicConfig) -> Action {
-        if position >= COMBO_POSITION_BASE {
-            let id = usize::from(position - COMBO_POSITION_BASE);
-            return config
-                .combos
-                .get(id)
-                .map_or(Action::NoOp, |combo| combo.action);
+        if usize::from(position) >= MAX_KEYS {
+            // Combo presses carry their own action.
+            return Action::NoOp;
         }
         (0..MAX_LAYERS)
             .rev()

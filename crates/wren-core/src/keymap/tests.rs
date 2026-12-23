@@ -2171,3 +2171,366 @@ fn random_typing_never_leaves_a_key_stuck() {
         now += 1_000;
     }
 }
+
+// ---------------------------------------------------------------------
+// Event order across the combo and hold-tap buffers
+// ---------------------------------------------------------------------
+
+/// Plays `(time, key, pressed)` events, ticking at every deadline on the
+/// way like the firmware does, and returns every report in order. The
+/// engine must end idle with nothing held.
+fn play(rig: &mut Rig, script: &[(u64, u8, bool)]) -> Vec<HidReport> {
+    let mut reports = Vec::new();
+    for &(at, key, pressed) in script {
+        while let Some(deadline) = rig.deadline().filter(|deadline| *deadline <= at) {
+            reports.extend(rig.tick(deadline).reports);
+        }
+        let out = rig.engine.handle_key_event(key, pressed, at, &rig.config);
+        reports.extend(out.reports);
+    }
+    while let Some(deadline) = rig.deadline() {
+        reports.extend(rig.tick(deadline).reports);
+    }
+    assert!(rig.engine.is_idle(), "engine not idle");
+    assert!(rig.engine.current_report().is_empty());
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+    reports
+}
+
+/// Usages that go down in `reports`, each with the modifiers sent along.
+fn key_downs(reports: &[HidReport]) -> Vec<(u8, u8)> {
+    let mut previous = HidReport::EMPTY;
+    let mut downs = Vec::new();
+    for report in reports {
+        for usage in report.keys {
+            if usage != 0 && !previous.keys.contains(&usage) {
+                downs.push((report.modifiers, usage));
+            }
+        }
+        previous = *report;
+    }
+    downs
+}
+
+fn down(mods: Modifiers, code: KeyCode) -> (u8, u8) {
+    (mods.bits(), code.hid_usage().unwrap())
+}
+
+#[test]
+fn layer_release_does_not_overtake_a_press_behind_a_hold_tap() {
+    // Num is released while `Q` waits behind the undecided `J`: `Q` was
+    // pressed on the num layer, so it is `1`.
+    let mut rig = Rig::corne();
+    let reports = play(
+        &mut rig,
+        &[
+            (0, MO_NUM, true),
+            (10, J, true),
+            (20, Q, true),
+            (35, MO_NUM, false),
+            (45, Q, false),
+            (50, J, false),
+        ],
+    );
+    assert_eq!(key_downs(&reports), [down(GUI, KeyCode::N1)]);
+}
+
+#[test]
+fn layer_release_behind_a_hold_tap_keeps_its_place_until_the_tapping_term() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(MO_NUM, 0);
+    let _ = rig.press(J, 10);
+    let _ = rig.press(Q, 20);
+    let out = rig.release(MO_NUM, 35);
+    assert!(out.reports.is_empty());
+    assert_eq!(
+        out.active_layer_mask, 0b101,
+        "the layer stays until replayed"
+    );
+
+    // `J` times out as a hold (no key released yet); `Q` then replays on
+    // the num layer before the layer goes.
+    let out = rig.tick(290);
+    assert_eq!(
+        out.reports.as_slice(),
+        [kb(GUI, &[]), kb(GUI, &[KeyCode::N1])]
+    );
+    assert_eq!(out.active_layer_mask, 0b001);
+    let _ = rig.release(Q, 300);
+    let _ = rig.release(J, 310);
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn layer_release_behind_a_hold_tap_survives_a_full_buffer() {
+    let profile = HoldTapProfile {
+        tapping_term_ms: 10_000,
+        ..plain_profile(HoldTapFlavor::TapPreferred)
+    };
+    let mut rig = flavor_rig(profile);
+    rig.set_key(
+        2,
+        Q,
+        Action::hold_tap(TEST_PROFILE, KeyCode::LCTRL, KeyCode::Q),
+    );
+    let _ = rig.press(MO_NUM, 0);
+    let _ = rig.press(Q, 10);
+    // `W` on the num layer is `2`, then the layer goes.
+    let mut reports = rig.tap(W, 20);
+    reports.extend(rig.release(MO_NUM, 60).reports);
+    // Fill the rest of the buffer with letters; the next event forces the
+    // hold and everything drains in order.
+    let mut at = 100;
+    for key in [E, R, T, Y, U, I, O] {
+        reports.extend(rig.tap(key, at));
+        at += 40;
+    }
+    reports.extend(rig.press(A, at).reports);
+    reports.extend(rig.release(A, at + 10).reports);
+    reports.extend(rig.release(Q, at + 20).reports);
+    assert!(rig.engine.is_idle());
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+
+    let downs = key_downs(&reports);
+    assert_eq!(downs[0], down(CTRL, KeyCode::N2));
+    assert_eq!(downs[1], down(CTRL, KeyCode::E));
+    assert_eq!(downs.last(), Some(&down(CTRL, KeyCode::A)));
+}
+
+#[test]
+fn reset_drops_a_layer_release_held_behind_a_hold_tap() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(MO_NUM, 0);
+    let _ = rig.press(J, 10);
+    let _ = rig.press(Q, 20);
+    let _ = rig.release(MO_NUM, 35);
+
+    let out = rig.engine.reset();
+    assert_eq!(out.active_layer_mask, 0b001);
+    assert!(rig.engine.is_idle());
+    assert_eq!(rig.deadline(), None);
+    assert_eq!(rig.tap(Q, 1_000)[0], kb(NONE, &[KeyCode::Q]));
+}
+
+/// The thumb is a hold-preferred layer-tap to num, `Q` is pressed while it
+/// is undecided and the thumb comes up first.
+fn layer_tap_roll(with_combo: bool) -> Vec<HidReport> {
+    let mut rig = Rig::corne();
+    rig.set_key(0, SPACE, Action::layer_tap(2, 2, KeyCode::TAB));
+    if with_combo {
+        rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+    }
+    play(
+        &mut rig,
+        &[
+            (0, SPACE, true),
+            (20, Q, true),
+            (35, SPACE, false),
+            (50, Q, false),
+        ],
+    )
+}
+
+#[test]
+fn unused_combo_does_not_change_a_layer_tap_roll() {
+    assert_eq!(key_downs(&layer_tap_roll(false)), [down(NONE, KeyCode::N1)]);
+    assert_eq!(layer_tap_roll(true), layer_tap_roll(false));
+}
+
+#[test]
+fn unused_combo_does_not_change_a_hold_tap_captured_behind_another() {
+    // `D` undecided, `F` waiting behind it, `J` waiting for its combo; `F`
+    // comes up after `J` went down, as it did physically.
+    let home_row_mods = |rig: &mut Rig| {
+        rig.set_key(0, D, Action::hold_tap(0, KeyCode::LCTRL, KeyCode::D));
+        rig.set_key(0, F, Action::hold_tap(0, KeyCode::LSHIFT, KeyCode::F));
+    };
+    let script = [
+        (0, D, true),
+        (15, F, true),
+        (25, J, true),
+        (35, F, false),
+        (45, J, false),
+        (55, D, false),
+    ];
+    let mut plain = Rig::corne();
+    home_row_mods(&mut plain);
+    let expected = play(&mut plain, &script);
+    assert_eq!(
+        expected[..3],
+        [
+            kb(NONE, &[KeyCode::D]),
+            kb(NONE, &[KeyCode::D, KeyCode::F]),
+            kb(NONE, &[KeyCode::D, KeyCode::F, KeyCode::J]),
+        ]
+    );
+    let mut rig = Rig::corne();
+    home_row_mods(&mut rig);
+    rig.set_combo(0, &[J, K], Action::key(KeyCode::ESC));
+    assert_eq!(play(&mut rig, &script), expected);
+}
+
+#[test]
+fn plain_key_release_passes_a_pending_combo_key_at_once() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], COMBO_ACTION);
+    let _ = rig.press(K, 0);
+    assert!(rig.press(Q, 300).is_empty());
+
+    // `K` up changes nothing about `Q`: it goes out at once and `Q` keeps
+    // waiting for `W`.
+    let out = rig.release(K, 310);
+    assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+    assert_eq!(rig.deadline(), Some(350));
+    let out = rig.press(W, 320);
+    assert_eq!(out.reports.as_slice(), [CAPS]);
+}
+
+/// Combo slot 1 is `A+B -> Y` and pending with `A+B+D` still possible.
+fn pending_combo_rig() -> Rig {
+    let mut rig = Rig::corne();
+    rig.set_combo(1, &[A, 29], Action::key(KeyCode::Y));
+    rig.set_combo(2, &[A, 29, D], Action::key(KeyCode::Z));
+    for id in [1, 2] {
+        rig.config.combos[id].timeout_ms = 200;
+    }
+    assert!(rig.press(A, 5).is_empty());
+    assert!(rig.press(29, 10).is_empty());
+    assert_eq!(rig.deadline(), Some(205));
+    rig
+}
+
+#[test]
+fn combo_slot_replaced_while_pending_finishes_with_the_matched_binding() {
+    for replacement in [[Q, W], [A, 29]] {
+        let mut rig = pending_combo_rig();
+        rig.set_combo(1, &replacement, Action::key(KeyCode::ESC));
+        rig.config.combos[1].timeout_ms = 200;
+
+        let mut reports = rig.tick(205).reports.to_vec();
+        reports.extend(rig.release(A, 260).reports);
+        reports.extend(rig.release(29, 270).reports);
+        assert_eq!(
+            reports,
+            [kb(NONE, &[KeyCode::Y]), HidReport::EMPTY],
+            "replaced by {replacement:?}"
+        );
+        assert!(rig.engine.is_idle());
+    }
+}
+
+#[test]
+fn combo_slot_replaced_while_its_press_waits_behind_a_hold_tap() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], COMBO_ACTION);
+    let _ = rig.press(F, 0);
+    let _ = rig.press(Q, 10);
+    assert!(rig.press(W, 20).is_empty(), "fired, waiting behind F");
+    rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+
+    let reports = play(
+        &mut rig,
+        &[(60, F, false), (100, Q, false), (110, W, false)],
+    );
+    assert_eq!(
+        key_downs(&reports),
+        [down(NONE, KeyCode::F), down(NONE, KeyCode::CAPS_LOCK)]
+    );
+}
+
+#[test]
+fn combo_modifier_release_does_not_overtake_a_buffered_key() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+    rig.set_combo(1, &[A, 29], Action::key(KeyCode::LSHIFT));
+    let reports = play(
+        &mut rig,
+        &[
+            (0, A, true),
+            (10, 29, true),
+            (300, Q, true),
+            (320, A, false),
+            (330, 29, false),
+            (380, Q, false),
+        ],
+    );
+    assert_eq!(key_downs(&reports), [down(SHIFT, KeyCode::Q)]);
+}
+
+#[test]
+fn combo_layer_release_does_not_overtake_a_buffered_key() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+    rig.set_combo(1, &[A, 29], Action::MomentaryLayer(2));
+    let _ = rig.press(A, 0);
+    let _ = rig.press(29, 10);
+    assert!(rig.press(Q, 300).is_empty());
+    let out = rig.release(A, 320);
+    assert_eq!(out.reports.as_slice(), [kb(NONE, &[KeyCode::N1])]);
+    assert_eq!(out.active_layer_mask, 0b001);
+}
+
+#[test]
+fn combo_trigger_release_after_the_combo_released_passes_at_once() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], Action::key(KeyCode::ESC));
+    rig.set_combo(1, &[A, 29], Action::key(KeyCode::LSHIFT));
+    let _ = rig.press(A, 0);
+    let _ = rig.press(29, 10);
+    let _ = rig.release(A, 100);
+    assert!(rig.press(Q, 300).is_empty());
+    // The combo is already up; its last trigger changes nothing.
+    assert!(rig.release(29, 310).is_empty());
+    assert_eq!(rig.deadline(), Some(350));
+}
+
+/// `D` and `F` hold Ctrl and Shift (left home-row profile); returns the key
+/// downs of `D F x y x' y' F' D'` with `x`, `y` a combo of `keys`.
+fn home_row_mods_and_combo(keys: [u8; 2], combo: Option<KeyCode>) -> Vec<(u8, u8)> {
+    let mut rig = Rig::corne();
+    rig.set_key(0, D, Action::hold_tap(0, KeyCode::LCTRL, KeyCode::D));
+    rig.set_key(0, F, Action::hold_tap(0, KeyCode::LSHIFT, KeyCode::F));
+    if let Some(code) = combo {
+        rig.set_combo(0, &keys, Action::key(code));
+    }
+    let [x, y] = keys;
+    key_downs(&play(
+        &mut rig,
+        &[
+            (0, D, true),
+            (15, F, true),
+            (25, x, true),
+            (30, y, true),
+            (35, x, false),
+            (40, y, false),
+            (45, F, false),
+            (55, D, false),
+        ],
+    ))
+}
+
+#[test]
+fn combo_on_the_other_hand_triggers_home_row_mods() {
+    let ctrl_shift = Modifiers::LCTRL | Modifiers::LSHIFT;
+    assert_eq!(
+        home_row_mods_and_combo([I, O], Some(KeyCode::I)),
+        [down(ctrl_shift, KeyCode::I)]
+    );
+    // A combo spanning both hands counts as the other hand.
+    assert_eq!(
+        home_row_mods_and_combo([R, U], Some(KeyCode::ESC)),
+        [down(ctrl_shift, KeyCode::ESC)]
+    );
+}
+
+#[test]
+fn combo_on_the_same_hand_taps_home_row_mods() {
+    assert_eq!(
+        home_row_mods_and_combo([E, R], Some(KeyCode::ESC)),
+        [
+            down(NONE, KeyCode::D),
+            down(NONE, KeyCode::F),
+            down(NONE, KeyCode::ESC)
+        ]
+    );
+}
