@@ -163,8 +163,13 @@ pub async fn peripheral(spawner: Spawner) -> ! {
         );
         select(
             async {
-                coordinator::peripheral().await;
+                let exit = coordinator::peripheral().await;
+                // Closing the link lets the central release this half's keys
+                // now rather than at the supervision timeout.
                 disconnect(&b.stack).await;
+                if exit == coordinator::PeripheralExit::Bootloader {
+                    corne::enter_bootloader();
+                }
             },
             io,
         )

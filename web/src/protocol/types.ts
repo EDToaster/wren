@@ -97,6 +97,22 @@ export type PowerState = (typeof POWER_STATES)[number];
 export const OUTPUT_MODES = ["Auto", "Usb", "Ble"] as const;
 export type OutputMode = (typeof OUTPUT_MODES)[number];
 
+/** Boards that run their own firmware image. */
+export const COMPONENTS = ["Dongle", "Left", "Right"] as const;
+export type Component = (typeof COMPONENTS)[number];
+
+/** Which boards can be reached right now. */
+export interface Components {
+  /** The board answering: the dongle, or the left half without one. */
+  local: Component;
+  left: boolean;
+  right: boolean;
+}
+
+export function isConnected(c: Components, component: Component): boolean {
+  return component === "Dongle" ? c.local === "Dongle" : component === "Left" ? c.left : c.right;
+}
+
 export interface DeviceInfo {
   protocol_version: number;
   firmware_major: number;
@@ -242,12 +258,13 @@ export type RpcRequest =
   | { kind: "SaveConfig" }
   | { kind: "ResetDefaults" }
   | { kind: "SetOutputMode"; mode: OutputMode }
-  | { kind: "EnterBootloader" }
+  | { kind: "EnterBootloader"; component: Component }
   /** Optional: firmware built before discriminant 15 answers `Error(CodecError)` or `Error(Unsupported)`. */
   | { kind: "GetDiagnostics" }
   /** Optional: firmware built before discriminant 16 answers `Error(CodecError)` or `Error(Unsupported)`. */
   | { kind: "GetReconnectDiagnostics" }
-  | { kind: "GetStatusWithBattery" };
+  | { kind: "GetStatusWithBattery" }
+  | { kind: "GetComponents" };
 
 export type RpcRequestKind = RpcRequest["kind"];
 
@@ -270,6 +287,7 @@ export const RPC_REQUEST_VARIANTS = [
   "GetDiagnostics",
   "GetReconnectDiagnostics",
   "GetStatusWithBattery",
+  "GetComponents",
 ] as const satisfies readonly RpcRequestKind[];
 
 export const RPC_ERRORS = [
@@ -281,6 +299,7 @@ export const RPC_ERRORS = [
   "StorageError",
   "CodecError",
   "Unsupported",
+  "NotConnected",
 ] as const;
 export type RpcError = (typeof RPC_ERRORS)[number];
 
@@ -296,7 +315,8 @@ export type RpcResponse =
   | { kind: "Error"; error: RpcError }
   | { kind: "Diagnostics"; diagnostics: LinkDiagnostics }
   | { kind: "ReconnectDiagnostics"; reconnect: ReconnectDiagnostics }
-  | { kind: "StatusWithBattery"; status: LiveStatus & BatteryVoltages };
+  | { kind: "StatusWithBattery"; status: LiveStatus & BatteryVoltages }
+  | { kind: "Components"; components: Components };
 
 export type RpcResponseKind = RpcResponse["kind"];
 
@@ -313,6 +333,7 @@ export const RPC_RESPONSE_VARIANTS = [
   "Diagnostics",
   "ReconnectDiagnostics",
   "StatusWithBattery",
+  "Components",
 ] as const satisfies readonly RpcResponseKind[];
 
 // ---- Split link PDUs -------------------------------------------------------
@@ -351,7 +372,8 @@ export type SplitCentralCommand =
   | { kind: "SetTxPower"; dbm: number }
   | { kind: "SetDebounce"; press_ms: number; release_ms: number }
   | { kind: "SetBatteryInterval"; seconds: number }
-  | { kind: "Ping"; value: number };
+  | { kind: "Ping"; value: number }
+  | { kind: "EnterBootloader" };
 
 export const SPLIT_CENTRAL_COMMAND_VARIANTS = [
   "EnterSleep",
@@ -359,4 +381,5 @@ export const SPLIT_CENTRAL_COMMAND_VARIANTS = [
   "SetDebounce",
   "SetBatteryInterval",
   "Ping",
+  "EnterBootloader",
 ] as const satisfies readonly SplitCentralCommand["kind"][];

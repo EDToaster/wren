@@ -5,6 +5,8 @@ import {
   HMR_PROFILE_ID,
   type Action,
   type ComboDef,
+  type Component,
+  type Components,
   type DeviceInfo,
   type HoldTapProfile,
   type LinkDiagnostics,
@@ -89,7 +91,9 @@ export interface DeviceState {
   setOutputMode(m: OutputMode): Promise<void>;
   save(): Promise<void>;
   resetDefaults(): Promise<void>;
-  enterBootloader(): Promise<void>;
+  /** Reads which boards are connected; `null` if the read fails. */
+  readComponents(): Promise<Components | null>;
+  enterBootloader(component: Component, local: boolean): Promise<void>;
   refresh(): Promise<void>;
   /**
    * Captures one `GetDiagnostics` snapshot. The provider never calls this on a
@@ -390,9 +394,24 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     [mutate, toast, withBusy],
   );
 
-  const enterBootloader = useCallback(async () => {
-    await mutate((c) => c.enterBootloader());
-  }, [mutate]);
+  const readComponents = useCallback(async (): Promise<Components | null> => {
+    try {
+      return (await clientRef.current?.components()) ?? null;
+    } catch (e) {
+      toast("error", errorText(e));
+      return null;
+    }
+  }, [toast]);
+
+  const enterBootloader = useCallback(
+    async (component: Component, local: boolean) => {
+      // Rebooting the board we talk to ends in a disconnect, which reports itself.
+      if ((await mutate((c) => c.enterBootloader(component))) && !local) {
+        toast("success", `${component} half is rebooting into its bootloader`);
+      }
+    },
+    [mutate, toast],
+  );
 
   const layerNames = useMemo(
     () => Array.from({ length: config?.info.layer_count ?? 3 }, (_, i) => CORNE_LAYER_NAMES[i] ?? `Layer ${i}`),
@@ -429,6 +448,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     setOutputMode,
     save,
     resetDefaults,
+    readComponents,
     enterBootloader,
     refresh,
     refreshDiagnostics,

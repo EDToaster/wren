@@ -14,9 +14,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wren_protocol::codec::{self, CodecError};
 use wren_protocol::{
-    Action, ComboDef, ComboKeys, DeviceInfo, HoldTapFlavor, HoldTapProfile, KeyCode, LayerKeys,
-    LiveStatus, MAX_BT_PROFILES, MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers, OutputMode,
-    PROTOCOL_VERSION, PowerPolicy, PowerState, RpcError, RpcRequest, RpcResponse,
+    Action, ComboDef, ComboKeys, Component, Components, DeviceInfo, HoldTapFlavor, HoldTapProfile,
+    KeyCode, LayerKeys, LiveStatus, MAX_BT_PROFILES, MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers,
+    OutputMode, PROTOCOL_VERSION, PowerPolicy, PowerState, RpcError, RpcRequest, RpcResponse,
     SplitCentralCommand, SplitPeripheralEvent, decode_rpc_request, decode_rpc_response,
     decode_split_command, decode_split_event, encode_rpc_request, encode_rpc_response,
     encode_split_command, encode_split_event,
@@ -232,6 +232,11 @@ fn rpc_request_remaining_variants() {
         &RpcRequest::GetStatusWithBattery,
         "11",
     );
+    assert_golden(
+        "RpcRequest::GetComponents",
+        &RpcRequest::GetComponents,
+        "12",
+    );
     assert_golden("RpcRequest::GetStatus", &RpcRequest::GetStatus, "02");
     assert_golden(
         "RpcRequest::GetLayer",
@@ -270,9 +275,9 @@ fn rpc_request_remaining_variants() {
         "0d 02",
     );
     assert_golden(
-        "RpcRequest::EnterBootloader",
-        &RpcRequest::EnterBootloader,
-        "0e",
+        "RpcRequest::EnterBootloader(Right)",
+        &RpcRequest::EnterBootloader(Component::Right),
+        "0e 02",
     );
 }
 
@@ -443,6 +448,15 @@ fn rpc_response_status() {
         },
         "0b 01 02 00 01 01 01 03 57 ff 04 01 b5 1f db 20",
     );
+    assert_golden(
+        "RpcResponse::Components",
+        &RpcResponse::Components(Components {
+            local: Component::Dongle,
+            left: false,
+            right: true,
+        }),
+        "0c 00 00 01",
+    );
 }
 
 /// The discriminants that existed before `BtDisconnect` was appended. Configs
@@ -558,6 +572,7 @@ fn rpc_error_discriminants() {
         (RpcError::StorageError, "08 05"),
         (RpcError::CodecError, "08 06"),
         (RpcError::Unsupported, "08 07"),
+        (RpcError::NotConnected, "08 08"),
     ];
     for (error, golden) in errors {
         assert_golden(
@@ -673,6 +688,11 @@ fn split_peripheral_event() {
 
 #[test]
 fn split_central_command() {
+    assert_golden(
+        "SplitCentralCommand::EnterBootloader",
+        &SplitCentralCommand::EnterBootloader,
+        "05",
+    );
     assert_golden(
         "SplitCentralCommand::EnterSleep",
         &SplitCentralCommand::EnterSleep,
@@ -796,8 +816,8 @@ fn decode_rejects_trailing_bytes() {
 #[test]
 fn decode_rejects_malformed_input() {
     // Discriminants one past the last variant of each enum.
-    assert_eq!(decode_rpc_request(&hex("12")), Err(CodecError::Malformed));
-    assert_eq!(decode_rpc_response(&hex("0c")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_request(&hex("13")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_response(&hex("0d")), Err(CodecError::Malformed));
     // ReconnectDiagnostics with DirectedOutcome 5 and ReconnectPath 3.
     assert_eq!(
         decode_rpc_response(&hex("0a 00 00 05 00 00 00 00 00")),
@@ -808,7 +828,7 @@ fn decode_rejects_malformed_input() {
         Err(CodecError::Malformed)
     );
     assert_eq!(
-        decode_rpc_response(&hex("08 08")),
+        decode_rpc_response(&hex("08 09")),
         Err(CodecError::Malformed)
     );
     assert_eq!(decode_split_event(&hex("05")), Err(CodecError::Malformed));
@@ -816,7 +836,7 @@ fn decode_rejects_malformed_input() {
         decode_split_event(&hex("04 00 00 09 00 00 00 00 00 00 00 00 00")),
         Err(CodecError::Malformed)
     );
-    assert_eq!(decode_split_command(&hex("05")), Err(CodecError::Malformed));
+    assert_eq!(decode_split_command(&hex("06")), Err(CodecError::Malformed));
     // SetKey with Action discriminant 13.
     assert_eq!(
         decode_rpc_request(&hex("04 00 00 0d")),
@@ -825,6 +845,11 @@ fn decode_rejects_malformed_input() {
     // SetOutputMode with OutputMode discriminant 3.
     assert_eq!(
         decode_rpc_request(&hex("0d 03")),
+        Err(CodecError::Malformed)
+    );
+    // EnterBootloader with Component discriminant 3.
+    assert_eq!(
+        decode_rpc_request(&hex("0e 03")),
         Err(CodecError::Malformed)
     );
     // KeyEvent with `pressed` = 2.

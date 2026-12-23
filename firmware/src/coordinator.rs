@@ -15,7 +15,7 @@ use wren_core::{
     ScanMode, SplitHalf, SystemEvent,
 };
 use wren_protocol::{
-    MAX_BT_PROFILES, PowerPolicy, PowerState, RpcRequest, RpcResponse,
+    Component, Components, MAX_BT_PROFILES, PowerPolicy, PowerState, RpcRequest, RpcResponse,
     SplitCentralCommand as Command, SplitKeyEdge, SplitPeripheralEvent as Remote, pressed_bit,
 };
 
@@ -104,9 +104,30 @@ fn send_report(route: ActiveTransport, report: HidReport) {
         ActiveTransport::None => return,
     };
 }
+/// The board this image runs on.
+const LOCAL: Component = if cfg!(feature = "dongle") {
+    Component::Dongle
+} else {
+    Component::Left
+};
+/// Reboots `component` into the bootloader; a remote half does nothing if its
+/// link is down.
+fn reboot_to_bootloader(component: Component, links: [bool; 2]) {
+    if component == LOCAL {
+        enter_bootloader();
+    }
+    let slot = match component {
+        Component::Right => 0,
+        Component::Left => 1,
+        Component::Dongle => return,
+    };
+    if links[slot] {
+        command(slot, Command::EnterBootloader);
+    }
+}
 fn command(slot: usize, cmd: Command) {
     let q = &SPLIT_CMD[slot];
-    if q.try_send(cmd).is_err() && cmd == Command::EnterSleep {
+    if q.try_send(cmd).is_err() && matches!(cmd, Command::EnterSleep | Command::EnterBootloader) {
         q.clear();
         let _ = q.try_send(cmd);
     }
@@ -312,7 +333,14 @@ impl Central<'_> {
                         self.sync_route();
                     }
                 }
-                SystemEvent::Bootloader => enter_bootloader(),
+                SystemEvent::Bootloader(half) => {
+                    let component = match half {
+                        Some(SplitHalf::Left) => Component::Left,
+                        Some(SplitHalf::Right) => Component::Right,
+                        None => LOCAL,
+                    };
+                    reboot_to_bootloader(component, self.links);
+                }
                 SystemEvent::SleepNow => {
                     if apply(self.power.request_sleep_now(t), self.links) {
                         return true;
@@ -407,6 +435,11 @@ impl Central<'_> {
             .min()
             .unwrap_or(1);
         self.rpc.status.active_layer_mask = self.engine.active_layer_mask();
+        self.rpc.components = Components {
+            local: LOCAL,
+            left: LOCAL == Component::Left || self.links[1],
+            right: self.links[0],
+        };
         let (mut r, effect) = match call.request {
             Ok(wren_protocol::RpcRequest::SetOutputMode(wren_protocol::OutputMode::Ble))
                 if cfg!(feature = "dongle") =>
@@ -449,12 +482,14 @@ impl Central<'_> {
             self.power.set_output_mode(mode);
             self.sync_route();
         }
-        bus::reply(
-            call.transport,
-            call.token,
-            &r,
-            effect == RpcSideEffect::EnterBootloader,
-        );
+        // The transport reboots this board once the reply is out.
+        let reboot_local = effect == RpcSideEffect::EnterBootloader(LOCAL);
+        if let RpcSideEffect::EnterBootloader(component) = effect
+            && !reboot_local
+        {
+            reboot_to_bootloader(component, self.links);
+        }
+        bus::reply(call.transport, call.token, &r, reboot_local);
         sleep
     }
     fn diagnostics(&self, t: u64) -> wren_protocol::LinkDiagnostics {
@@ -636,7 +671,14 @@ pub async fn central(
     }
 }
 
-pub async fn peripheral() {
+/// Why [`peripheral`] returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PeripheralExit {
+    Sleep,
+    Bootloader,
+}
+
+pub async fn peripheral() -> PeripheralExit {
     let mut p = PowerManager::peripheral(now());
     let mut tier = Tier::new(now());
     let mut policy = PowerPolicy::DEFAULT;
@@ -814,6 +856,7 @@ pub async fn peripheral() {
                     let _ = SPLIT_OUT.try_send(Remote::Pong(seq));
                     continue;
                 }
+                Command::EnterBootloader => return PeripheralExit::Bootloader,
             },
             Event::SleepAckSent if ack_timeout.is_some() => p.request_sleep_now(t),
             _ => continue,
@@ -822,4 +865,5 @@ pub async fn peripheral() {
             break;
         }
     }
+    PeripheralExit::Sleep
 }

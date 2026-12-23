@@ -24,9 +24,9 @@
 //! [`RpcError::StorageError`] rather than as success.
 
 use wren_protocol::{
-    BATTERY_UNKNOWN, CodecError, DeviceInfo, LiveStatus, MAX_COMBOS, MAX_HOLD_TAP_PROFILES,
-    MAX_LAYERS, OutputMode, PROTOCOL_VERSION, PowerState, RpcError, RpcRequest, RpcResponse,
-    decode_rpc_request, encode_rpc_response,
+    BATTERY_UNKNOWN, CodecError, Component, Components, DeviceInfo, LiveStatus, MAX_COMBOS,
+    MAX_HOLD_TAP_PROFILES, MAX_LAYERS, OutputMode, PROTOCOL_VERSION, PowerState, RpcError,
+    RpcRequest, RpcResponse, decode_rpc_request, encode_rpc_response,
 };
 
 use crate::config::DynamicConfig;
@@ -47,8 +47,9 @@ pub enum RpcSideEffect {
     /// [`Debouncer::apply_policy`](crate::Debouncer::apply_policy), and
     /// forward it to the peripheral half.
     ApplyPowerPolicy,
-    /// Send the response, then reboot into the UF2 bootloader.
-    EnterBootloader,
+    /// Reboot this board into the UF2 bootloader. If it is the one running
+    /// the handler, send the response first.
+    EnterBootloader(Component),
     /// Switch the host output preference to this mode
     /// ([`PowerManager::set_output_mode`](crate::PowerManager::set_output_mode)).
     SetOutputMode(OutputMode),
@@ -100,6 +101,9 @@ pub struct RpcRuntimeState {
     pub central_battery_mv: u16,
     /// Last measured right voltage, or zero if unavailable.
     pub peripheral_battery_mv: u16,
+    /// Answer to [`RpcRequest::GetComponents`], refreshed by the firmware
+    /// before each request.
+    pub components: Components,
     /// Controller-observed snapshot populated by the firmware on a diagnostics request.
     /// `None` denotes a runtime without diagnostics support, not all links disconnected.
     pub diagnostics: Option<wren_protocol::LinkDiagnostics>,
@@ -121,6 +125,11 @@ impl RpcRuntimeState {
             diagnostics: None,
             central_battery_mv: 0,
             peripheral_battery_mv: 0,
+            components: Components {
+                local: Component::Left,
+                left: true,
+                right: false,
+            },
             reconnect: None,
             status: LiveStatus {
                 power_state: PowerState::Active,
@@ -191,7 +200,8 @@ impl RpcRuntimeState {
 /// | `SaveConfig` | `Ok` | `PersistConfig` |
 /// | `ResetDefaults` | `Ok` | `PersistConfigAndApplyPowerPolicy` |
 /// | `SetOutputMode(m)` | `Ok` | `SetOutputMode(m)` |
-/// | `EnterBootloader` | `Ok` | `EnterBootloader` |
+/// | `EnterBootloader(c)` | `Ok` or `NotConnected` | `EnterBootloader(c)` |
+/// | `GetComponents` | `Components` | `None` |
 ///
 /// The `Set*` config requests take effect in RAM at once and set
 /// `config_dirty`; the [`KeymapEngine`](crate::KeymapEngine) picks the
@@ -280,10 +290,14 @@ fn try_handle(
             effect = RpcSideEffect::SetOutputMode(mode);
             RpcResponse::Ok
         }
-        RpcRequest::EnterBootloader => {
-            effect = RpcSideEffect::EnterBootloader;
+        RpcRequest::EnterBootloader(component) => {
+            if !state.components.contains(component) {
+                return Err(RpcError::NotConnected);
+            }
+            effect = RpcSideEffect::EnterBootloader(component);
             RpcResponse::Ok
         }
+        RpcRequest::GetComponents => RpcResponse::Components(state.components),
     };
     Ok((response, effect))
 }

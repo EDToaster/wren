@@ -1,9 +1,9 @@
 //! Tests of the RPC request handler.
 
 use wren_protocol::{
-    Action, BATTERY_UNKNOWN, ComboDef, ComboKeys, DeviceInfo, HoldTapFlavor, HoldTapProfile,
-    KeyCode, LiveStatus, MAX_RPC_PAYLOAD, Modifiers, OutputMode, PowerPolicy, PowerState, RpcError,
-    RpcRequest, RpcResponse, decode_rpc_response, encode_rpc_request,
+    Action, BATTERY_UNKNOWN, ComboDef, ComboKeys, Component, Components, DeviceInfo, HoldTapFlavor,
+    HoldTapProfile, KeyCode, LiveStatus, MAX_RPC_PAYLOAD, Modifiers, OutputMode, PowerPolicy,
+    PowerState, RpcError, RpcRequest, RpcResponse, decode_rpc_response, encode_rpc_request,
 };
 
 use super::{
@@ -586,10 +586,57 @@ fn enter_bootloader_responds_before_rebooting() {
     let (mut config, mut state) = setup();
     let before = (config.clone(), state);
     assert_eq!(
-        handle_rpc_request(RpcRequest::EnterBootloader, &mut config, &mut state),
-        (RpcResponse::Ok, RpcSideEffect::EnterBootloader)
+        handle_rpc_request(
+            RpcRequest::EnterBootloader(Component::Left),
+            &mut config,
+            &mut state
+        ),
+        (
+            RpcResponse::Ok,
+            RpcSideEffect::EnterBootloader(Component::Left)
+        )
     );
     assert_eq!((config, state), before);
+}
+
+#[test]
+fn only_connected_components_enter_the_bootloader() {
+    use Component::{Dongle, Left, Right};
+    let (mut config, mut state) = setup();
+    for (local, left, right, reachable) in [
+        (Left, true, false, &[Left][..]),
+        (Left, true, true, &[Left, Right]),
+        (Dongle, false, false, &[Dongle]),
+        (Dongle, false, true, &[Dongle, Right]),
+        (Dongle, true, true, &[Dongle, Left, Right]),
+    ] {
+        state.components = Components { local, left, right };
+        assert_eq!(
+            handle_rpc_request(RpcRequest::GetComponents, &mut config, &mut state),
+            (
+                RpcResponse::Components(state.components),
+                RpcSideEffect::None
+            )
+        );
+        for component in [Dongle, Left, Right] {
+            let expected = if reachable.contains(&component) {
+                (RpcResponse::Ok, RpcSideEffect::EnterBootloader(component))
+            } else {
+                (
+                    RpcResponse::Error(RpcError::NotConnected),
+                    RpcSideEffect::None,
+                )
+            };
+            assert_eq!(
+                handle_rpc_request(
+                    RpcRequest::EnterBootloader(component),
+                    &mut config,
+                    &mut state
+                ),
+                expected
+            );
+        }
+    }
 }
 
 #[test]
@@ -600,7 +647,7 @@ fn side_effect_helpers_classify_every_variant() {
         (E::None, false, false),
         (E::PersistConfig, true, false),
         (E::ApplyPowerPolicy, false, true),
-        (E::EnterBootloader, false, false),
+        (E::EnterBootloader(Component::Right), false, false),
         (E::SetOutputMode(OutputMode::Ble), false, false),
         (E::PersistConfigAndApplyPowerPolicy, true, true),
     ];

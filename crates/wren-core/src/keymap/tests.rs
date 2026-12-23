@@ -8,6 +8,7 @@ use wren_protocol::{
 
 use super::{EngineOutputs, HidReport, KeymapEngine, MAX_CAPTURED_EVENTS, SystemEvent};
 use crate::config::DynamicConfig;
+use crate::corne::SplitHalf;
 
 // Positions on the factory Corne layout.
 const Q: u8 = 1;
@@ -394,7 +395,7 @@ fn system_keys_queue_system_events() {
         (29, SystemEvent::BtSelect(2)),
         (NAV_BT_CLR, SystemEvent::BtClear),
         (Q, SystemEvent::OutputToggle),
-        (W, SystemEvent::Bootloader),
+        (W, SystemEvent::Bootloader(Some(SplitHalf::Left))),
         (E, SystemEvent::SleepNow),
     ];
     for (at, (key, event)) in cases.into_iter().enumerate() {
@@ -405,6 +406,41 @@ fn system_keys_queue_system_events() {
         // The event fires on press only.
         let out = rig.release(key, at + 50);
         assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn bootloader_keys_and_combos_name_the_half_they_are_on() {
+    // Outer top-row keys and thumbs of both halves.
+    for (keys, half) in [
+        (&[0][..], Some(SplitHalf::Left)),
+        (&[36], Some(SplitHalf::Left)),
+        (&[11], Some(SplitHalf::Right)),
+        (&[41], Some(SplitHalf::Right)),
+        (&[0, 1], Some(SplitHalf::Left)),
+        (&[10, 11], Some(SplitHalf::Right)),
+        (&[0, 11], None),
+    ] {
+        let mut rig = Rig::corne();
+        if let [key] = keys {
+            rig.set_key(0, *key, Action::Bootloader);
+        } else {
+            rig.config
+                .set_combo(ComboDef {
+                    id: 0,
+                    enabled: true,
+                    layer_mask: ComboDef::ALL_LAYERS,
+                    timeout_ms: 50,
+                    keys: keys.iter().copied().collect(),
+                    action: Action::Bootloader,
+                })
+                .unwrap();
+        }
+        let events: Vec<_> = keys
+            .iter()
+            .flat_map(|key| rig.press(*key, 100).system_events)
+            .collect();
+        assert_eq!(events, [SystemEvent::Bootloader(half)], "{keys:?}");
     }
 }
 

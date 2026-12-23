@@ -176,6 +176,8 @@ pub enum SplitCentralCommand {
     SetBatteryInterval(u16),
     /// `4`: liveness check; answered by [`SplitPeripheralEvent::Pong`].
     Ping(u16),
+    /// `5`: close the link and reboot into the UF2 bootloader.
+    EnterBootloader,
 }
 
 impl SplitCentralCommand {
@@ -223,6 +225,7 @@ mod tests {
             },
             SplitCentralCommand::SetBatteryInterval(u16::MAX),
             SplitCentralCommand::Ping(u16::MAX),
+            SplitCentralCommand::EnterBootloader,
         ];
         let longest = commands
             .iter()

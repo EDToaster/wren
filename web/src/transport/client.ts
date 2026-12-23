@@ -2,6 +2,8 @@
 import type {
   Action,
   ComboDef,
+  Component,
+  Components,
   DeviceInfo,
   HoldTapProfile,
   LinkDiagnostics,
@@ -97,8 +99,11 @@ export class WrenClient {
   async setOutputMode(mode: OutputMode): Promise<void> {
     await this.call({ kind: "SetOutputMode", mode }, "Ok");
   }
-  async enterBootloader(): Promise<void> {
-    await this.call({ kind: "EnterBootloader" }, "Ok");
+  async components(): Promise<Components> {
+    return (await this.call({ kind: "GetComponents" }, "Components")).components;
+  }
+  async enterBootloader(component: Component): Promise<void> {
+    await this.call({ kind: "EnterBootloader", component }, "Ok");
   }
 
   /**
