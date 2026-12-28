@@ -526,3 +526,15 @@ fn a_profile_switch_in_a_gap_after_usb_keeps_the_keys_for_usb() {
     desk.key(C, true);
     assert!(!desk.got_ctrl(Port::Bt(1), 0));
 }
+
+#[test]
+fn a_pairing_given_up_lets_go_of_the_keys_pressed_while_waiting() {
+    let mut desk = Desk::dongle();
+    desk.replace(0);
+    desk.key(CTRL, true);
+    let since = desk.sent.len();
+    // The window is stopped or times out, then the old computer returns.
+    desk.replace(0);
+    desk.key(C, true);
+    assert!(!desk.got_ctrl(Port::Bt(0), since));
+}
