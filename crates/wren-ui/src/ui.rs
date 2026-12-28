@@ -290,8 +290,12 @@ pub struct Ui {
     view: View,
     page: u8,
     finger: Option<Finger>,
-    /// The model the panel was last drawn from.
+    /// The finger that touched the dark screen may still be down, though a
+    /// cancelled report made us forget it.
+    waking: bool,
+    /// The model the panel was last drawn from, and whether it was lit.
     drawn: Model,
+    lit: bool,
     /// `Pair` was sent from the list, which may not show pairing yet.
     asked_to_pair: bool,
     opened_at: u64,
@@ -334,7 +338,9 @@ impl Ui {
             view: View::Home,
             page: 0,
             finger: None,
+            waking: false,
             drawn: Model::default(),
+            lit: false,
             asked_to_pair: false,
             opened_at: 0,
             peek_until: 0,
@@ -436,7 +442,8 @@ impl Ui {
     }
 
     /// Forget a contact after an input error. Unlike a lift this cannot
-    /// commit a tap or swipe, and a missing report cannot become a hold.
+    /// commit a tap or swipe, and a missing report cannot become a hold. A
+    /// finger that woke the screen stays spent until a real lift.
     pub fn cancel_touch(&mut self) {
         self.finger = None;
     }
@@ -444,9 +451,11 @@ impl Ui {
     /// Takes in the finger's position, or `None` once it is lifted. Call it
     /// for every report of the touch chip.
     pub fn touch(&mut self, at: Option<(i16, i16)>, now: u64) {
-        let dark = self.backlight(now) == 0;
+        // What showed then, not what the latest model would light.
+        let dark = !self.lit;
         self.active_at = now;
         let Some(at) = at else {
+            self.waking = false;
             if let Some(f) = self.finger.take() {
                 self.lift(&f, now);
             }
@@ -456,9 +465,14 @@ impl Ui {
             return;
         };
         if self.finger.is_none() {
-            if dark {
+            // Someone at the dongle can bring a missing half back, and its
+            // own keys cannot.
+            let missing =
+                (self.model.halves.iter()).any(|h| matches!(h, Half::Lost | Half::Searching));
+            if dark || missing {
                 self.send(Command::Wake);
             }
+            self.waking |= dark;
             self.touch_at = now;
             self.finger = Some(Finger {
                 start: at,
@@ -468,7 +482,7 @@ impl Ui {
                 seen: self.drawn.clone(),
                 seen_alert: self.shown_alert,
                 sideways: None,
-                spent: dark,
+                spent: self.waking,
             });
         }
         if let Some(f) = &mut self.finger {
@@ -774,7 +788,8 @@ impl Ui {
             }
         }
         self.shown_alert = alert;
-        if self.backlight(now) == 0 {
+        self.lit = self.backlight(now) != 0;
+        if !self.lit {
             // Nobody can see it: no redraws until something happens, or a
             // lost half is due a warning.
             let due = self.halves.iter().filter(|w| !w.lost_dismissed);

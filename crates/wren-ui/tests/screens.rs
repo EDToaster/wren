@@ -837,3 +837,55 @@ fn touches_still_work_while_typing_changes_the_model() {
         );
     });
 }
+
+#[test]
+fn a_touch_asks_to_look_for_a_missing_half_once() {
+    screens(|name, i| {
+        for half in [Half::Lost, Half::Searching] {
+            let mut m = typical();
+            m.halves[1] = half;
+            let mut rig = Rig::new(i, &m);
+            commands(&mut rig);
+            rig.drag(0, 90);
+            rig.lift();
+            let wakes = commands(&mut rig);
+            let wakes = wakes.iter().filter(|c| **c == Command::Wake).count();
+            assert_eq!(wakes, 1, "{name}: {half:?}");
+        }
+    });
+}
+
+#[test]
+fn a_swipe_that_wakes_the_screen_never_switches() {
+    screens(|name, i| {
+        // The queue overflows partway, and the rest of the swipe arrives as
+        // a new contact on a screen that is lit by now.
+        let mut rig = Rig::new(i, &typical());
+        go_dark(name, &mut rig);
+        let (x, y) = (WIDTH / 2 + 45, HEIGHT / 2);
+        for step in 0..=8 {
+            if step == 3 {
+                rig.ui.cancel_touch();
+            }
+            rig.press(x - 90 * step / 8, y);
+            rig.run(12);
+        }
+        rig.lift();
+        assert_eq!(commands(&mut rig), [Command::Wake], "{name}: with a cancel");
+        rig.swipe(-90, 0);
+        assert_eq!(
+            commands(&mut rig),
+            [Command::SelectHost(1)],
+            "{name}: the next swipe"
+        );
+
+        // A key press reaches the screen just before the older touch.
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        go_dark(name, &mut rig);
+        type_a_key(&mut m);
+        rig.ui.set_model(&m, rig.now);
+        rig.swipe(-90, 0);
+        assert_eq!(commands(&mut rig), [Command::Wake], "{name}: after a key");
+    });
+}
