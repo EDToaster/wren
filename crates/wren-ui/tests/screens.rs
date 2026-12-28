@@ -107,16 +107,24 @@ fn partial_and_full_repaints_agree() {
     });
 }
 
+/// Wakes and repainted pixels allowed in a minute at rest.
+const REST: (usize, usize) = (90, 400_000);
+/// The same while pairing, which ends within a minute and has someone
+/// watching.
+const PAIRING: (usize, usize) = (150, 1_000_000);
+
 #[test]
-fn an_idle_screen_rests() {
-    screens(|name, i| {
-        let mut rig = Rig::new(i, &typical());
+fn every_state_rests() {
+    each(|name, mut rig| {
+        let model = rig.ui.model();
+        let pairing = model.hosts.iter().any(|h| h.link == HostLink::Pairing);
+        let (most_wakes, most_pixels) = if pairing { PAIRING } else { REST };
         rig.take_painted();
         let wakes = rig.run(60_000);
-        assert!(wakes <= 90, "{name}: woke {wakes} times in a quiet minute");
+        let pixels = rig.take_painted();
         assert!(
-            rig.take_painted() < 400_000,
-            "{name}: painted too much in a quiet minute"
+            wakes <= most_wakes && pixels < most_pixels,
+            "{name}: woke {wakes} times and painted {pixels} px in a quiet minute"
         );
     });
 }
@@ -298,4 +306,166 @@ fn an_unknown_design_falls_back() {
     ui.set_model(&Model::default(), 1);
     ui.refresh(1);
     assert_eq!(ui.screen(), 0);
+}
+
+fn go_dark(name: &str, rig: &mut Rig) {
+    rig.run(11 * 60_000);
+    assert_eq!(rig.ui.backlight(rig.now), 0, "{name}: still lit");
+}
+
+#[test]
+fn a_dismissed_low_battery_stays_dismissed_until_it_recovers() {
+    screens(|name, i| {
+        let alert = |r: &Rig| find(r, |t| *t == Target::Alert);
+        let mut m = typical();
+        m.halves[0] = Half::Linked(Some(15));
+        let mut rig = Rig::new(i, &m);
+        let area = alert(&rig).unwrap_or_else(|| panic!("{name}: no warning"));
+        rig.tap_in(area);
+        go_dark(name, &mut rig);
+        for half in [
+            Half::Linked(Some(16)),
+            Half::Linked(Some(15)),
+            Half::Asleep,
+            Half::Linked(None),
+            Half::Linked(Some(14)),
+        ] {
+            m.halves[0] = half;
+            rig.set(&m);
+            rig.run(5_000);
+            assert_eq!(
+                rig.ui.backlight(rig.now),
+                0,
+                "{name}: {half:?} lit the screen"
+            );
+        }
+        m.halves[0] = Half::Linked(Some(60));
+        rig.set(&m);
+        m.halves[0] = Half::Linked(Some(15));
+        rig.set(&m);
+        assert!(
+            rig.ui.backlight(rig.now) > 0,
+            "{name}: a new low did not wake it"
+        );
+        assert!(alert(&rig).is_some(), "{name}: a new low did not warn");
+    });
+}
+
+#[test]
+fn a_low_battery_warning_does_not_flicker_at_the_threshold() {
+    screens(|name, i| {
+        let alert = |r: &Rig| find(r, |t| *t == Target::Alert);
+        let mut m = typical();
+        m.halves[1] = Half::Linked(Some(15));
+        let mut rig = Rig::new(i, &m);
+        for p in [16, 15, 16, 20] {
+            m.halves[1] = Half::Linked(Some(p));
+            rig.set(&m);
+            assert!(alert(&rig).is_some(), "{name}: gone at {p}%");
+        }
+        m.halves[1] = Half::Linked(Some(30));
+        rig.set(&m);
+        assert_eq!(alert(&rig), None, "{name}: still there after charging");
+    });
+}
+
+#[test]
+fn a_dark_screen_lights_only_for_a_warning_it_shows() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        go_dark(name, &mut rig);
+        let mut lost = typical();
+        lost.halves[1] = Half::Lost;
+        rig.set(&lost);
+        rig.run(1_000);
+        rig.set(&typical());
+        rig.run(10_000);
+        assert_eq!(rig.ui.backlight(rig.now), 0, "{name}: a dropout lit it");
+        rig.set(&lost);
+        rig.run(3_000);
+        assert_eq!(
+            rig.ui.backlight(rig.now),
+            0,
+            "{name}: lit before the warning"
+        );
+        rig.run(2_000);
+        assert!(
+            rig.ui.backlight(rig.now) > 0,
+            "{name}: the warning stayed dark"
+        );
+        assert!(find(&rig, |t| *t == Target::Alert).is_some(), "{name}");
+    });
+}
+
+#[test]
+fn a_dismissed_lost_half_stays_dismissed_until_it_links() {
+    screens(|name, i| {
+        let alert = |r: &Rig| find(r, |t| *t == Target::Alert);
+        let mut m = typical();
+        m.halves[0] = Half::Lost;
+        let mut rig = Rig::new(i, &m);
+        let area = alert(&rig).unwrap_or_else(|| panic!("{name}: no warning"));
+        rig.tap_in(area);
+        for half in [Half::Searching, Half::Asleep, Half::Lost] {
+            m.halves[0] = half;
+            rig.set(&m);
+            rig.run(5_000);
+            assert_eq!(alert(&rig), None, "{name}: back after {half:?}");
+        }
+    });
+}
+
+#[test]
+fn the_layer_in_use_shows_even_above_the_layers_with_keys() {
+    screens(|name, i| {
+        let mut m = typical();
+        m.layer = 6;
+        m.layer_names[6] = "Fn".try_into().unwrap_or_default();
+        let rig = Rig::new(i, &m);
+        assert!(
+            rig.ui.scene().texts().any(|(_, t)| t == "Fn"),
+            "{name}: shows another layer"
+        );
+    });
+}
+
+#[test]
+fn choosing_the_same_design_keeps_the_switcher_page() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        rig.swipe(0, -90);
+        rig.swipe(-90, 0);
+        let before = rig.panel.clone();
+        rig.ui.set_screen(i);
+        rig.settle();
+        assert!(rig.panel == before, "{name}: the page changed");
+    });
+}
+
+#[test]
+fn a_computer_waiting_to_pair_looks_different_from_a_free_place() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        rig.swipe(0, -90);
+        for _ in 0..SCREENS[usize::from(i)].switcher_pages() {
+            if find(&rig, |t| *t == Target::Host(4)).is_some() {
+                break;
+            }
+            rig.swipe(-90, 0);
+        }
+        let area = target(&rig, |t| *t == Target::Host(4));
+        let pixels = |r: &Rig| {
+            (area.y..area.bottom())
+                .flat_map(|y| {
+                    let at = y as usize * WIDTH as usize + area.x as usize;
+                    r.panel[at..at + area.w as usize].to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+        let free = pixels(&rig);
+        let mut m = typical();
+        m.hosts[4].link = HostLink::Pairing;
+        rig.set(&m);
+        assert!(pixels(&rig) != free, "{name}: pairing looks free");
+    });
 }

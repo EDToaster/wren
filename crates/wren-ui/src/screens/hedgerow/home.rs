@@ -125,9 +125,10 @@ struct Bays {
 impl Bays {
     /// Up to four bays in a row that include `active`. One layer below it
     /// stays in view where possible, so touch can step down as well as up.
+    /// `active` may be above the layers with keys: it is still the layer in use.
     fn new(model: &Model, active: u8) -> Self {
-        let count = model.layer_count.clamp(1, LAYERS as u8);
-        let active = active.min(count - 1);
+        let active = active.min(LAYERS as u8 - 1);
+        let count = model.layer_count.max(active + 1).clamp(1, LAYERS as u8);
         let shown = count.min(MAX_BAYS);
         Self {
             first: active.saturating_sub(1).min(count - shown),
@@ -271,7 +272,8 @@ fn bird(cx: &Cx<'_>, s: &mut Scene, bays: &Bays) {
             _ => flip,
         };
     }
-    if cx.model.link() == HostLink::Connecting && cx.blink(160) {
+    // It flutters when a connection starts, then waits quietly.
+    if cx.model.link() == HostLink::Connecting && cx.fresh(cx.link_age) && cx.blink(160) {
         y -= FLUTTER;
     }
     if cx.keys != 0 {
@@ -393,7 +395,7 @@ fn host_line(cx: &Cx<'_>, s: &mut Scene, host: u8, x: i16, bright: bool) {
             t,
         );
     } else if link == HostLink::Connecting {
-        parts::dots(cx, s, (at + GAP, ROUTE_BASE), CREAM, MOSS);
+        parts::dots(cx, s, (at + GAP, ROUTE_BASE), (CREAM, MOSS), link);
     }
 }
 

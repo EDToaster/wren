@@ -20,6 +20,12 @@ const PEEK_MS: u64 = 3_200;
 const KEY_MS: u64 = 90;
 /// A half that drops out briefly is not worth a warning.
 const LOST_MS: u64 = 4_000;
+/// A low battery warning ends only above this level, so it does not
+/// flicker at the threshold.
+const RECOVERED: u8 = Battery::LOW + 5;
+/// How long a lasting state (connecting, a warning) may animate before it
+/// holds still.
+const FRESH_MS: u64 = 3_000;
 /// Between animation frames.
 const FRAME_MS: u64 = 33;
 /// Typing speed is averaged over this many half seconds.
@@ -123,6 +129,10 @@ pub struct Cx<'a> {
     pub host_age: u64,
     /// Milliseconds since the finger last went down.
     pub touch_age: u64,
+    /// Milliseconds since the computer, or the link of any computer, changed.
+    pub link_age: u64,
+    /// Milliseconds since `alert` changed.
+    pub alert_age: u64,
     now: u64,
     wake: Cell<u64>,
 }
@@ -146,16 +156,35 @@ impl Cx<'_> {
 
     /// Alternates every `ms`: `false`, `true`, `false`, and so on. Only call
     /// it while the blinking thing is visible; each change costs a redraw.
+    /// `blink(0)` is always `false`.
     pub fn blink(&self, ms: u64) -> bool {
+        if ms == 0 {
+            return false;
+        }
         self.wake_in(ms - self.now % ms);
         self.now / ms % 2 == 1
     }
 
-    /// `true` for `on` ms once every `every` ms.
+    /// `true` for `on` ms once every `every` ms. `pulse(0, _)` is always
+    /// `false`.
     pub fn pulse(&self, every: u64, on: u64) -> bool {
+        if every == 0 || on == 0 {
+            return false;
+        }
         let t = self.now % every;
         self.wake_in(if t < on { on - t } else { every - t });
         t < on
+    }
+
+    /// Whether a state that began `age` ms ago, such as `link_age` or
+    /// `alert_age`, is new enough to animate. Asks for a frame when it stops
+    /// being so, for the still picture.
+    pub fn fresh(&self, age: u64) -> bool {
+        if age >= FRESH_MS {
+            return false;
+        }
+        self.wake_in(FRESH_MS - age);
+        true
     }
 
     /// The layer is locked from the screen rather than held on a key.
@@ -174,10 +203,56 @@ struct Finger {
     spent: bool,
 }
 
+/// Warnings about one half.
 #[derive(Clone, Copy, Default)]
 struct HalfWatch {
     lost_at: Option<u64>,
-    dismissed: bool,
+    /// The warning about losing it was dismissed; until it links again.
+    lost_dismissed: bool,
+    /// Last known level while the battery is low, until it recovers.
+    low: Option<u8>,
+    /// The low battery warning was dismissed; until it recovers.
+    low_dismissed: bool,
+}
+
+impl HalfWatch {
+    fn update(&mut self, half: Half, now: u64) {
+        if half == Half::Lost {
+            self.lost_at.get_or_insert(now);
+        } else {
+            self.lost_at = None;
+        }
+        if let Half::Linked(level) = half {
+            self.lost_dismissed = false;
+            match level {
+                Some(p) if p <= Battery::LOW || (self.low.is_some() && p <= RECOVERED) => {
+                    self.low = Some(p);
+                }
+                Some(_) => {
+                    self.low = None;
+                    self.low_dismissed = false;
+                }
+                // Asleep, searching or an unknown level changes nothing.
+                None => {}
+            }
+        }
+    }
+
+    fn lost(&self, now: u64) -> bool {
+        !self.lost_dismissed && self.lost_at.is_some_and(|t| now >= t + LOST_MS)
+    }
+
+    fn low(&self) -> Option<u8> {
+        self.low.filter(|_| !self.low_dismissed)
+    }
+}
+
+/// What a warning is about, whatever the level.
+fn topic(alert: Option<Alert>) -> Option<(Side, AlertKind)> {
+    alert.map(|a| match a.kind {
+        AlertKind::Low(_) => (a.side, AlertKind::Low(0)),
+        kind => (a.side, kind),
+    })
 }
 
 /// The screen of one dongle: feed it the model and touches, then paint.
@@ -194,12 +269,16 @@ pub struct Ui {
     opened_at: u64,
     peek_until: u64,
     halves: [HalfWatch; 2],
+    /// The warning last drawn, and when it changed.
+    shown_alert: Option<Alert>,
+    alert_at: u64,
     flash: (u64, u64),
     presses: [u8; WPM_SLOTS],
     press_slot: u64,
     last_layer: u8,
     layer_at: u64,
     host_at: u64,
+    link_at: u64,
     touch_at: u64,
     active_at: u64,
     /// Backlight in percent, and minutes idle before it turns off (0: never).
@@ -230,6 +309,8 @@ impl Ui {
             opened_at: 0,
             peek_until: 0,
             halves: [HalfWatch::default(); 2],
+            shown_alert: None,
+            alert_at: 0,
             flash: (0, 0),
             presses: [0; WPM_SLOTS],
             press_slot: 0,
@@ -237,6 +318,7 @@ impl Ui {
             // Far enough back that nothing animates at boot.
             layer_at: 0,
             host_at: 0,
+            link_at: 0,
             touch_at: 0,
             active_at: 0,
             brightness: 80,
@@ -249,12 +331,15 @@ impl Ui {
 
     /// Picks the design by index into [`SCREENS`]; out of range means 0.
     pub fn set_screen(&mut self, screen: u8) {
-        self.screen = if usize::from(screen) < SCREENS.len() {
+        let screen = if usize::from(screen) < SCREENS.len() {
             screen
         } else {
             0
         };
-        self.page = 0;
+        if screen != self.screen {
+            self.screen = screen;
+            self.page = 0;
+        }
     }
 
     /// The design in use, as an index into [`SCREENS`].
@@ -288,6 +373,11 @@ impl Ui {
         if model.host != old.host {
             self.host_at = now;
         }
+        if model.host != old.host
+            || (model.hosts.iter().zip(&old.hosts)).any(|(a, b)| a.link != b.link)
+        {
+            self.link_at = now;
+        }
         if model.keys != old.keys
             || model.layer != old.layer
             || model.host != old.host
@@ -295,23 +385,8 @@ impl Ui {
         {
             self.active_at = now;
         }
-        for (i, watch) in self.halves.iter_mut().enumerate() {
-            let (was, is) = (self.model.halves[i], model.halves[i]);
-            if is == Half::Lost {
-                watch.lost_at.get_or_insert(now);
-            } else {
-                watch.lost_at = None;
-            }
-            // A new problem, or the end of one, warns afresh.
-            let bad = |h: Half| {
-                matches!(h, Half::Lost) as u8 + 2 * matches!(h.battery(), Battery::Low(_)) as u8
-            };
-            if bad(was) != bad(is) {
-                watch.dismissed = false;
-                if bad(is) != 0 {
-                    self.active_at = now;
-                }
-            }
+        for (watch, half) in self.halves.iter_mut().zip(model.halves) {
+            watch.update(half, now);
         }
         self.model.clone_from(model);
     }
@@ -538,49 +613,53 @@ impl Ui {
                 }
             }
             Some(Target::Host(_)) | None => {}
-            Some(Target::Alert) => {
-                if let Some(a) = self.alert(self.active_at) {
-                    self.halves[a.side as usize].dismissed = true;
-                    if a.kind == AlertKind::BothLost {
-                        self.halves = self.halves.map(|w| HalfWatch {
-                            dismissed: true,
-                            ..w
-                        });
-                    }
-                }
-            }
+            Some(Target::Alert) => self.dismiss(),
             Some(Target::Send(c)) => self.send(c),
         }
     }
 
+    /// The warning to show: a lost half first, then a low battery.
     fn alert(&self, now: u64) -> Option<Alert> {
         let sides = [Side::Left, Side::Right];
-        let find = |want_lost: bool| {
-            sides.into_iter().find_map(|side| {
-                let (half, watch) = (self.model.halves[side as usize], self.halves[side as usize]);
-                let kind = match (half, half.battery()) {
-                    (Half::Lost, _)
-                        if want_lost && watch.lost_at.is_some_and(|t| now >= t + LOST_MS) =>
-                    {
-                        AlertKind::Lost
-                    }
-                    (_, Battery::Low(p)) if !want_lost => AlertKind::Low(p),
-                    _ => return None,
-                };
-                (!watch.dismissed).then_some(Alert { side, kind })
-            })
-        };
-        let lost = find(true).map(|a| Alert {
-            kind: if (self.halves.iter())
-                .all(|w| !w.dismissed && w.lost_at.is_some_and(|t| now >= t + LOST_MS))
-            {
-                AlertKind::BothLost
-            } else {
-                a.kind
-            },
-            ..a
+        if self.halves.iter().all(|w| w.lost(now)) {
+            return Some(Alert {
+                side: Side::Left,
+                kind: AlertKind::BothLost,
+            });
+        }
+        let lost = sides
+            .into_iter()
+            .find(|s| self.halves[*s as usize].lost(now));
+        let lost = lost.map(|side| Alert {
+            side,
+            kind: AlertKind::Lost,
         });
-        lost.or_else(|| find(false))
+        lost.or_else(|| {
+            sides.into_iter().find_map(|side| {
+                let p = self.halves[side as usize].low()?;
+                (self.model.halves[side as usize] != Half::Lost).then_some(Alert {
+                    side,
+                    kind: AlertKind::Low(p),
+                })
+            })
+        })
+    }
+
+    /// Hides the warning on show until its problem ends.
+    fn dismiss(&mut self) {
+        let Some(a) = self.alert(self.active_at) else {
+            return;
+        };
+        let watch = &mut self.halves[a.side as usize];
+        match a.kind {
+            AlertKind::Low(_) => watch.low_dismissed = true,
+            AlertKind::Lost => watch.lost_dismissed = true,
+            AlertKind::BothLost => {
+                for w in &mut self.halves {
+                    w.lost_dismissed = true;
+                }
+            }
+        }
     }
 
     /// Backlight in percent. It is off while the computer sleeps, while
@@ -610,9 +689,23 @@ impl Ui {
         {
             self.close();
         }
+        let alert = self.alert(now);
+        if topic(alert) != topic(self.shown_alert) {
+            self.alert_at = now;
+            if alert.is_some() {
+                self.active_at = now;
+            }
+        }
+        self.shown_alert = alert;
         if self.backlight(now) == 0 {
-            // Nobody can see it: no redraws until something happens.
-            return None;
+            // Nobody can see it: no redraws until something happens, or a
+            // lost half is due a warning.
+            let due = self.halves.iter().filter(|w| !w.lost_dismissed);
+            return due
+                .filter_map(|w| w.lost_at)
+                .map(|t| t + LOST_MS)
+                .filter(|t| *t > now)
+                .min();
         }
         self.age_presses(now);
         let typed: u32 = self.presses.iter().map(|n| u32::from(*n)).sum();
@@ -629,7 +722,7 @@ impl Ui {
             finger: self.finger.as_ref().map(|f| f.now),
             drag: self.drag(),
             peek,
-            alert: self.alert(now),
+            alert,
             keys: self.model.keys | if now < self.flash.1 { self.flash.0 } else { 0 },
             // Five keys to a word, over five seconds; a stray key is not typing.
             wpm: if typed < 3 {
@@ -641,6 +734,8 @@ impl Ui {
             layer_age: since(now, self.layer_at),
             host_age: since(now, self.host_at),
             touch_age: since(now, self.touch_at),
+            link_age: since(now, self.link_at),
+            alert_age: since(now, self.alert_at),
             now,
             wake: Cell::new(u64::MAX),
         };
@@ -722,5 +817,54 @@ fn since(now: u64, at: u64) -> u64 {
         u64::MAX / 2
     } else {
         now.saturating_sub(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cx(model: &Model, now: u64) -> Cx<'_> {
+        Cx {
+            model,
+            view: View::Home,
+            page: 0,
+            pressed: None,
+            finger: None,
+            drag: None,
+            peek: false,
+            alert: None,
+            keys: 0,
+            wpm: 0,
+            last_layer: 0,
+            layer_age: 0,
+            host_age: 0,
+            touch_age: 0,
+            link_age: 0,
+            alert_age: 0,
+            now,
+            wake: Cell::new(u64::MAX),
+        }
+    }
+
+    #[test]
+    fn zero_periods_neither_divide_by_zero_nor_wake() {
+        let model = Model::default();
+        let cx = cx(&model, 1_234);
+        assert!(!cx.blink(0));
+        assert!(!cx.pulse(0, 10));
+        assert!(!cx.pulse(100, 0));
+        assert_eq!(cx.wake.get(), u64::MAX);
+    }
+
+    #[test]
+    fn a_fresh_state_asks_for_the_frame_where_it_stops() {
+        let model = Model::default();
+        let soon = cx(&model, 10_000);
+        assert!(soon.fresh(FRESH_MS - 500));
+        assert_eq!(soon.wake.get(), 10_500);
+        let later = cx(&model, 10_000);
+        assert!(!later.fresh(FRESH_MS));
+        assert_eq!(later.wake.get(), u64::MAX);
     }
 }

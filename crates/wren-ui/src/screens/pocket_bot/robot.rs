@@ -1,4 +1,4 @@
-use super::{CREAM, DARK_RED, GOLD, INK, MINT, PAPER, RED, Theme};
+use super::{CREAM, DARK_RED, GOLD, INK, MINT, PAIR_BLINK, PAPER, RED, Theme};
 use crate::{Color, Cx, Dir, HostLink, Rect, Scene, Sprite};
 
 // The visor is a window. The eyes, antenna light and waving hand are
@@ -51,7 +51,11 @@ pub(super) fn warning(cx: &Cx<'_>, s: &mut Scene) {
     s.sprite(
         &BANG,
         palette,
-        (60, 125 + i16::from(cx.blink(320)) * 3),
+        // It bounces as the warning appears, then stands still.
+        (
+            60,
+            125 + i16::from(cx.fresh(cx.alert_age) && cx.blink(320)) * 3,
+        ),
         3,
         false,
     );
@@ -80,7 +84,10 @@ pub(super) fn draw(cx: &Cx<'_>, s: &mut Scene, theme: Theme) {
     s.sprite(&HEAD, head, (x, 96), 4, false);
     s.fill(Rect::new(x + 12, 136, 36, 12), theme.light);
     let antenna = match cx.model.link() {
-        HostLink::Connecting | HostLink::Pairing if cx.blink(260) => GOLD,
+        // Gold while waiting. It blinks as a connection starts, and
+        // slowly through pairing, which ends within a minute.
+        HostLink::Connecting if !cx.fresh(cx.link_age) || cx.blink(260) => GOLD,
+        HostLink::Pairing if cx.blink(PAIR_BLINK) => GOLD,
         HostLink::Away | HostLink::Empty => {
             if base {
                 RED

@@ -143,12 +143,24 @@ pub static STATES: &[(&str, Setup)] = &[
         with(s, |m| (m.layer, m.layer_count) = (7, 8))
     }),
     ("one-layer", |s| with(s, |m| m.layer_count = 1)),
+    ("layer-without-keys", |s| {
+        with(s, |m| (m.layer, m.layer_count) = (6, 4))
+    }),
     ("bluetooth", |s| with(s, |m| m.host = 1)),
     ("connecting", |s| {
         with(s, |m| {
             m.host = 1;
             m.hosts[1].link = HostLink::Connecting;
         })
+    }),
+    ("connecting-starts", |s| {
+        let mut r = with(s, |_| {});
+        let mut m = typical();
+        m.host = 1;
+        m.hosts[1].link = HostLink::Connecting;
+        r.set(&m);
+        r.run(500);
+        r
     }),
     ("away", |s| with(s, |m| m.host = 3)),
     ("mods", |s| {

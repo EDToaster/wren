@@ -66,7 +66,11 @@ fn current(cx: &Cx<'_>, s: &mut Scene) {
         },
     );
     let pairing = m.hosts.iter().any(|h| h.link == HostLink::Pairing);
-    let bob = if pairing && cx.blink(160) { 4 } else { 0 };
+    let bob = if pairing && cx.blink(2 * parts::PAIR_STEP) {
+        4
+    } else {
+        0
+    };
     wren::draw(s, (TOP_WREN.0, TOP_WREN.1 - bob), wren::DARK, false);
     let name = m.host_name(m.host);
     let route = Model::route(m.host);
@@ -170,7 +174,8 @@ fn route_line(
     let total = w + dots.map_or(0, |_| GAP + parts::DOTS_W);
     let x = mid - total / 2;
     s.text(&art::MONO, (x, base), Align::Left, DIM, route);
-    if let Some((color, bg)) = dots {
-        parts::dots(cx, s, (x + w + GAP, base), color, bg);
+    if let Some(colors) = dots {
+        let link = cx.model.hosts[usize::from(host)].link;
+        parts::dots(cx, s, (x + w + GAP, base), colors, link);
     }
 }

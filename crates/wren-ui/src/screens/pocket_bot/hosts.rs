@@ -1,5 +1,5 @@
 use super::{
-    BG, CREAM, GOLD, INK, MINT, PAPER, RED, SILK, STAGE, Theme,
+    BG, CREAM, GOLD, INK, MINT, PAIR_BLINK, PAPER, RED, SILK, STAGE, Theme,
     art::{LARGE, NAME},
 };
 use crate::{Align, Color, Cx, HEIGHT, HostLink, Model, Rect, Round, Scene, Target, WIDTH};
@@ -62,7 +62,8 @@ pub(super) fn bar(cx: &Cx<'_>, s: &mut Scene, theme: Theme) {
             radius: if compact { [0; 4] } else { [12, 12, 30, 30] },
         },
     );
-    let route = if waiting && cx.blink(260) {
+    // Waiting shows steadily once the first few seconds are over.
+    let route = if waiting && (!cx.fresh(cx.link_age) || cx.blink(260)) {
         WAIT
     } else if away {
         RED
@@ -175,7 +176,11 @@ fn computer(cx: &Cx<'_>, s: &mut Scene, area: Rect, h: u8) {
     let label = if empty {
         "Pair"
     } else if link == HostLink::Pairing {
-        if cx.blink(400) { "Wait." } else { "Wait" }
+        if cx.blink(PAIR_BLINK) {
+            "Wait."
+        } else {
+            "Wait"
+        }
     } else {
         &name
     };
@@ -196,7 +201,7 @@ fn computer(cx: &Cx<'_>, s: &mut Scene, area: Rect, h: u8) {
             r.w - 88,
         )
     };
-    let route_color = if link == HostLink::Connecting && cx.blink(260) {
+    let route_color = if link == HostLink::Connecting && cx.fresh(cx.link_age) && cx.blink(260) {
         PAPER
     } else {
         route

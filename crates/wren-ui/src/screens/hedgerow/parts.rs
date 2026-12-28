@@ -1,7 +1,7 @@
 //! Small marks used by both views: batteries and waiting dots.
 
 use super::{AMBER, CREAM, DIM, art};
-use crate::{Battery, Color, Cx, Font, Half, Rect, Round, Scene};
+use crate::{Battery, Color, Cx, Font, Half, HostLink, Rect, Round, Scene};
 
 /// Size of an upright battery, not counting its nub.
 pub const BATTERY: (i16, i16) = (12, 26);
@@ -37,11 +37,27 @@ pub fn battery(s: &mut Scene, (x, y): (i16, i16), half: Half) {
 /// Width of [`dots`].
 pub const DOTS_W: i16 = 18;
 
-/// Three dots that fill up one by one while something is being waited for.
-/// `base` is the text baseline they sit on.
-pub fn dots(cx: &Cx<'_>, s: &mut Scene, (x, base): (i16, i16), color: Color, bg: Color) {
-    // Two blinks, one twice as slow, count 0, 1, 2, 3 and around again.
-    let lit = u8::from(cx.blink(300)) + 2 * u8::from(cx.blink(600));
+/// Steps of the [`dots`] while pairing. Pairing lasts a minute at most,
+/// with someone watching, so they keep counting, slowly.
+pub const PAIR_STEP: u64 = 500;
+/// Steps of the [`dots`] just after a computer starts connecting.
+const CONNECT_STEP: u64 = 300;
+
+/// Three dots that fill up one by one while a computer in state `link` is
+/// being waited for. A connection can take all day, so after a few seconds
+/// they stay lit and still. `base` is the text baseline they sit on.
+pub fn dots(
+    cx: &Cx<'_>,
+    s: &mut Scene,
+    (x, base): (i16, i16),
+    (color, bg): (Color, Color),
+    link: HostLink,
+) {
+    let lit = match link {
+        HostLink::Pairing => counting(cx, PAIR_STEP),
+        _ if cx.fresh(cx.link_age) => counting(cx, CONNECT_STEP),
+        _ => 3,
+    };
     for i in 0..3 {
         let c = if i < lit { color } else { bg.mix(color, 10) };
         s.round(
@@ -53,6 +69,11 @@ pub fn dots(cx: &Cx<'_>, s: &mut Scene, (x, base): (i16, i16), color: Color, bg:
             },
         );
     }
+}
+
+/// Two blinks, one twice as slow, count 0, 1, 2, 3 and around again.
+fn counting(cx: &Cx<'_>, step: u64) -> u8 {
+    u8::from(cx.blink(step)) + 2 * u8::from(cx.blink(2 * step))
 }
 
 /// Fonts for computer names in the strip and on the switcher's top row.
