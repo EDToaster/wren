@@ -1073,6 +1073,29 @@ fn a_key_left_behind_ignores_presses_until_it_is_released() {
     );
 }
 
+/// The keys of a half that drops are let go one by one, and the first can
+/// set off a switch: letting go of F runs the profile key pressed behind it.
+#[test]
+fn a_switch_set_off_by_a_dropout_keeps_the_other_keys_let_go() {
+    let mut rig = Rig::corne();
+    let config = rig.config.clone();
+    let _ = rig.press(F, 0);
+    let _ = rig.press(MO_NAV, 10);
+    let _ = rig.press(G, 20);
+    let out = rig.engine.drop_key(F, 30, &config);
+    assert!(
+        out.system_events.contains(&SystemEvent::BtSelect(1)),
+        "G switches computers"
+    );
+    let _ = rig.engine.leave_host();
+    let _ = rig.engine.drop_key(MO_NAV, 40, &config);
+    let _ = rig.engine.drop_key(G, 50, &config);
+    // The half is back with G still held.
+    assert!(rig.press(G, 60).is_empty());
+    assert!(rig.release(G, 70).is_empty());
+    assert!(!rig.press(G, 80).is_empty() || !rig.release(G, 90).is_empty());
+}
+
 #[test]
 fn a_key_left_behind_is_taken_again_once_seen_up() {
     let mut rig = Rig::corne();

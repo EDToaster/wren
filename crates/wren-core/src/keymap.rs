@@ -565,12 +565,16 @@ impl KeymapEngine {
             self.noted &= !bit;
             return EngineOutputs::new();
         }
-        let down = usize::from(key_index) < MAX_KEYS && self.is_down(key_index);
+        if self.down & bit == 0 {
+            // Already let go, perhaps by a switch that dropping another key
+            // of the half set off. This is no release.
+            return EngineOutputs::new();
+        }
         let carried = self.carried & bit != 0;
         let out = self.handle_key_event(key_index, false, now_ms, config);
         if carried {
             self.left_behind |= bit;
-        } else if down {
+        } else {
             self.lost |= bit;
         }
         out
