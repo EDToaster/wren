@@ -625,3 +625,267 @@ fn a_computer_waiting_to_pair_looks_different_from_a_free_place() {
         assert!(pixels(&rig) != free, "{name}: pairing looks free");
     });
 }
+
+fn press_in(rig: &mut Rig, r: Rect) {
+    rig.press(r.x + r.w / 2, r.y + r.h / 2);
+}
+
+/// Opens the list at the place that is pairing, ready to touch it.
+fn pairing_at_place_four(screen: u8) -> (Rig, Model, Rect) {
+    let mut m = typical();
+    m.hosts[4].link = HostLink::Pairing;
+    let mut rig = Rig::new(screen, &m);
+    let place = switcher_at(&mut rig, screen, 4);
+    commands(&mut rig);
+    (rig, m, place)
+}
+
+#[test]
+fn a_cancel_that_lands_as_pairing_times_out_does_not_pair_again() {
+    screens(|name, i| {
+        // The firmware hands over the model, then the touch queued before it.
+        let (mut rig, mut m, place) = pairing_at_place_four(i);
+        m.hosts[4].link = HostLink::Empty;
+        rig.ui.set_model(&m, rig.now);
+        rig.tap_in(place);
+        assert_eq!(
+            commands(&mut rig),
+            [Command::StopPairing],
+            "{name}: the window ended before the touch arrived"
+        );
+
+        let (mut rig, mut m, place) = pairing_at_place_four(i);
+        press_in(&mut rig, place);
+        m.hosts[4].link = HostLink::Empty;
+        rig.set(&m);
+        rig.run(60);
+        rig.lift();
+        assert_eq!(
+            commands(&mut rig),
+            [Command::StopPairing],
+            "{name}: the window ended under the finger"
+        );
+    });
+}
+
+#[test]
+fn a_cancel_that_lands_as_pairing_succeeds_does_not_replace_or_switch() {
+    screens(|name, i| {
+        for held in [60, 1_000] {
+            let (mut rig, mut m, place) = pairing_at_place_four(i);
+            press_in(&mut rig, place);
+            m.hosts[4].link = HostLink::Ready;
+            rig.set(&m);
+            rig.run(held);
+            rig.lift();
+            let sent = commands(&mut rig);
+            assert!(
+                sent.iter().all(|c| *c == Command::StopPairing),
+                "{name}: held {held} ms and sent {sent:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn closing_the_list_stops_a_pairing_the_model_does_not_show_yet() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        let place = switcher_at(&mut rig, i, 4);
+        rig.tap_in(place);
+        assert_eq!(commands(&mut rig), [Command::Pair(4)], "{name}");
+        rig.swipe(0, 90);
+        assert_eq!(rig.ui.view(), View::Home, "{name}");
+        assert_eq!(commands(&mut rig), [Command::StopPairing], "{name}");
+    });
+}
+
+fn nav(t: &Target) -> bool {
+    matches!(t, Target::Layer | Target::Lock(1))
+}
+
+/// Puts a finger on what `at` finds, applies `change` to the model, and
+/// lets go after `ms`. Returns what was sent from the finger down on.
+fn touch_while(
+    rig: &mut Rig,
+    m: &mut Model,
+    at: impl Fn(&Rig) -> Rect,
+    change: impl Fn(&mut Model),
+    ms: u64,
+) -> Vec<Command> {
+    let r = at(rig);
+    commands(rig);
+    press_in(rig, r);
+    change(m);
+    rig.set(m);
+    rig.run(ms);
+    rig.lift();
+    commands(rig)
+}
+
+#[test]
+fn a_tap_whose_meaning_changes_under_the_finger_does_nothing() {
+    screens(|name, i| {
+        let host = |h: u8| move |r: &Rig| target(r, |t| *t == Target::Host(h));
+        for (what, h, link) in [
+            ("a free place paired elsewhere", 4, HostLink::Ready),
+            ("a computer forgotten", 2, HostLink::Empty),
+        ] {
+            let change = |m: &mut Model| m.hosts[usize::from(h)].link = link;
+            let mut m = typical();
+            let mut rig = Rig::new(i, &m);
+            switcher_at(&mut rig, i, h);
+            let sent = touch_while(&mut rig, &mut m, host(h), change, 60);
+            assert_eq!(sent, [], "{name}: {what}");
+        }
+
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        let at = |r: &Rig| target(r, nav);
+        let sent = touch_while(&mut rig, &mut m, at, |m| (m.layer, m.locked) = (1, 1), 60);
+        assert_eq!(sent, [], "{name}: the layer locked meanwhile");
+
+        let mut m = typical();
+        m.halves[0] = Half::Linked(Some(15));
+        let mut rig = Rig::new(i, &m);
+        let at = |r: &Rig| target(r, |t| *t == Target::Alert);
+        let change = |m: &mut Model| m.halves = [Half::Linked(Some(80)), Half::Linked(Some(10))];
+        touch_while(&mut rig, &mut m, at, change, 60);
+        assert!(
+            find(&rig, |t| *t == Target::Alert).is_some(),
+            "{name}: dismissed a warning that replaced the one touched"
+        );
+
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        rig.drag(-90, 0);
+        m.host = 1;
+        rig.set(&m);
+        rig.lift();
+        assert_eq!(
+            commands(&mut rig),
+            [],
+            "{name}: the computer changed mid-swipe"
+        );
+    });
+}
+
+#[test]
+fn a_hold_whose_meaning_changes_before_it_is_due_does_nothing() {
+    screens(|name, i| {
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        switcher_at(&mut rig, i, 2);
+        let at = |r: &Rig| target(r, |t| *t == Target::Host(2));
+        let forget = |m: &mut Model| m.hosts[2].link = HostLink::Empty;
+        let sent = touch_while(&mut rig, &mut m, at, forget, 1_000);
+        assert_eq!(
+            sent,
+            [],
+            "{name}: the computer was forgotten under the finger"
+        );
+    });
+}
+
+/// What typing does to the model all the time.
+fn type_a_key(m: &mut Model) {
+    m.keys ^= 1 << 7;
+    if let Half::Linked(Some(p)) = &mut m.halves[0] {
+        *p -= 1;
+    }
+}
+
+#[test]
+fn touches_still_work_while_typing_changes_the_model() {
+    screens(|name, i| {
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        let sent = touch_while(&mut rig, &mut m, |r| target(r, nav), type_a_key, 60);
+        assert_eq!(sent, [Command::LockLayer(1)], "{name}: tap a layer");
+
+        let host = |r: &Rig| target(r, |t| *t == Target::Host(2));
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        switcher_at(&mut rig, i, 2);
+        let sent = touch_while(&mut rig, &mut m, host, type_a_key, 60);
+        assert_eq!(sent, [Command::SelectHost(2)], "{name}: tap a computer");
+        assert_eq!(rig.ui.view(), View::Home, "{name}");
+
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        switcher_at(&mut rig, i, 2);
+        let sent = touch_while(&mut rig, &mut m, host, type_a_key, 1_000);
+        assert_eq!(sent, [Command::Pair(2)], "{name}: hold a computer");
+
+        let mut m = typical();
+        m.halves[0] = Half::Linked(Some(15));
+        let mut rig = Rig::new(i, &m);
+        let alert = |r: &Rig| target(r, |t| *t == Target::Alert);
+        touch_while(&mut rig, &mut m, alert, type_a_key, 60);
+        assert_eq!(find(&rig, |t| *t == Target::Alert), None, "{name}: dismiss");
+
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        rig.drag(-90, 0);
+        type_a_key(&mut m);
+        rig.set(&m);
+        rig.lift();
+        assert_eq!(
+            commands(&mut rig),
+            [Command::SelectHost(1)],
+            "{name}: swipe"
+        );
+    });
+}
+
+#[test]
+fn a_touch_asks_to_look_for_a_missing_half_once() {
+    screens(|name, i| {
+        for half in [Half::Lost, Half::Searching] {
+            let mut m = typical();
+            m.halves[1] = half;
+            let mut rig = Rig::new(i, &m);
+            commands(&mut rig);
+            rig.drag(0, 90);
+            rig.lift();
+            let wakes = commands(&mut rig);
+            let wakes = wakes.iter().filter(|c| **c == Command::Wake).count();
+            assert_eq!(wakes, 1, "{name}: {half:?}");
+        }
+    });
+}
+
+#[test]
+fn a_swipe_that_wakes_the_screen_never_switches() {
+    screens(|name, i| {
+        // The queue overflows partway, and the rest of the swipe arrives as
+        // a new contact on a screen that is lit by now.
+        let mut rig = Rig::new(i, &typical());
+        go_dark(name, &mut rig);
+        let (x, y) = (WIDTH / 2 + 45, HEIGHT / 2);
+        for step in 0..=8 {
+            if step == 3 {
+                rig.ui.cancel_touch();
+            }
+            rig.press(x - 90 * step / 8, y);
+            rig.run(12);
+        }
+        rig.lift();
+        assert_eq!(commands(&mut rig), [Command::Wake], "{name}: with a cancel");
+        rig.swipe(-90, 0);
+        assert_eq!(
+            commands(&mut rig),
+            [Command::SelectHost(1)],
+            "{name}: the next swipe"
+        );
+
+        // A key press reaches the screen just before the older touch.
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        go_dark(name, &mut rig);
+        type_a_key(&mut m);
+        rig.ui.set_model(&m, rig.now);
+        rig.swipe(-90, 0);
+        assert_eq!(commands(&mut rig), [Command::Wake], "{name}: after a key");
+    });
+}
