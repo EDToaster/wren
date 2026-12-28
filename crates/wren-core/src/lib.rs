@@ -6,6 +6,8 @@
 //! next instant it needs to run through a `next_deadline_ms` method, so the
 //! firmware can sleep on interrupts and one-shot timers instead of polling.
 //!
+//! - [`bond_note`]: [`BondNote`], a value saved next to a bond that only
+//!   counts for that bond.
 //! - [`config`]: [`DynamicConfig`], the runtime-editable keymap, hold-tap
 //!   profiles, combos and power policy, with validation and flash
 //!   serialization.
@@ -44,6 +46,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod bond_note;
 pub mod config;
 pub mod corne;
 pub mod debounce;
@@ -58,6 +61,7 @@ pub mod rpc_handler;
 /// Re-export of the wire protocol crate the engine is built on.
 pub use wren_protocol as protocol;
 
+pub use bond_note::{BondNote, crc32};
 pub use config::{ConfigError, DynamicConfig, Layers};
 pub use corne::{CorneMatrixMap, SplitHalf};
 pub use debounce::{DebounceEvent, DebounceEvents, Debouncer};

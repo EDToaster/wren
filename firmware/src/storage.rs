@@ -16,12 +16,14 @@
 //! | `0x10 \| bank << 3 \| index` | Config blob fragment `index` of bank `0..=1` |
 //! | `0x20 + slot` | `trouble_host::BondInformation`, slots `0..=5` |
 //! | `0x30 + slot` | Split peer `trouble_host::Address`, slots `0..=1` |
-//! | `0x40 + slot` | HOGP CCCD subscription mask (`u8`) of host slot `0..=3` |
-//! | `0x48 + slot` | Host slot `0..=3`'s last trusted link came from a private address (`bool`) |
+//! | `0x40 + slot` | HOGP CCCD subscription mask of host slot `0..=3` (`BondNote<u8>`) |
+//! | `0x48 + slot` | Host slot `0..=3`'s last trusted link came from a private address (`BondNote<bool>`) |
 //! | `0x50` | `wren_protocol::DisplaySettings`, saved along with the config |
 //!
 //! Bond slots `0..=3` belong to the BLE host profiles and slots `4..=5` to the
-//! split links (`4 + split slot`).
+//! split links (`4 + split slot`). The notes kept for a host slot only count
+//! for the bond they were written with (see [`wren_core::bond_note`]), so a
+//! new bond never inherits them, whatever a power cut leaves behind.
 //!
 //! # Atomic config updates
 //!
@@ -45,7 +47,7 @@ use sequential_storage::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use trouble_host::{Address, BondInformation};
-use wren_core::DynamicConfig;
+use wren_core::{BondNote, DynamicConfig, crc32};
 use wren_protocol::DisplaySettings;
 
 /// The store shared between the tasks that persist config and bonds.
@@ -403,40 +405,18 @@ impl Store {
         self.put(StorageKey::bond(slot), bond).await.is_ok()
     }
 
-    /// Stores `bond` in `slot` for a new peer. For host slots the previous
-    /// peer's CCCD mask and address privacy record go first, so the new one
-    /// does not inherit them; the old bond is kept if that fails.
-    pub async fn replace_bond(&mut self, slot: u8, bond: &BondInformation) -> bool {
-        if slot >= BOND_SLOTS {
-            return false;
-        }
-        if slot < HOST_SLOTS
-            && (self.remove(StorageKey::host_cccd(slot)).await.is_err()
-                || self.remove(StorageKey::host_private(slot)).await.is_err())
-        {
-            return false;
-        }
-        self.save_bond(slot, bond).await
-    }
-
-    /// Deletes the bond in `slot`. Clearing an empty slot succeeds.
-    ///
-    /// For host slots the CCCD mask and the address privacy record are
-    /// deleted first, and the bond is kept if that fails: a power cut can
-    /// then leave a bond without subscriptions (restored on the next write by
-    /// the host), but never a newer pairing in this slot inheriting the old
-    /// host's subscriptions.
+    /// Deletes the bond in `slot`. Clearing an empty slot succeeds. The
+    /// notes of a host slot go too, to spare the space; ones left behind
+    /// would not count for another bond anyway.
     pub async fn clear_bond(&mut self, slot: u8) -> bool {
-        if slot >= BOND_SLOTS {
+        if slot >= BOND_SLOTS || self.remove(StorageKey::bond(slot)).await.is_err() {
             return false;
         }
-        if slot < HOST_SLOTS
-            && (self.remove(StorageKey::host_cccd(slot)).await.is_err()
-                || self.remove(StorageKey::host_private(slot)).await.is_err())
-        {
-            return false;
+        if slot < HOST_SLOTS {
+            let _ = self.remove(StorageKey::host_cccd(slot)).await;
+            let _ = self.remove(StorageKey::host_private(slot)).await;
         }
-        self.remove(StorageKey::bond(slot)).await.is_ok()
+        true
     }
 
     // ----- HOGP CCCD subscriptions ----------------------------------------
@@ -444,25 +424,14 @@ impl Store {
     /// The persisted CCCD subscription mask of host slot `slot` (`0..=3`).
     /// `Ok(None)` only if none is stored; flash or decode failures are `Err`.
     pub async fn try_load_host_cccd(&mut self, slot: u8) -> Result<Option<u8>, StorageError> {
-        if slot >= HOST_SLOTS {
-            return Err(StorageError::InvalidSlot);
-        }
-        self.get(StorageKey::host_cccd(slot)).await
+        self.note(slot, StorageKey::host_cccd(slot)).await
     }
 
     /// Persists the CCCD subscription mask of host slot `slot` (`0..=3`).
     /// An unchanged mask is not rewritten, sparing the flash.
     pub async fn save_host_cccd(&mut self, slot: u8, mask: u8) -> bool {
-        if slot >= HOST_SLOTS {
-            return false;
-        }
-        let key = StorageKey::host_cccd(slot);
-        if let Ok(Some(stored)) = self.get::<u8>(key).await
-            && stored == mask
-        {
-            return true;
-        }
-        self.put(key, &mask).await.is_ok()
+        self.save_note(slot, StorageKey::host_cccd(slot), mask)
+            .await
     }
 
     // ----- Host address privacy --------------------------------------------
@@ -470,10 +439,7 @@ impl Store {
     /// Whether the host of slot `slot` (`0..=3`) last connected from a
     /// private address, if that was recorded.
     pub async fn load_host_private(&mut self, slot: u8) -> Option<bool> {
-        if slot >= HOST_SLOTS {
-            return None;
-        }
-        self.get(StorageKey::host_private(slot))
+        self.note(slot, StorageKey::host_private(slot))
             .await
             .ok()
             .flatten()
@@ -482,16 +448,53 @@ impl Store {
     /// Records whether the host of slot `slot` (`0..=3`) connected from a
     /// private address. An unchanged value is not rewritten.
     pub async fn save_host_private(&mut self, slot: u8, private: bool) -> bool {
+        self.save_note(slot, StorageKey::host_private(slot), private)
+            .await
+    }
+
+    /// The note at `key` for the bond in host slot `slot`. `Ok(None)` if
+    /// there is none for that bond; flash and decode failures are `Err`.
+    async fn note<T: DeserializeOwned>(
+        &mut self,
+        slot: u8,
+        key: StorageKey,
+    ) -> Result<Option<T>, StorageError> {
+        if slot >= HOST_SLOTS {
+            return Err(StorageError::InvalidSlot);
+        }
+        let Some(note) = self.get::<BondNote<T>>(key).await? else {
+            return Ok(None);
+        };
+        let bond = self
+            .map
+            .fetch_item::<&[u8]>(&mut self.data.0, &StorageKey::bond(slot))
+            .await?;
+        Ok(bond.and_then(|bond| note.value_for(bond)))
+    }
+
+    /// Saves `value` at `key` for the bond in host slot `slot`. An
+    /// unchanged note is not rewritten, sparing the flash.
+    async fn save_note<T: Serialize + DeserializeOwned + PartialEq + Copy>(
+        &mut self,
+        slot: u8,
+        key: StorageKey,
+        value: T,
+    ) -> bool {
         if slot >= HOST_SLOTS {
             return false;
         }
-        let key = StorageKey::host_private(slot);
-        if let Ok(Some(stored)) = self.get::<bool>(key).await
-            && stored == private
-        {
+        let bond = self
+            .map
+            .fetch_item::<&[u8]>(&mut self.data.0, &StorageKey::bond(slot))
+            .await;
+        let Ok(Some(bond)) = bond else {
+            return false;
+        };
+        let note = BondNote::new(bond, value);
+        if self.get::<BondNote<T>>(key).await.ok().flatten() == Some(note) {
             return true;
         }
-        self.put(key, &private).await.is_ok()
+        self.put(key, &note).await.is_ok()
     }
 
     // ----- Split peers ----------------------------------------------------
@@ -565,16 +568,4 @@ impl Store {
         self.map.remove_item(&mut self.data.0, &key).await?;
         Ok(())
     }
-}
-
-/// CRC-32 (IEEE 802.3, reflected, init and xorout `0xFFFFFFFF`).
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
 }

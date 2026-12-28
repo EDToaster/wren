@@ -458,7 +458,7 @@ impl Guard {
             return Trust::Failed;
         }
         let marked = stored_marker(&held);
-        let saved = store.lock().await.replace_bond(self.slot, &held).await;
+        let saved = store.lock().await.save_bond(self.slot, &held).await;
         if saved && stack.add_bond_information(marked.clone()).is_ok() {
             if let Some(old) = self.stored.take()
                 && !old.identity.match_identity(&held.identity)
