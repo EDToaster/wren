@@ -37,7 +37,6 @@ const MO_NAV: u8 = 40;
 
 // Positions of nav layer keys.
 const NAV_BT_SEL_0: u8 = 5;
-const NAV_BT_CLR: u8 = 6;
 const NAV_MINUS: u8 = 7;
 const NAV_LEFT: u8 = 19;
 /// `&kp LS(N9)`.
@@ -680,13 +679,14 @@ fn system_keys_queue_system_events() {
     rig.set_key(1, Q, Action::OutputToggle);
     rig.set_key(1, W, Action::Bootloader);
     rig.set_key(1, E, Action::SleepNow);
+    rig.set_key(1, R, Action::BtClear);
     let _ = rig.press(MO_NAV, 0);
 
     let cases = [
         (NAV_BT_SEL_0, SystemEvent::BtSelect(0)),
         (17, SystemEvent::BtSelect(1)),
         (29, SystemEvent::BtSelect(2)),
-        (NAV_BT_CLR, SystemEvent::BtClear),
+        (R, SystemEvent::BtClear),
         (Q, SystemEvent::OutputToggle),
         (W, SystemEvent::Bootloader(None)),
         (E, SystemEvent::SleepNow),
@@ -699,6 +699,36 @@ fn system_keys_queue_system_events() {
         // The event fires on press only.
         let out = rig.release(key, at + 50);
         assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn factory_system_layer_needs_both_layer_keys() {
+    let cases = [
+        (11, SystemEvent::BtClear),
+        (23, SystemEvent::Bootloader(Some(Component::Left))),
+        (35, SystemEvent::Bootloader(Some(Component::Right))),
+    ];
+    for (first, second) in [(MO_NAV, MO_NUM), (MO_NUM, MO_NAV)] {
+        for (key, event) in cases {
+            let mut rig = Rig::corne();
+
+            // One layer key alone never reaches a system key.
+            let _ = rig.press(first, 0);
+            assert!(rig.press(key, 10).system_events.is_empty());
+            let _ = rig.release(key, 20);
+
+            let _ = rig.press(second, 30);
+            assert_eq!(rig.press(key, 40).system_events.as_slice(), [event]);
+            let _ = rig.release(key, 50);
+
+            // Releasing the second key leaves the system layer.
+            let _ = rig.release(second, 60);
+            assert!(rig.press(key, 70).system_events.is_empty());
+            let _ = rig.release(key, 80);
+            let _ = rig.release(first, 90);
+            assert!(rig.engine.is_idle());
+        }
     }
 }
 
@@ -814,6 +844,8 @@ fn momentary_layer_is_active_while_held() {
 #[test]
 fn transparent_falls_through_to_the_next_lower_active_layer() {
     let mut rig = Rig::corne();
+    // Reach num, not the system layer, with nav held.
+    rig.set_key(1, MO_NUM, Action::Transparent);
 
     // Nav has `&trans` at the position of `O`.
     let _ = rig.press(MO_NAV, 0);
@@ -908,6 +940,8 @@ fn toggle_layer_stays_on_until_toggled_again() {
 #[test]
 fn toggled_and_momentary_layers_combine() {
     let mut rig = Rig::corne();
+    // Reach num, not the system layer, with nav on.
+    rig.set_key(1, MO_NUM, Action::Transparent);
     rig.set_key(0, Q, Action::ToggleLayer(1));
 
     let _ = rig.tap(Q, 0);

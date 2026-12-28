@@ -11,10 +11,13 @@
 //!          36 37 38         39 40 41
 //! ```
 //!
-//! The factory keymap mirrors `config/corne.keymap` of
-//! `EDToaster/edtoaster-zmk-keymaps` key for key.
+//! The factory keymap started as `config/corne.keymap` of
+//! `EDToaster/edtoaster-zmk-keymaps`. It adds a system layer, reached by
+//! holding both layer keys, that holds the bootloader keys and `BtClear`.
 
-use wren_protocol::{Action, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_KEYS, Modifiers};
+use wren_protocol::{
+    Action, Component, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_KEYS, Modifiers,
+};
 
 /// Which half of a split keyboard a matrix position belongs to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -154,6 +157,10 @@ pub const LAYER_NAV: u8 = 1;
 /// Index of the factory number layer (`num`, display name "Raise").
 pub const LAYER_NUM: u8 = 2;
 
+/// Index of the factory system layer: hold the [`LAYER_NAV`] or [`LAYER_NUM`]
+/// key, then the other one. It stays active until the second key is released.
+pub const LAYER_SYSTEM: u8 = 3;
+
 /// Hold-tap profile slot of `hml`, the left-hand home-row mod.
 pub const HML_PROFILE_ID: u8 = 0;
 
@@ -228,6 +235,11 @@ const fn mo(layer: u8) -> Action {
     Action::MomentaryLayer(layer)
 }
 
+/// Reboots `component` into its UF2 bootloader.
+const fn boot(component: Component) -> Action {
+    Action::BootloaderOn(component)
+}
+
 /// `&hml LEFT_GUI F`.
 const HML_F: Action = Action::hold_tap(HML_PROFILE_ID, KeyCode::LGUI, KeyCode::F);
 
@@ -248,10 +260,10 @@ pub const BASE_LAYER: [Action; KEYS] = [
 /// Factory navigation layer.
 #[rustfmt::skip]
 pub const NAV_LAYER: [Action; KEYS] = [
-    kp(K::GRAVE), kp(K::F1), kp(K::F2), kp(K::F3), kp(K::F10), bt(0),         Action::BtClear, kp(K::MINUS), kp(K::EQUAL), TRANS,                 TRANS,                  TRANS,
+    kp(K::GRAVE), kp(K::F1), kp(K::F2), kp(K::F3), kp(K::F10), bt(0),         TRANS,           kp(K::MINUS), kp(K::EQUAL), TRANS,                 TRANS,                  TRANS,
     TRANS,        kp(K::F4), kp(K::F5), kp(K::F6), kp(K::F11), bt(1),         TRANS,           kp(K::LEFT),  kp(K::DOWN),  kp(K::UP),             kp(K::RIGHT),           TRANS,
     TRANS,        kp(K::F7), kp(K::F8), kp(K::F9), kp(K::F12), bt(2),         TRANS,           ls(K::N9),    ls(K::N0),    kp(K::LEFT_BRACKET),   kp(K::RIGHT_BRACKET),   kp(K::C_PLAY_PAUSE),
-                                        TRANS,     TRANS,      TRANS,         TRANS,           TRANS,        TRANS,
+                                        TRANS,     mo(LAYER_SYSTEM), TRANS,   TRANS,           TRANS,        TRANS,
 ];
 
 /// Factory number layer.
@@ -260,7 +272,16 @@ pub const NUM_LAYER: [Action; KEYS] = [
     kp(K::TAB), kp(K::N1), kp(K::N2), kp(K::N3), kp(K::N0), TRANS,         TRANS,      TRANS, TRANS, TRANS, TRANS, TRANS,
     TRANS,      kp(K::N4), kp(K::N5), kp(K::N6), TRANS,     TRANS,         TRANS,      TRANS, TRANS, TRANS, TRANS, TRANS,
     TRANS,      kp(K::N7), kp(K::N8), kp(K::N9), TRANS,     TRANS,         TRANS,      TRANS, TRANS, TRANS, TRANS, TRANS,
-                                      TRANS,     TRANS,     TRANS,         kp(K::DEL), TRANS, TRANS,
+                                      TRANS,     TRANS,     TRANS,         kp(K::DEL), mo(LAYER_SYSTEM), TRANS,
+];
+
+/// Factory system layer.
+#[rustfmt::skip]
+pub const SYSTEM_LAYER: [Action; KEYS] = [
+    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         TRANS, TRANS, TRANS, TRANS, TRANS, Action::BtClear,
+    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         TRANS, TRANS, TRANS, TRANS, TRANS, boot(Component::Left),
+    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         TRANS, TRANS, TRANS, TRANS, TRANS, boot(Component::Right),
+                         TRANS, TRANS, TRANS,         TRANS, TRANS, TRANS,
 ];
 
 /// A layer whose 42 positions all fall through to the layer below.

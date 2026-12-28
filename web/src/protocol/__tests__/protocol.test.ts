@@ -435,8 +435,8 @@ describe("keycodes", () => {
 });
 
 describe("Corne defaults", () => {
-  it("mirrors corne.keymap", () => {
-    const [base, nav, num] = defaultCorneLayers();
+  it("mirrors the firmware factory layout", () => {
+    const [base, nav, num, system] = defaultCorneLayers();
     expect(base).toHaveLength(CORNE_KEY_COUNT);
     expect(base![0]).toEqual({ kind: "Key", code: kc("ESC"), mods: 0 });
     expect(base![16]).toEqual({ kind: "HoldTap", profile_id: 0, hold_code: 0xe3, hold_mods: 0, tap_code: kc("F"), tap_mods: 0 });
@@ -444,10 +444,16 @@ describe("Corne defaults", () => {
     expect(base![37]).toEqual({ kind: "MomentaryLayer", layer: 2 });
     expect(base![40]).toEqual({ kind: "MomentaryLayer", layer: 1 });
     expect(nav![5]).toEqual({ kind: "BtSelect", profile: 0 });
-    expect(nav![6]).toEqual({ kind: "BtClear" });
+    expect(nav![6]).toEqual({ kind: "Transparent" });
+    expect(nav![37]).toEqual({ kind: "MomentaryLayer", layer: 3 });
     expect(nav![31]).toEqual({ kind: "Key", code: kc("N9"), mods: 0x02 });
     expect(nav![35]).toEqual({ kind: "Key", code: 0x80cd, mods: 0 });
     expect(num![39]).toEqual({ kind: "Key", code: kc("DEL"), mods: 0 });
+    expect(num![40]).toEqual({ kind: "MomentaryLayer", layer: 3 });
+    expect(system).toHaveLength(CORNE_KEY_COUNT);
+    expect(system![11]).toEqual({ kind: "BtClear" });
+    expect(system![23]).toEqual({ kind: "BootloaderOn", component: "Left" });
+    expect(system![35]).toEqual({ kind: "BootloaderOn", component: "Right" });
     expect(maskToPositions(HML_PROFILE.hold_trigger_mask)).toEqual([6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 39, 40, 41]);
     expect(LEFT_HAND_MASK & RIGHT_HAND_MASK).toBe(0n);
     expect(LEFT_HAND_MASK | RIGHT_HAND_MASK).toBe((1n << 42n) - 1n);
