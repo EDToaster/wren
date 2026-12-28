@@ -49,6 +49,7 @@ jobs:
           cargo clippy --bins -- -D warnings
           cargo clippy --bins --features rc-clock -- -D warnings
           cargo clippy --bin corne_left --features dongle -- -D warnings
+          cargo clippy --bin corne_left --features screen -- -D warnings
           cargo clippy --bin corne_right --features left-satellite -- -D warnings
           cargo clippy --bins --features rc-clock,dongle,left-satellite,split-recovery,ext-power-high-z,reg0-dcdc,errata-246 -- -D warnings
           cargo clippy --bins --features xiao-ble,split-recovery -- -D warnings
@@ -71,6 +72,8 @@ jobs:
       - name: Build XIAO nRF52840 release binaries
         working-directory: firmware
         run: |
+          cargo build --release --features screen --bin corne_left
+          python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_left ../dist/xiao_dongle_screen.uf2
           cargo build --release --features xiao-ble --bins
           python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_left ../dist/xiao_left.uf2
           python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_right ../dist/xiao_right.uf2
