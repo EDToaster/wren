@@ -8,5 +8,7 @@
 dist/
 web/dist/
 web/node_modules/
+web/src/screens.json
+web/src/wren.wasm
 .DS_Store
 *.log

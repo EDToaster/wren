@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
 png = "0.18"
 wren-ui = { path = "../../crates/wren-ui", features = ["fixtures"] }

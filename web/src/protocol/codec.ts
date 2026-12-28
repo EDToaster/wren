@@ -2,7 +2,7 @@
  * Postcard encoders / decoders for every `wren-protocol` type.
  * Field order and discriminants follow `docs/protocol.md` exactly.
  */
-import { MAX_COMBO_KEYS, MAX_KEYS } from "./constants";
+import { MAX_BT_PROFILES, MAX_COMBO_KEYS, MAX_KEYS, MAX_LAYERS } from "./constants";
 import { PostcardError, PostcardReader, PostcardWriter } from "./postcard";
 import {
   ACTION_VARIANTS,
@@ -24,6 +24,7 @@ import {
   type Action,
   type ComboDef,
   type DeviceInfo,
+  type DisplaySettings,
   type HoldTapProfile,
   type HostLinkDiag,
   type LinkDiagnostics,
@@ -237,6 +238,39 @@ export function readPowerPolicy(r: R): PowerPolicy {
   };
 }
 
+// ---- DisplaySettings -------------------------------------------------------
+
+export function validName(name: string, limit: number): boolean {
+  return name.length <= limit && !/[^ -~]/.test(name);
+}
+
+function writeDisplay(w: W, d: DisplaySettings): void {
+  w.u8(d.screen).u8(d.brightness_pct).u8(d.off_after_min);
+  // The arrays have fixed sizes. Only the strings get length prefixes.
+  const names = (values: string[], count: number, limit: number) => {
+    if (values.length !== count) throw new PostcardError(`expected ${count} names`);
+    for (const value of values) {
+      if (!validName(value, limit)) throw new PostcardError(`expected up to ${limit} printable ASCII characters`);
+      w.string(value);
+    }
+  };
+  names(d.host_names, MAX_BT_PROFILES + 1, 10);
+  names(d.layer_names, MAX_LAYERS, 6);
+}
+
+function readDisplay(r: R): DisplaySettings {
+  const name = (limit: number) => {
+    const bytes = r.bytes();
+    if (bytes.length > limit || bytes.some((b) => b < 32 || b > 126)) throw new PostcardError("invalid display name");
+    return String.fromCharCode(...bytes);
+  };
+  return {
+    screen: r.u8(), brightness_pct: r.u8(), off_after_min: r.u8(),
+    host_names: Array.from({ length: MAX_BT_PROFILES + 1 }, () => name(10)),
+    layer_names: Array.from({ length: MAX_LAYERS }, () => name(6)),
+  };
+}
+
 // ---- DeviceInfo ------------------------------------------------------------
 
 export function writeDeviceInfo(w: W, d: DeviceInfo): void {
@@ -439,6 +473,7 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
     case "SaveConfig":
     case "ResetDefaults":
     case "GetComponents":
+    case "GetDisplay":
     case "GetDiagnostics":
     case "GetReconnectDiagnostics":
       return;
@@ -463,6 +498,9 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
     case "SetPowerPolicy":
       writePowerPolicy(w, req.policy);
       return;
+    case "SetDisplay":
+      writeDisplay(w, req.settings);
+      return;
     case "SetOutputMode":
       writeUnitEnum(w, OUTPUT_MODES, req.mode, "OutputMode");
       return;
@@ -486,6 +524,7 @@ export function readRpcRequest(r: R): RpcRequest {
     case "SaveConfig":
     case "ResetDefaults":
     case "GetComponents":
+    case "GetDisplay":
     case "GetDiagnostics":
     case "GetReconnectDiagnostics":
       return { kind };
@@ -502,6 +541,8 @@ export function readRpcRequest(r: R): RpcRequest {
       return { kind, combo: readComboDef(r) };
     case "SetPowerPolicy":
       return { kind, policy: readPowerPolicy(r) };
+    case "SetDisplay":
+      return { kind, settings: readDisplay(r) };
     case "SetOutputMode":
       return { kind, mode: readUnitEnum(r, OUTPUT_MODES, "OutputMode") };
     case "EnterBootloader":
@@ -540,6 +581,10 @@ export function writeRpcResponse(w: W, res: RpcResponse): void {
       return;
     case "PowerPolicy":
       writePowerPolicy(w, res.policy);
+      return;
+    case "Display":
+      w.u8(res.screens);
+      writeDisplay(w, res.settings);
       return;
     case "Error":
       writeUnitEnum(w, RPC_ERRORS, res.error, "RpcError");
@@ -584,6 +629,8 @@ export function readRpcResponse(r: R): RpcResponse {
       return { kind, combo: readComboDef(r) };
     case "PowerPolicy":
       return { kind, policy: readPowerPolicy(r) };
+    case "Display":
+      return { kind, screens: r.u8(), settings: readDisplay(r) };
     case "Error":
       return { kind, error: readUnitEnum(r, RPC_ERRORS, "RpcError") };
     case "Diagnostics":

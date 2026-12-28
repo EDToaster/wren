@@ -8,6 +8,12 @@
     "node": ">=20.19.0"
   },
   "scripts": {
+    "wasm": "cargo build --locked --release --lib -p wren-ui-sim --target wasm32-unknown-unknown --target-dir ../target && node build-sim.mjs",
+    "predev": "npm run wasm",
+    "pretest": "npm run wasm",
+    "pretest:watch": "npm run wasm",
+    "prebuild": "npm run wasm",
+    "pretypecheck": "npm run wasm",
     "dev": "vite",
     "desktop:dev": "tauri dev",
     "desktop:build": "tauri build --no-bundle",
