@@ -8,6 +8,7 @@ import {
   type Component,
   type Components,
   type DeviceInfo,
+  type DisplaySettings,
   type HoldTapProfile,
   type LinkDiagnostics,
   type DeviceStatus,
@@ -49,6 +50,7 @@ export interface DeviceConfig {
   profiles: HoldTapProfile[];
   combos: ComboDef[];
   power: PowerPolicy;
+  display: Awaited<ReturnType<WrenClient["display"]>>;
 }
 
 export interface DiagnosticsState {
@@ -88,6 +90,7 @@ export interface DeviceState {
   setProfile(p: HoldTapProfile): Promise<boolean>;
   setCombo(c: ComboDef): Promise<boolean>;
   setPower(p: PowerPolicy): Promise<boolean>;
+  setDisplay(settings: DisplaySettings): Promise<boolean>;
   setOutputMode(m: OutputMode): Promise<void>;
   save(): Promise<void>;
   resetDefaults(): Promise<void>;
@@ -142,7 +145,7 @@ function errorText(e: unknown): string {
 
 async function loadConfig(client: WrenClient, onProgress: (p: number) => void): Promise<DeviceConfig> {
   const info = await client.deviceInfo();
-  const total = info.layer_count + info.hold_tap_profile_count + info.combo_count + 1;
+  const total = info.layer_count + info.hold_tap_profile_count + info.combo_count + 2;
   let done = 0;
   const tick = () => onProgress(++done / total);
   const layers: Action[][] = [];
@@ -162,7 +165,9 @@ async function loadConfig(client: WrenClient, onProgress: (p: number) => void): 
   }
   const power = await client.powerPolicy();
   tick();
-  return { info, layers, profiles, combos, power };
+  const display = await client.display();
+  tick();
+  return { info, layers, profiles, combos, power, display };
 }
 
 export function DeviceProvider({ children }: { children: ReactNode }) {
@@ -342,6 +347,14 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     [mutate],
   );
 
+  const setDisplay = useCallback(
+    (settings: DisplaySettings) => mutate(
+      (c) => c.setDisplay(settings),
+      () => setConfig((cfg) => cfg && { ...cfg, display: { ...cfg.display, settings } }),
+    ),
+    [mutate],
+  );
+
   const setOutputMode = useCallback(
     async (m: OutputMode) => {
       await mutate((c) => c.setOutputMode(m));
@@ -414,8 +427,10 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
   );
 
   const layerNames = useMemo(
-    () => Array.from({ length: config?.info.layer_count ?? 3 }, (_, i) => CORNE_LAYER_NAMES[i] ?? `Layer ${i}`),
-    [config?.info.layer_count],
+    () => Array.from({ length: config?.info.layer_count ?? 3 }, (_, i) =>
+      config?.display.screens ? config.display.settings.layer_names[i] || `L${i}` : CORNE_LAYER_NAMES[i] ?? `Layer ${i}`,
+    ),
+    [config?.info.layer_count, config?.display],
   );
   const profileNames = useMemo(
     () =>
@@ -445,6 +460,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     setProfile,
     setCombo,
     setPower,
+    setDisplay,
     setOutputMode,
     save,
     resetDefaults,

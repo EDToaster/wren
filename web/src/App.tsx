@@ -2,6 +2,7 @@ import { useState } from "react";
 import { BehaviorsTab } from "./components/BehaviorsTab";
 import { KeymapTab } from "./components/KeymapTab";
 import { PowerTab } from "./components/PowerTab";
+import { ScreenTab } from "./components/ScreenTab";
 import { Toasts } from "./components/Toasts";
 import { TopBar } from "./components/TopBar";
 import { Welcome } from "./components/Welcome";
@@ -9,17 +10,20 @@ import { WireInspector } from "./components/WireInspector";
 import { cx } from "./components/ui";
 import { DeviceProvider, useDevice } from "./state/device";
 
-type Tab = "keymap" | "behaviors" | "power";
+type Tab = "keymap" | "behaviors" | "power" | "screen";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "keymap", label: "Keymap" },
   { id: "behaviors", label: "Behaviors" },
   { id: "power", label: "Power" },
+  { id: "screen", label: "Screen" },
 ];
 
 function Shell() {
-  const { phase, connection } = useDevice();
-  const [tab, setTab] = useState<Tab>("keymap");
+  const { phase, connection, config } = useDevice();
+  const [selected, setTab] = useState<Tab>("keymap");
+  const hasScreen = !!config?.display.screens;
+  const tab = selected === "screen" && !hasScreen ? "keymap" : selected;
 
   return (
     <div className="app">
@@ -27,7 +31,7 @@ function Shell() {
       {phase === "ready" ? (
         <>
           <nav className="tabs" role="tablist" aria-label="Sections">
-            {TABS.map((t) => (
+            {TABS.filter((t) => t.id !== "screen" || hasScreen).map((t) => (
               <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} className={cx("tab", tab === t.id && "active")} onClick={() => setTab(t.id)}>
                 {t.label}
               </button>
@@ -38,6 +42,7 @@ function Shell() {
             {tab === "keymap" && <KeymapTab />}
             {tab === "behaviors" && <BehaviorsTab />}
             {tab === "power" && <PowerTab />}
+            {tab === "screen" && config && <ScreenTab display={config.display} layers={config.info.layer_count} />}
           </main>
           <WireInspector />
         </>
