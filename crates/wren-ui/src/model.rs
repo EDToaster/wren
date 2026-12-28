@@ -136,7 +136,7 @@ impl Default for Model {
             link: HostLink::Ready,
         };
         let mut layer_names: [LayerName; LAYERS] = Default::default();
-        for (slot, text) in layer_names.iter_mut().zip(["Base", "Nav", "Num"]) {
+        for (slot, text) in layer_names.iter_mut().zip(["Base", "Nav", "Num", "Sys"]) {
             *slot = text.try_into().unwrap_or_default();
         }
         Self {

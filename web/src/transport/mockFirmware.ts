@@ -52,7 +52,7 @@ export function defaultDynamicConfig(): DynamicConfig {
     display: {
       screen: 0, brightness_pct: 80, off_after_min: 10,
       host_names: ["", "", "", "", ""],
-      layer_names: ["Base", "Nav", "Num", "", "", "", "", ""],
+      layer_names: ["Base", "Nav", "Num", "Sys", "", "", "", ""],
     },
   };
 }

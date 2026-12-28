@@ -219,7 +219,7 @@ host_names: [heapless::String<10>; 5]       // USB, then Bluetooth profiles 0..=
 layer_names: [heapless::String<6>; 8]       // layers 0..=7
 ```
 
-The arrays have no length prefix. Each string is a varint byte length followed by that many bytes; the firmware accepts only printable ASCII (`0x20..=0x7E`), and an empty name means the screen shows its own default. Defaults: screen 0, 80 %, 10 minutes, empty host names, layer names `Base`, `Nav`, `Num` and five empty ones.
+The arrays have no length prefix. Each string is a varint byte length followed by that many bytes; the firmware accepts only printable ASCII (`0x20..=0x7E`), and an empty name means the screen shows its own default. Defaults: screen 0, 80 %, 10 minutes, empty host names, layer names `Base`, `Nav`, `Num`, `Sys` and four empty ones.
 
 The settings are part of the keyboard's config: `SetDisplay` applies them at once, `SaveConfig` stores them with the rest, and `ResetDefaults` restores the defaults. Choosing a screen on the dongle's touch screen stores only `screen`; it does not save other unsaved changes.
 

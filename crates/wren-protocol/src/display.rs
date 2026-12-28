@@ -30,10 +30,10 @@ pub struct DisplaySettings {
 
 impl Default for DisplaySettings {
     /// Screen 0 at 80 %, off after 10 minutes, no host names, and the
-    /// layers of the factory keymap named Base, Nav and Num.
+    /// layers of the factory keymap named Base, Nav, Num and Sys.
     fn default() -> Self {
         let mut layer_names: [String<LAYER_NAME_LEN>; crate::MAX_LAYERS] = Default::default();
-        for (name, default) in layer_names.iter_mut().zip(["Base", "Nav", "Num"]) {
+        for (name, default) in layer_names.iter_mut().zip(["Base", "Nav", "Num", "Sys"]) {
             let _ = name.push_str(default);
         }
         Self {

@@ -288,7 +288,7 @@ fn display_settings() {
     assert_golden(
         "RpcRequest::SetDisplay(default)",
         &RpcRequest::SetDisplay(DisplaySettings::default()),
-        "14 00 50 0a 00 00 00 00 00 04 42 61 73 65 03 4e 61 76 03 4e 75 6d 00 00 00 00 00",
+        "14 00 50 0a 00 00 00 00 00 04 42 61 73 65 03 4e 61 76 03 4e 75 6d 03 53 79 73 00 00 00 00",
     );
     // The same settings and bytes as the configurator's vectors.ts.
     let mut settings = DisplaySettings {

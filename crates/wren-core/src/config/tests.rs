@@ -772,7 +772,7 @@ fn display_accepts_the_full_printable_range() {
 fn used_layers_ends_at_the_highest_layer_with_a_key() {
     let mut config = DynamicConfig::corne_default();
     // Positions past key_count hold NoOp and must not count.
-    assert_eq!(config.used_layers(), 3);
+    assert_eq!(config.used_layers(), 4);
     config.layers[6][41] = Action::NoOp;
     assert_eq!(config.used_layers(), 7);
     config.layers = [[Action::Transparent; MAX_KEYS]; MAX_LAYERS];
