@@ -63,7 +63,8 @@ pub use corne::{CorneMatrixMap, SplitHalf};
 pub use debounce::{DebounceEvent, DebounceEvents, Debouncer};
 pub use keymap::{EngineOutputs, HidReport, KeymapEngine, ReportKind, ReportsEnabled, SystemEvent};
 pub use pairing::{
-    BondVerdict, PAIRING_WINDOW_MS, PairingWindow, bond_admits, bond_verdict, slot_open,
+    Admission, BondVerdict, OpenWindow, PAIRING_WINDOW_MS, PairingWindow, bond_admits,
+    bond_verdict, slot_open,
 };
 pub use power::{
     ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerResidency, PowerRole,

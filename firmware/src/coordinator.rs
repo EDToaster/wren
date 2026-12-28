@@ -220,8 +220,8 @@ struct Screen {
     /// Host slots with a bond, as `host_hid` last published them.
     bonds: u8,
     pairing: wren_core::PairingWindow,
-    /// The pairing slot `host_hid` was last told.
-    pairing_sent: Option<u8>,
+    /// The pairing window `host_hid` was last told about.
+    pairing_sent: Option<wren_core::OpenWindow>,
     /// Each split slot has been linked since boot.
     seen: [bool; 2],
     /// Each split slot dropped after acknowledging a sleep command.
@@ -662,10 +662,10 @@ impl Central<'_> {
     /// Tells the screen and `host_hid` what changed since the last turn.
     #[cfg(feature = "screen")]
     fn publish(&mut self) {
-        let slot = self.screen.pairing.slot();
-        if slot != self.screen.pairing_sent {
-            self.screen.pairing_sent = slot;
-            bus::screen::PAIRING.signal(slot);
+        let window = self.screen.pairing.current();
+        if window != self.screen.pairing_sent {
+            self.screen.pairing_sent = window;
+            bus::screen::PAIRING.signal(window);
         }
         let d = &self.config.display;
         let look = bus::screen::Look {

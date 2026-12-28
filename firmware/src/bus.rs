@@ -161,10 +161,11 @@ pub mod screen {
     pub static COMMANDS: Queue<wren_ui::Command, 8> = Queue::new();
     /// Host slots with a bond, bit `n` for slot `n`, whenever that changes.
     pub static BONDS: Signal<M, u8> = Signal::new();
-    /// The host slot a new host may pair in, keeping the bonded one until
-    /// it has, or `None`. Only the latest value counts, so it is never lost
-    /// to a full queue.
-    pub static PAIRING: Signal<M, Option<u8>> = Signal::new();
+    /// The pairing window open, in which a new host may pair in place of
+    /// the bonded one, or `None`. Only the latest value counts, so it is
+    /// never lost to a full queue; each opening has its own id, so a window
+    /// closed and opened again is never mistaken for the same one.
+    pub static PAIRING: Signal<M, Option<wren_core::OpenWindow>> = Signal::new();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Look {
