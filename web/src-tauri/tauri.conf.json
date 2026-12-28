@@ -14,8 +14,8 @@
       { "title": "Wren Configurator", "width": 1240, "height": 860, "minWidth": 860, "minHeight": 600 }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'none'",
-      "devCsp": "default-src 'self' 'unsafe-inline' ws://127.0.0.1:1420 ipc: http://ipc.localhost data:"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'none'",
+      "devCsp": "default-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' ws://127.0.0.1:1420 ipc: http://ipc.localhost data:"
     }
   },
   "bundle": {
