@@ -146,13 +146,21 @@ impl Cx<'_> {
 
     /// Alternates every `ms`: `false`, `true`, `false`, and so on. Only call
     /// it while the blinking thing is visible; each change costs a redraw.
+    /// `blink(0)` is always `false`.
     pub fn blink(&self, ms: u64) -> bool {
+        if ms == 0 {
+            return false;
+        }
         self.wake_in(ms - self.now % ms);
         self.now / ms % 2 == 1
     }
 
-    /// `true` for `on` ms once every `every` ms.
+    /// `true` for `on` ms once every `every` ms. `pulse(0, _)` is always
+    /// `false`.
     pub fn pulse(&self, every: u64, on: u64) -> bool {
+        if every == 0 || on == 0 {
+            return false;
+        }
         let t = self.now % every;
         self.wake_in(if t < on { on - t } else { every - t });
         t < on
@@ -725,5 +733,41 @@ fn since(now: u64, at: u64) -> u64 {
         u64::MAX / 2
     } else {
         now.saturating_sub(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cx(model: &Model, now: u64) -> Cx<'_> {
+        Cx {
+            model,
+            view: View::Home,
+            page: 0,
+            pressed: None,
+            finger: None,
+            drag: None,
+            peek: false,
+            alert: None,
+            keys: 0,
+            wpm: 0,
+            last_layer: 0,
+            layer_age: 0,
+            host_age: 0,
+            touch_age: 0,
+            now,
+            wake: Cell::new(u64::MAX),
+        }
+    }
+
+    #[test]
+    fn zero_periods_neither_divide_by_zero_nor_wake() {
+        let model = Model::default();
+        let cx = cx(&model, 1_234);
+        assert!(!cx.blink(0));
+        assert!(!cx.pulse(0, 10));
+        assert!(!cx.pulse(100, 0));
+        assert_eq!(cx.wake.get(), u64::MAX);
     }
 }

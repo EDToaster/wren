@@ -25,6 +25,15 @@ Open the printed address, choose **Demo mode → Screen**, then pick the picture
 - Pair a visible control with `s.touch(area, target)`. Use `Layer`, `Hosts`, `Host(i)`, `Home` and `Alert` as in the template. The last overlapping target wins. The framework handles taps, swipes, holds and timeouts. For multiple computer pages, implement `switcher_pages` and draw `cx.page`.
 - To change fonts or add a tinted SVG mask, edit `art.toml`, not `art.rs`. Fonts live in `crates/wren-ui/fonts`; put SVGs beside the manifest. See [ui_art.py](../../tools/ui_art.py) for examples. With Python 3.11+, Pillow and CairoSVG for SVGs, run `python3 tools/ui_art.py my_screen` from the repository root, then `cargo fmt --all`. Commit the generated `art.rs` too.
 
+## Animate
+
+`Cx` has three clocks. Each asks for the next frame by itself, so call it only while the thing it moves is on screen.
+
+- `cx.tween(age: u64, ms: u64) -> Option<i32>`: progress of a transition that began `age` ms ago and runs for `ms`, from 0 to 255 with a soft landing, then `None`. Pass an age such as `cx.layer_age` or `cx.host_age`. It asks for frames every 33 ms until it ends.
+- `cx.blink(ms: u64) -> bool`: `false` for `ms`, then `true` for `ms`, and so on. It wakes the screen at each change. `blink(0)` is always `false`.
+- `cx.pulse(every: u64, on: u64) -> bool`: `true` for the first `on` ms of every `every` ms, such as an eye that blinks now and then. It wakes the screen twice each `every`. `pulse(0, _)` and `pulse(_, 0)` are always `false`.
+
+
 ## Stay within the limits
 
 The panel is 280 × 240 with 43 px corners. Use at most 128 drawing items, 16 targets and 20 ASCII bytes per text item. Keep touch areas at least 56 × 56 px. Use `cx.tween` for a short transition; only call `blink` or `pulse` while needed. At rest, allow at most 90 wakes and fewer than 400,000 repainted pixels per minute. A dark panel must stay asleep until input.
