@@ -30,7 +30,8 @@ use wren_protocol::{
 };
 
 use crate::corne::{
-    self, BASE_LAYER, HML_PROFILE, HMR_PROFILE, NAV_LAYER, NUM_LAYER, TRANSPARENT_LAYER,
+    self, BASE_LAYER, HML_PROFILE, HMR_PROFILE, NAV_LAYER, NUM_LAYER, SYSTEM_LAYER,
+    TRANSPARENT_LAYER,
 };
 
 pub use crate::corne::{CorneMatrixMap, SplitHalf};
@@ -122,7 +123,7 @@ impl DynamicConfig {
 
     /// Exact [`DynamicConfig::encode`] output size of
     /// [`DynamicConfig::corne_default`], in bytes.
-    pub const CORNE_DEFAULT_ENCODED_LEN: usize = 706;
+    pub const CORNE_DEFAULT_ENCODED_LEN: usize = 710;
 
     /// Upper bound on [`DynamicConfig::encode`] output for a board with
     /// `key_count` keys, in bytes.
@@ -149,11 +150,10 @@ impl DynamicConfig {
             + POLICY
     }
 
-    /// The factory Corne config, mirroring `config/corne.keymap` of
-    /// `EDToaster/edtoaster-zmk-keymaps`:
+    /// The factory Corne config:
     ///
-    /// - Layer 0 (base), layer 1 (nav) and layer 2 (num); layers 3 to 7 are
-    ///   transparent.
+    /// - Layer 0 (base), layer 1 (nav), layer 2 (num) and layer 3 (system);
+    ///   layers 4 to 7 are transparent.
     /// - Profile 0 is `hml` and profile 1 is `hmr`, the bilateral home-row
     ///   mods on `F` (position 16) and `J` (position 19).
     /// - Every combo slot is disabled.
@@ -163,6 +163,7 @@ impl DynamicConfig {
         layers[corne::LAYER_BASE as usize] = corne::widen_layer(&BASE_LAYER);
         layers[corne::LAYER_NAV as usize] = corne::widen_layer(&NAV_LAYER);
         layers[corne::LAYER_NUM as usize] = corne::widen_layer(&NUM_LAYER);
+        layers[corne::LAYER_SYSTEM as usize] = corne::widen_layer(&SYSTEM_LAYER);
 
         let hold_tap_profiles = core::array::from_fn(|slot| match slot as u8 {
             corne::HML_PROFILE_ID => HML_PROFILE,
