@@ -85,6 +85,8 @@ Directed advertising only reaches a host that will answer it. A host that connec
 
 The split peripheral bursts on its own wake only while it is paired with a central. The central's split scan (32 ms every 160 ms, then 64 ms every 1.28 s once it backs off) always catches an advertisement every 20 ms, while one every 100 ms lands in only a third to two thirds of the windows. The peripheral never sends directed advertising: the central scans for it rather than initiating to a known address, so directed advertising would save nothing. A half still looking for its pair advertises at the fast interval.
 
+The Bluetooth stack runs one security handshake at a time for all links. When the central half wakes first, its computer link is often still encrypting as the other half connects, and the stack refuses to encrypt the split link. The central asks again every 50 ms for up to 7 s, so the split link comes up as soon as the computer is done. A split link that fails anyway is retried after 250 ms, doubling to 5 s while it keeps failing (`wren_core::split_link`).
+
 `RpcRequest::GetReconnectDiagnostics` reports, since boot, whether it woke from System OFF, whether host advertising used the burst, what became of the first directed advertisement, the milliseconds to the first advertising, host link and trusted (encrypted) link, and whether that link came from directed or undirected advertising.
 
 ### Battery reporting

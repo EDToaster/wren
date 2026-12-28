@@ -33,6 +33,7 @@ use embassy_sync::watch::Receiver;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::Vec;
 use trouble_host::prelude::*;
+use wren_core::split_link::{RetryBackoff, SECURITY_RETRY_FOR_MS, SECURITY_RETRY_MS};
 use wren_core::{Admission, AdvMode, BondVerdict, ScanMode, bond_admits, bond_verdict, slot_open};
 use wren_protocol::{
     SplitCentralCommand, SplitPeripheralEvent, decode_split_command, decode_split_event,
@@ -95,8 +96,8 @@ const ENCRYPT_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const UNTRUSTED_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Pause after a link that never became usable, so a peer that keeps
-/// failing cannot keep the radio busy.
+/// Pause after a host link that never became usable, so a peer that keeps
+/// failing cannot keep the radio busy. The split link uses [`RetryBackoff`].
 pub(super) const RETRY_BACKOFF: Duration = Duration::from_secs(5);
 /// How long a `SleepAck` may take to leave the radio before the half sleeps
 /// regardless. The central has its own timeout for a lost ack.
@@ -537,6 +538,11 @@ mod server {
 }
 use server::SplitServer;
 
+/// The pause to take after a failed attempt at the split link.
+fn pause(backoff: &mut RetryBackoff) -> Duration {
+    Duration::from_millis(backoff.failed().into())
+}
+
 /// Runs the peripheral half's side of the split link. Never returns unless
 /// the GATT table cannot be built.
 pub async fn peripheral(stack: &BleStack<'_>, store: &SharedStore) {
@@ -552,6 +558,7 @@ pub async fn peripheral(stack: &BleStack<'_>, store: &SharedStore) {
     };
     let mut guard = Guard::load(stack, store, SPLIT_BOND_BASE, false).await;
     let mut radio = stack.peripheral();
+    let mut backoff = RetryBackoff::new();
 
     loop {
         let mode = adv_rx.get().await;
@@ -570,14 +577,16 @@ pub async fn peripheral(stack: &BleStack<'_>, store: &SharedStore) {
         match advertised {
             Either::First(Some(conn)) => {
                 let usable = peripheral_link(stack, store, &server, &mut guard, &mut tx_rx, conn);
-                if !usable.await {
-                    Timer::after(RETRY_BACKOFF).await;
+                if usable.await {
+                    backoff.succeeded();
+                } else {
+                    Timer::after(pause(&mut backoff)).await;
                 }
             }
             // The controller refused; wait for the mode to change or retry
             // once after a pause.
             Either::First(None) => {
-                select(Timer::after(RETRY_BACKOFF), adv_rx.changed()).await;
+                select(Timer::after(pause(&mut backoff)), adv_rx.changed()).await;
             }
             Either::Second(_) => {}
         }
@@ -994,6 +1003,7 @@ async fn connector<'a>(
     };
     let mut radio = stack.central();
     let mut mode = scan_rx.get().await;
+    let mut backoff = RetryBackoff::new();
     loop {
         let mut known = Vec::<Address, SLOTS>::new();
         let mut wanted = 0u8;
@@ -1060,13 +1070,14 @@ async fn connector<'a>(
         };
         match select3(attempt, scan_rx.changed(), freed.wait()).await {
             Either3::First(Some((index, conn))) => {
+                backoff.succeeded();
                 slots[index].busy.set(true);
                 slots[index].link.signal(conn);
             }
             Either3::First(None) => {
                 WANTED.store(0, Ordering::Relaxed);
                 if let Either::Second(next) =
-                    select(Timer::after(RETRY_BACKOFF), scan_rx.changed()).await
+                    select(Timer::after(pause(&mut backoff)), scan_rx.changed()).await
                 {
                     mode = next;
                 }
@@ -1163,6 +1174,7 @@ async fn slot_task<'a>(
         _ => return,
     }
 
+    let mut backoff = RetryBackoff::new();
     loop {
         slot.busy.set(false);
         freed.signal(());
@@ -1180,8 +1192,10 @@ async fn slot_task<'a>(
         .await;
         close(&conn).await;
         drop(conn);
-        if !usable {
-            Timer::after(RETRY_BACKOFF).await;
+        if usable {
+            backoff.succeeded();
+        } else {
+            Timer::after(pause(&mut backoff)).await;
         }
     }
 }
@@ -1215,6 +1229,9 @@ async fn central_link(
         loop {
             match select(conn.next(), recheck.wait()).await {
                 Either::First(ConnectionEvent::Disconnected { .. }) => break,
+                // The half no longer has the key. A paired slot takes no
+                // new one, so waiting on this link is pointless.
+                Either::First(ConnectionEvent::BondLost) if !pairing => break,
                 // The central dictates the link parameters.
                 Either::First(ConnectionEvent::RequestConnectionParams(request)) => {
                     let _ = request.reject(stack).await;
@@ -1278,9 +1295,17 @@ async fn central_link(
         link_diag(stack, id, conn).await;
         recheck.signal(());
         let work = async {
-            if pairing {
-                conn.request_security().ok()?;
-            }
+            // For a paired half `GattClient::new` has asked already, but it
+            // ignores a refusal. The stack refuses while a computer that
+            // connected first is still encrypting, as when the left half
+            // wakes first; ask until it is free.
+            with_timeout(Duration::from_millis(SECURITY_RETRY_FOR_MS.into()), async {
+                while !trusted.get() && conn.request_security().is_err() {
+                    Timer::after_millis(SECURITY_RETRY_MS.into()).await;
+                }
+            })
+            .await
+            .ok()?;
             let bound = if pairing {
                 PAIRING_TIMEOUT
             } else {
