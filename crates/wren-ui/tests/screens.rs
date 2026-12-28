@@ -251,6 +251,53 @@ fn tapping_the_place_that_is_pairing_stops_it() {
     });
 }
 
+fn commands(rig: &mut Rig) -> Vec<Command> {
+    std::iter::from_fn(|| rig.ui.next_command()).collect()
+}
+
+/// Closing the list may only stop a pairing, never start one or switch,
+/// whatever the model still shows.
+#[test]
+fn closing_the_list_never_pairs_or_switches() {
+    screens(|name, i| {
+        let mut m = typical();
+        m.host = 4;
+        m.hosts[4].link = HostLink::Pairing;
+
+        // Tap a ready computer while another place pairs.
+        let mut rig = Rig::new(i, &m);
+        let place = switcher_at(&mut rig, i, 1);
+        rig.tap_in(place);
+        assert_eq!(rig.ui.view(), View::Home, "{name}");
+        assert_eq!(
+            commands(&mut rig),
+            [Command::SelectHost(1), Command::StopPairing],
+            "{name}: tap a ready computer"
+        );
+
+        // Close while pairing, or with a stale model whose window already
+        // ended in the firmware: the UI cannot tell, and only a stop goes
+        // out, which does nothing there.
+        let mut rig = Rig::new(i, &m);
+        switcher_at(&mut rig, i, 4);
+        rig.swipe(0, 90);
+        assert_eq!(rig.ui.view(), View::Home, "{name}");
+        assert_eq!(
+            commands(&mut rig),
+            [Command::StopPairing],
+            "{name}: close while pairing"
+        );
+
+        // Once the model shows the place empty again, closing sends nothing.
+        m.hosts[4].link = HostLink::Empty;
+        let mut rig = Rig::new(i, &m);
+        switcher_at(&mut rig, i, 4);
+        rig.swipe(0, 90);
+        assert_eq!(rig.ui.view(), View::Home, "{name}");
+        assert_eq!(commands(&mut rig), [], "{name}: close after pairing");
+    });
+}
+
 /// Opens the switcher and turns to the page that shows computer `h`.
 fn switcher_at(rig: &mut Rig, screen: u8, h: u8) -> Rect {
     let hosts = target(rig, |t| *t == Target::Hosts);
