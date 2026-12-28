@@ -12,7 +12,8 @@ const SWIPE_START: i16 = 9;
 /// Movement at which letting go acts on the swipe.
 const SWIPE_COMMIT: i16 = 44;
 const HOLD_MS: u64 = 520;
-/// Longer than [`HOLD_MS`]: it changes the whole look of the screen.
+/// Longer than [`HOLD_MS`]: it changes the whole look of the screen, or
+/// starts replacing a computer.
 const HOLD_SCREEN_MS: u64 = 900;
 const SWITCHER_MS: u64 = 9_000;
 const PEEK_MS: u64 = 3_200;
@@ -458,6 +459,15 @@ impl Ui {
                 HOLD_SCREEN_MS,
                 Command::SaveScreen((self.screen + 1) % SCREENS.len() as u8),
             )),
+            // A new computer may pair in the place of one already there.
+            (View::Switcher, Target::Host(h))
+                if h != 0
+                    && self.model.hosts.get(usize::from(h)).is_some_and(|host| {
+                        !matches!(host.link, HostLink::Empty | HostLink::Pairing)
+                    }) =>
+            {
+                Some((HOLD_SCREEN_MS, Command::Pair(h)))
+            }
             _ => None,
         }
     }

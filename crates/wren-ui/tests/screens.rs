@@ -245,6 +245,70 @@ fn tapping_the_place_that_is_pairing_stops_it() {
     });
 }
 
+/// Opens the switcher and turns to the page that shows computer `h`.
+fn switcher_at(rig: &mut Rig, screen: u8, h: u8) -> Rect {
+    let hosts = target(rig, |t| *t == Target::Hosts);
+    rig.tap_in(hosts);
+    for _ in 0..SCREENS[usize::from(screen)].switcher_pages() {
+        if let Some(r) = find(rig, |t| *t == Target::Host(h)) {
+            return r;
+        }
+        rig.swipe(-90, 0);
+    }
+    target(rig, |t| *t == Target::Host(h))
+}
+
+fn hold_in(rig: &mut Rig, r: Rect) {
+    rig.press(r.x + r.w / 2, r.y + r.h / 2);
+    rig.run(1_000);
+}
+
+#[test]
+fn holding_a_computer_in_the_list_pairs_a_new_one_in_its_place() {
+    screens(|name, i| {
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        let place = switcher_at(&mut rig, i, 2);
+        hold_in(&mut rig, place);
+        assert_eq!(rig.ui.next_command(), Some(Command::Pair(2)), "{name}");
+        rig.lift();
+        assert_eq!(rig.ui.next_command(), None, "{name}: no tap after a hold");
+        m.hosts[2].link = HostLink::Pairing;
+        rig.set(&m);
+        rig.run(20_000);
+        assert_eq!(rig.ui.view(), View::Switcher, "{name}");
+        // Tapping it again keeps the old computer.
+        let place = target(&rig, |t| *t == Target::Host(2));
+        rig.tap_in(place);
+        assert_eq!(rig.ui.next_command(), Some(Command::StopPairing), "{name}");
+        // So does leaving the list.
+        rig.swipe(0, 90);
+        assert_eq!(rig.ui.view(), View::Home, "{name}");
+        assert_eq!(rig.ui.next_command(), Some(Command::StopPairing), "{name}");
+    });
+}
+
+#[test]
+fn holding_usb_does_not_pair_and_a_tap_still_switches() {
+    screens(|name, i| {
+        let mut m = typical();
+        m.host = 1;
+        let mut rig = Rig::new(i, &m);
+        let usb = switcher_at(&mut rig, i, 0);
+        hold_in(&mut rig, usb);
+        assert_eq!(rig.ui.next_command(), None, "{name}");
+        rig.lift();
+        let mut rig = Rig::new(i, &m);
+        let place = switcher_at(&mut rig, i, 2);
+        rig.tap_in(place);
+        assert_eq!(
+            rig.ui.next_command(),
+            Some(Command::SelectHost(2)),
+            "{name}"
+        );
+    });
+}
+
 #[test]
 fn the_switcher_closes_by_itself_but_not_while_pairing() {
     screens(|_, i| {

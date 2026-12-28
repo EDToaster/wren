@@ -16,6 +16,7 @@ Two designs are built in, **Hedgerow** and **Pocket Bot**. Both show the active 
 | Tap a layer | Lock it. Tap it again to unlock |
 | Hold a layer | Back to the base layer |
 | Tap a warning | Dismiss it |
+| Hold a computer in the list | Pair a new computer in its place. The old one stays until the new one has paired |
 | Hold the computer for a second | Change design |
 
 A touch on a dark screen only wakes it. Names, brightness and the time until the screen turns off are on the configurator's **Screen** tab.
