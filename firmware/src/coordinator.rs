@@ -10,9 +10,9 @@ use embassy_futures::select::{Either, Either3, Either4, select, select3, select4
 use embassy_time::{Instant, Timer};
 use heapless::Vec;
 use wren_core::{
-    ActiveTransport, CorneMatrixMap as Map, DynamicConfig, EngineOutputs, HidReport, KeymapEngine,
-    PowerCommand, PowerCommands, PowerManager, PowerResidency, ProfileChoice, RpcRuntimeState,
-    RpcSideEffect, ScanMode, SplitHalf, SystemEvent,
+    ActiveTransport, CorneMatrixMap as Map, DynamicConfig, EngineOutputs, HidReport, KeyTarget,
+    KeymapEngine, PowerCommand, PowerCommands, PowerManager, PowerResidency, ProfileChoice,
+    RpcRuntimeState, RpcSideEffect, ScanMode, SplitHalf, SystemEvent,
 };
 use wren_protocol::{
     Component, Components, MAX_BT_PROFILES, PowerPolicy, PowerState, RpcRequest, RpcResponse,
@@ -196,6 +196,7 @@ struct Central<'a> {
     links: [bool; 2],
     ack: [bool; 2],
     route: ActiveTransport,
+    target: KeyTarget,
     /// The profile that gets the keys; `rpc.status.active_bt_profile`
     /// follows it.
     profile: ProfileChoice,
@@ -245,21 +246,23 @@ async fn screen_input() -> ScreenInput {
     core::future::pending().await
 }
 impl Central<'_> {
+    /// Sends the keys to the computer now chosen. This is the only place
+    /// that lets go of held keys for a change of computer.
     fn sync_route(&mut self) {
+        if let Some(report) = self.target.follow(
+            &mut self.engine,
+            self.power.output_mode(),
+            self.power.usb_connected(),
+            self.rpc.status.active_bt_profile,
+        ) {
+            send_report(self.route, report);
+        }
         let next = self.power.active_transport();
         if self.route != next {
             send_report(self.route, HidReport::EMPTY);
             send_report(next, self.engine.current_report());
             self.route = next;
         }
-    }
-    /// [`Central::sync_route`] after a choice of output: the keys held are
-    /// let go if it changes computer.
-    fn switch_route(&mut self) {
-        if self.power.active_transport() != self.route {
-            let _ = self.engine.leave_host();
-        }
-        self.sync_route();
     }
     fn active_ble_connected(&self) -> bool {
         self.host_links[usize::from(self.rpc.status.active_bt_profile)]
@@ -272,13 +275,6 @@ impl Central<'_> {
             _ => 0,
         }
     }
-    /// Lets go of the keys held on the computer being left: see
-    /// [`KeymapEngine::leave_host`].
-    fn leave_host(&mut self) {
-        if let Some(report) = self.engine.leave_host() {
-            send_report(self.route, report);
-        }
-    }
     /// Makes a dongle type to computer `host` (see [`Central::computer`])
     /// and to no other, even while it is away.
     fn select_computer(&mut self, host: u8, t: u64) -> bool {
@@ -287,9 +283,6 @@ impl Central<'_> {
         }
         #[cfg(feature = "screen")]
         self.screen.pairing.select(host.checked_sub(1));
-        if host != self.computer() {
-            self.leave_host();
-        }
         self.power.set_output_mode(if host == 0 {
             wren_protocol::OutputMode::Usb
         } else {
@@ -305,7 +298,6 @@ impl Central<'_> {
             let policy = &self.config.power_policy;
             return apply(self.power.burst_advertising(t, policy), self.links);
         }
-        self.leave_host();
         let policy = &self.config.power_policy;
         self.rpc.status.active_bt_profile = slot;
         BLE_HID.clear();
@@ -426,7 +418,7 @@ impl Central<'_> {
                         }
                     } else {
                         self.power.toggle_output_mode();
-                        self.switch_route();
+                        self.sync_route();
                     }
                 }
                 SystemEvent::Bootloader(target) => {
@@ -587,7 +579,7 @@ impl Central<'_> {
                 sleep |= self.select_computer(host, now());
             } else {
                 self.power.set_output_mode(mode);
-                self.switch_route();
+                self.sync_route();
             }
         }
         // The transport reboots this board once the reply is out.
@@ -629,6 +621,9 @@ impl Central<'_> {
                 if usize::from(slot) >= MAX_BT_PROFILES {
                     return false;
                 }
+                // Nothing held reaches the computer that pairs, nor the one
+                // it replaces once that one returns.
+                self.target.replace(slot);
                 if self.select_computer(host, t) {
                     return true;
                 }
@@ -786,6 +781,7 @@ pub async fn central(
         links: [false; 2],
         ack: [false; 2],
         route: ActiveTransport::None,
+        target: KeyTarget::new(),
         profile: ProfileChoice::START,
         host_links: [false; MAX_BT_PROFILES],
         manual_disconnect: [false; MAX_BT_PROFILES],
@@ -803,6 +799,7 @@ pub async fn central(
     if cfg!(feature = "dongle") {
         c.power.set_output_mode(wren_protocol::OutputMode::Usb);
     }
+    c.sync_route();
     // A key woke the keyboard from System OFF: someone is waiting, and the
     // host it was last used with is likely awake and looking for it.
     let boot = if crate::panic::woke_from_off() {
@@ -929,6 +926,11 @@ pub async fn central(
                 Event::Remote(slot, Remote::SleepAck) => c.ack_sleep(slot, t),
                 Event::Split(slot, up) => c.split(slot, up, t),
                 Event::Host(slot, up) => c.host_link(slot, up, t),
+                Event::Paired(slot) => {
+                    c.target.replace(slot);
+                    c.sync_route();
+                    false
+                }
                 Event::Battery(pct, mv) => {
                     // A dongle has no battery of its own; its central level
                     // comes from the left satellite.

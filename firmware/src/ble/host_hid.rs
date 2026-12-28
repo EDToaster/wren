@@ -1752,7 +1752,8 @@ async fn serve<'a>(
             }
             let trusted = trust == Trust::Trusted;
             if trusted && !up.get() {
-                if guard.fresh() {
+                let fresh = guard.fresh();
+                if fresh {
                     // A host that just paired starts without any, and its
                     // pairing window is done.
                     *subscribed = 0;
@@ -1769,6 +1770,9 @@ async fn serve<'a>(
                 slot.release_pending.set(false);
                 up.set(true);
                 diag::host_trusted();
+                if fresh {
+                    bus::EVENTS.send(Event::Paired(index)).await;
+                }
                 bus::EVENTS.send(Event::Host(index, true)).await;
                 went_up.signal(());
                 remember_privacy(ctx, index, gatt.raw().peer_address()).await;

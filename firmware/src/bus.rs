@@ -95,6 +95,9 @@ pub enum Event {
     Local(DebounceEvent),
     /// Host profile slot and whether that link is connected and trusted.
     Host(u8, bool),
+    /// Host profile slot that has just paired a computer, sent before its
+    /// `Host(slot, true)`.
+    Paired(u8),
     Split(u8, bool),
     Remote(u8, SplitPeripheralEvent),
     Command(SplitCentralCommand),
