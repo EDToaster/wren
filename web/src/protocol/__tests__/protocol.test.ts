@@ -181,8 +181,8 @@ describe("postcard primitives", () => {
     expect(() => new PostcardReader(fromHex("80")).u16()).toThrow(/unexpected end/);
     expect(() => w().u16(70_000)).toThrow(PostcardError);
     expect(() => w().i8(200)).toThrow(PostcardError);
-    expect(() => decodeRpcRequest(fromHex("13"))).toThrow(/discriminant/);
-    expect(() => decodeRpcResponse(fromHex("0d"))).toThrow(/discriminant/);
+    expect(() => decodeRpcRequest(fromHex("15"))).toThrow(/discriminant/);
+    expect(() => decodeRpcResponse(fromHex("0e"))).toThrow(/discriminant/);
     expect(() => decodeRpcRequest(fromHex("02 00"))).toThrow(/trailing/);
     expect(() => decodeComboDef(fromHex("00 01 ff 32 05 01 02 03 04 05 00"))).toThrow(/capacity/);
   });
@@ -510,6 +510,40 @@ describe("MockWrenTransport end-to-end", () => {
     expect(await c.combo(0)).toEqual(SAMPLE_COMBO);
     await expect(c.setCombo({ ...SAMPLE_COMBO, id: 16 })).rejects.toMatchObject({ error: "InvalidComboId" });
     await expect(c.setCombo({ ...SAMPLE_COMBO, keys: [1] })).rejects.toMatchObject({ error: "InvalidParameter" });
+  });
+
+  it("rejects display names outside the wire limits", () => {
+    const settings = new MockFirmware().snapshot().display;
+    for (const patch of [
+      { host_names: ["12345678901", "", "", "", ""] },
+      { layer_names: ["1234567", "", "", "", "", "", "", ""] },
+      { host_names: ["", "", "", "", "é"] },
+      { layer_names: ["", "", "", "", "", "", "", "\n"] },
+      { host_names: ["USB"] },
+    ]) {
+      expect(() => encodeRpcRequest({ kind: "SetDisplay", settings: { ...settings, ...patch } })).toThrow(PostcardError);
+    }
+    expect(() => decodeRpcResponse(fromHex("0d 02 00 50 00 01 7f 00 00 00 00 00 00 00 00 00 00 00 00"))).toThrow(PostcardError);
+  });
+
+  it("saves a full set of display names over 20-byte BLE frames only on SaveConfig", async () => {
+    const { t, c } = await connect(bleFrameOptions(23));
+    const original = await c.display();
+    const settings = {
+      ...original.settings, screen: 1, brightness_pct: 55, off_after_min: 0,
+      host_names: Array(5).fill("1234567890"), layer_names: Array(8).fill("ABCDEF"),
+    };
+    await c.setDisplay(settings);
+    expect((await c.status()).config_dirty).toBe(true);
+    t.firmware.reboot();
+    expect(await c.display()).toEqual(original);
+    await c.setDisplay(settings);
+    await c.saveConfig();
+    t.firmware.reboot();
+    expect((await c.display()).settings).toEqual(settings);
+    await expect(c.setDisplay({ ...settings, screen: original.screens })).rejects.toMatchObject({ error: "InvalidParameter" });
+    await c.resetDefaults();
+    expect(await c.display()).toEqual(original);
   });
 
   it("GetPowerPolicy / SetPowerPolicy over 20-byte BLE frames", async () => {

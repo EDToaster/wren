@@ -21,6 +21,7 @@ import {
   type Components,
   type DeviceInfo,
   type DeviceLimits,
+  type DisplaySettings,
   type HoldTapProfile,
   type HostLinkDiag,
   type LinkDiagnostics,
@@ -32,12 +33,14 @@ import {
   type RpcRequest,
   type RpcResponse,
 } from "../protocol";
+import screens from "../screens.json";
 
 export interface DynamicConfig {
   layers: Action[][];
   profiles: HoldTapProfile[];
   combos: ComboDef[];
   power: PowerPolicy;
+  display: DisplaySettings;
 }
 
 export function defaultDynamicConfig(): DynamicConfig {
@@ -46,6 +49,11 @@ export function defaultDynamicConfig(): DynamicConfig {
     profiles: defaultHoldTapProfiles(),
     combos: defaultCombos(),
     power: { ...DEFAULT_POWER_POLICY },
+    display: {
+      screen: 0, brightness_pct: 80, off_after_min: 10,
+      host_names: ["", "", "", "", ""],
+      layer_names: ["Base", "Nav", "Num", "", "", "", "", ""],
+    },
   };
 }
 
@@ -55,6 +63,7 @@ function cloneConfig(c: DynamicConfig): DynamicConfig {
     profiles: c.profiles.map((p) => ({ ...p })),
     combos: c.combos.map((x) => ({ ...x, keys: [...x.keys], action: { ...x.action } })),
     power: { ...c.power },
+    display: structuredClone(c.display),
   };
 }
 
@@ -327,7 +336,7 @@ export class MockFirmware {
     const lim = this.limits;
     // Read-only telemetry must not look like key activity, or reading it would
     // itself keep the simulated keyboard out of its idle tiers.
-    if (!["GetStatus", "GetStatusWithBattery", "Ping", "GetDiagnostics", "GetReconnectDiagnostics", "GetComponents"].includes(req.kind)) {
+    if (!["GetStatus", "GetStatusWithBattery", "Ping", "GetDiagnostics", "GetReconnectDiagnostics", "GetComponents", "GetDisplay"].includes(req.kind)) {
       this.touch();
     }
 
@@ -386,6 +395,15 @@ export class MockFirmware {
       case "SetPowerPolicy": {
         if (validatePowerPolicy(req.policy).length) return err("InvalidParameter");
         this.ram.power = { ...req.policy };
+        this.dirty = true;
+        return { kind: "Ok" };
+      }
+      case "GetDisplay":
+        return { kind: "Display", screens: screens.length, settings: structuredClone(this.ram.display) };
+      case "SetDisplay": {
+        const { screen, brightness_pct } = req.settings;
+        if (screen >= screens.length || brightness_pct < 1 || brightness_pct > 100) return err("InvalidParameter");
+        this.ram.display = structuredClone(req.settings);
         this.dirty = true;
         return { kind: "Ok" };
       }

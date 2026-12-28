@@ -5,6 +5,7 @@ import type {
   Component,
   Components,
   DeviceInfo,
+  DisplaySettings,
   HoldTapProfile,
   LinkDiagnostics,
   DeviceStatus,
@@ -92,6 +93,12 @@ export class WrenClient {
   }
   async saveConfig(): Promise<void> {
     await this.call({ kind: "SaveConfig" }, "Ok");
+  }
+  async display(): Promise<ResponseOf<"Display">> {
+    return this.call({ kind: "GetDisplay" }, "Display");
+  }
+  async setDisplay(settings: DisplaySettings): Promise<void> {
+    await this.call({ kind: "SetDisplay", settings }, "Ok");
   }
   async resetDefaults(): Promise<void> {
     await this.call({ kind: "ResetDefaults" }, "Ok");

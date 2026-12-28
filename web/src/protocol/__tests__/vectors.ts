@@ -208,6 +208,14 @@ export const FRESH_RECONNECT: ReconnectDiagnostics = {
   slot: 0,
 };
 
+// Three raw bytes; five and eight length-prefixed strings, no array lengths.
+const display = {
+  screen: 1, brightness_pct: 80, off_after_min: 255,
+  host_names: ["USB", "A ~", "", "", "B"],
+  layer_names: ["Base", "", "", "", "", "", "", "Z"],
+};
+const displayHex = "01 50 ff 03 55 53 42 03 41 20 7e 00 00 01 42 04 42 61 73 65 00 00 00 00 00 00 01 5a";
+
 export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["Ping(1)", { kind: "Ping", value: 1 }, "00 01"],
   ["Ping(0xDEADBEEF)", { kind: "Ping", value: 0xdeadbeef }, "00 ef fd b6 f5 0d"],
@@ -230,6 +238,8 @@ export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["GetReconnectDiagnostics", { kind: "GetReconnectDiagnostics" }, "10"],
   ["GetStatusWithBattery", { kind: "GetStatusWithBattery" }, "11"],
   ["GetComponents", { kind: "GetComponents" }, "12"],
+  ["GetDisplay", { kind: "GetDisplay" }, "13"],
+  ["SetDisplay", { kind: "SetDisplay", settings: display }, `14 ${displayHex}`],
 ];
 
 export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
@@ -243,6 +253,7 @@ export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
     `0b ${SAMPLE_STATUS_HEX} b5 1f db 20`,
   ],
   ["Components", { kind: "Components", components: { local: "Dongle", left: false, right: true } }, "0c 00 00 01"],
+  ["Display", { kind: "Display", screens: 2, settings: display }, `0d 02 ${displayHex}`],
   [
     "Layer{1,[ESC, &trans, &mo 2]}",
     { kind: "Layer", layer: 1, keys: [{ kind: "Key", code: 0x29, mods: 0 }, { kind: "Transparent" }, { kind: "MomentaryLayer", layer: 2 }] },
