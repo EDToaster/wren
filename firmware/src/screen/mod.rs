@@ -8,10 +8,9 @@ use crate::bus::{
     Queue,
     screen::{COMMANDS, LOOK, MODEL},
 };
-use core::future::pending;
+use core::{future::pending, pin::pin};
 use embassy_futures::{
-    join::join,
-    select::{Either5, select5},
+    select::{Either5, select, select5},
     yield_now,
 };
 use embassy_nrf::{bind_interrupts, pac, peripherals, spim, twim};
@@ -29,6 +28,7 @@ bind_interrupts!(struct Irqs {
 
 static STOP: Signal<ThreadModeRawMutex, ()> = Signal::new();
 static ASLEEP: Signal<ThreadModeRawMutex, ()> = Signal::new();
+static WAKE: Signal<ThreadModeRawMutex, ()> = Signal::new();
 static REPORTS: Queue<(Contact, u64), 8> = Queue::new();
 
 fn input_ready() -> bool {
@@ -36,8 +36,20 @@ fn input_ready() -> bool {
 }
 
 #[embassy_executor::task]
-pub(crate) async fn run(panel: Panel, touch: Touch) -> ! {
-    join(display(panel), touch.run()).await;
+pub(crate) async fn run(mut panel: Panel, touch: Touch) -> ! {
+    // SAFETY: only the unique SPI3 owner can spawn this boot-long task.
+    let banks = unsafe { panel::Bank::take() };
+    // Stop polling touch when the display loop exits, but keep its DMA
+    // buffers pinned until TWIM has stopped. Keep the pins driven in OFF.
+    let mut contacts = pin!(touch.run());
+    let result = select(display(&mut panel, banks), &mut contacts).await;
+    touch::stop();
+    if !matches!(result, embassy_futures::select::Either::First(Ok(())))
+        || panel.sleep(&mut banks[0]).await.is_err()
+    {
+        force_off();
+    }
+    ASLEEP.signal(());
     pending().await
 }
 
@@ -48,14 +60,9 @@ async fn deadline(wake: Option<u64>) {
     }
 }
 
-async fn display(mut panel: Panel) {
-    // SAFETY: only the unique SPI3 owner can spawn this boot-long task.
-    let banks = unsafe { panel::Bank::take() };
+async fn display(panel: &mut Panel, banks: &mut [panel::Bank; 2]) -> Result<(), spim::Error> {
     let mut ui = Ui::new();
-    if panel.init(&mut banks[0]).await.is_err() {
-        force_off();
-        return;
-    }
+    panel.init(&mut banks[0]).await?;
     let mut wake = Some(0);
     loop {
         let event = select5(
@@ -67,7 +74,7 @@ async fn display(mut panel: Panel) {
         )
         .await;
         let look = match event {
-            Either5::First(()) => break,
+            Either5::First(()) => return Ok(()),
             Either5::Second(model) => {
                 ui.set_model(&model, Instant::now().as_millis());
                 LOOK.try_take()
@@ -93,17 +100,8 @@ async fn display(mut panel: Panel) {
         }
         yield_now().await;
         let brightness = ui.backlight(now);
-        if panel.draw(&mut ui, banks, brightness).await.is_err() {
-            force_off();
-            return;
-        }
+        panel.draw(&mut ui, banks, brightness).await?;
     }
-    if panel.sleep(&mut banks[0]).await.is_err() {
-        force_off();
-    }
-    ASLEEP.signal(());
-    // Keep the pins driven in System OFF.
-    pending::<()>().await;
 }
 
 pub(crate) async fn shutdown() {
@@ -116,9 +114,22 @@ pub(crate) async fn shutdown() {
     }
 }
 
-// No awaits or driver assumptions on a panic or shutdown timeout.
+// A fault may have disabled interrupts and the time driver. Allow more
+// than a full 1 kHz PWM period at 64 MHz without relying on either.
+fn wait_stopped(stopped: impl Fn() -> bool) -> bool {
+    for _ in 0..150 {
+        if stopped() {
+            return true;
+        }
+        cortex_m::asm::delay(64 * 10);
+    }
+    stopped()
+}
+
+// No more polls of either driver on a panic or shutdown timeout.
 pub(crate) fn force_off() {
-    pac::PWM1.enable().write(|w| w.set_enable(false));
+    touch::stop();
+    panel::stop();
     for (port, index) in [(pac::P1, 11), (pac::P0, 29)] {
         port.outclr().write(|w| w.set_pin(index, true));
         port.dirset().write(|w| w.set_pin(index, true));

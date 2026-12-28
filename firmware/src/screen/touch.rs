@@ -1,8 +1,8 @@
 //! CST816 point mode. Touch reads have their own future so clock
 //! stretching on a broken bus cannot stop the display or the keyboard.
 
-use core::{future::pending, pin::pin};
-use embassy_futures::select::{Either, select};
+use core::{future::Future, pin::pin};
+use embassy_futures::select::select;
 use embassy_nrf::{
     Peri,
     gpio::{Input, Level, Output, OutputDrive, Pull},
@@ -10,16 +10,78 @@ use embassy_nrf::{
         Priority,
         typelevel::{self, Interrupt as _},
     },
+    pac::{TWIM0, twim::vals::Enable},
     peripherals::*,
     twim::{self, Twim},
 };
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use static_cell::StaticCell;
 use wren_ui::panel::{Contact, contact};
 
-use super::{Irqs, REPORTS};
+use super::{Irqs, REPORTS, WAKE, wait_stopped};
 
 const ADDRESS: u8 = 0x15;
+
+fn request_stop() {
+    TWIM0.intenclr().write(|w| w.0 = u32::MAX);
+    TWIM0.shorts().write(|_| ());
+    TWIM0.tasks_stop().write_value(1);
+}
+
+fn finish_stop() {
+    if TWIM0.events_stopped().read() != 0 {
+        TWIM0.enable().write(|w| w.set_enable(Enable::Disabled));
+        return;
+    }
+
+    // SCL held low: STOP cannot finish and ENABLE must not be cleared
+    // mid-byte. Reset the whole block (Nordic DevZone case 206871).
+    let scl = TWIM0.psel().scl().read();
+    let sda = TWIM0.psel().sda().read();
+    let frequency = TWIM0.frequency().read();
+    // SAFETY: TWISPI0 belongs exclusively to this driver. POWER is not
+    // exposed by the PAC. The read drains the write before power returns.
+    unsafe {
+        let power = TWIM0.as_ptr().wrapping_byte_add(0xffc).cast::<u32>();
+        power.write_volatile(0);
+        power.read_volatile();
+        power.write_volatile(1);
+    }
+    if TWIM0.enable().read().enable() != Enable::Disabled {
+        crate::board::corne::sys_reset();
+    }
+    TWIM0.psel().scl().write_value(scl);
+    TWIM0.psel().sda().write_value(sda);
+    TWIM0.frequency().write_value(frequency);
+}
+
+pub(super) fn stop() {
+    if TWIM0.enable().read().enable() == Enable::Enabled {
+        request_stop();
+        wait_stopped(|| TWIM0.events_stopped().read() != 0);
+        finish_stop();
+    }
+}
+
+async fn transfer(op: impl Future<Output = Result<(), twim::Error>>) -> Result<(), twim::Error> {
+    // Enable only during a transaction, so shutdown can distinguish idle
+    // from a pending transfer even when the HAL has cleared STOPPED.
+    TWIM0.enable().write(|w| w.set_enable(Enable::Enabled));
+    let mut op = pin!(op);
+    let result = with_timeout(Duration::from_millis(20), &mut op)
+        .await
+        .unwrap_or(Err(twim::Error::Timeout));
+    if result.is_ok() {
+        TWIM0.enable().write(|w| w.set_enable(Enable::Disabled));
+    } else {
+        // Embassy returns on NAK after requesting STOP, not after STOPPED.
+        // Keep the operation pinned until DMA is quiescent, even on timeout.
+        request_stop();
+        Timer::after_millis(1).await;
+        finish_stop();
+    }
+    result
+}
 
 pub(crate) struct Touch {
     bus: Twim<'static>,
@@ -39,15 +101,17 @@ impl Touch {
         // 100 kHz, external pull-ups on the module. TWISPI0 is shared
         // with SPI0, not the display's dedicated SPIM3.
         static TX: StaticCell<[u8; 2]> = StaticCell::new();
+        let bus = Twim::new(
+            twim,
+            Irqs,
+            sda,
+            scl,
+            twim::Config::default(),
+            TX.init([0; 2]),
+        );
+        TWIM0.enable().write(|w| w.set_enable(Enable::Disabled));
         Self {
-            bus: Twim::new(
-                twim,
-                Irqs,
-                sda,
-                scl,
-                twim::Config::default(),
-                TX.init([0; 2]),
-            ),
+            bus,
             rst: Output::new(rst, Level::Low, OutputDrive::Standard),
             irq: Input::new(irq, Pull::Up),
         }
@@ -61,16 +125,27 @@ impl Touch {
         // DisAutoSleep, point interrupts only (touch/change), no
         // automatic reset on a long hold without a chip gesture.
         for setting in [[0xfe, 0x07], [0xfa, 0x60], [0xfb, 0], [0xfc, 0]] {
-            self.bus.write(ADDRESS, &setting).await?;
+            transfer(self.bus.write(ADDRESS, &setting)).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn run(mut self) -> ! {
-        if self.init().await.is_err() {
-            // Optional hardware: never retry a missing device in a loop.
-            pending::<()>().await;
+    async fn connect(&mut self) {
+        loop {
+            for _ in 0..3 {
+                if self.init().await.is_ok() {
+                    return;
+                }
+            }
+            // No polling for absent hardware. Only a new edge or a new
+            // screen wake should start another batch of reset pulses.
+            WAKE.reset();
+            select(self.irq.wait_for_falling_edge(), WAKE.wait()).await;
         }
+    }
+
+    pub(super) async fn run(mut self) -> ! {
+        self.connect().await;
         let mut down = false;
         loop {
             let edge = self.irq.wait_for_falling_edge();
@@ -82,27 +157,13 @@ impl Touch {
                 edge.await;
             }
             let mut bytes = [0; 5];
-            let result = {
-                let mut read = pin!(self.bus.write_read(ADDRESS, &[0x02], &mut bytes));
-                // Never drop an in-flight EasyDMA transfer. Keep the buffer
-                // pinned until STOP even if a bad bus never releases SCL.
-                match select(&mut read, Timer::after_millis(20)).await {
-                    Either::First(result) => result,
-                    Either::Second(_) => {
-                        report(Contact::Cancel);
-                        let _ = read.await;
-                        Err(twim::Error::Timeout)
-                    }
-                }
-            };
-            let Ok(()) = result else {
+            let read = self.bus.write_read(ADDRESS, &[0x02], &mut bytes);
+            if transfer(read).await.is_err() {
                 report(Contact::Cancel);
-                if self.init().await.is_err() {
-                    pending::<()>().await;
-                }
+                self.connect().await;
                 down = false;
                 continue;
-            };
+            }
             let point = contact(bytes);
             if down || matches!(point, Contact::Point(..)) {
                 down = matches!(point, Contact::Point(..));

@@ -9,6 +9,7 @@ use embassy_nrf::{
         Priority,
         typelevel::{Interrupt as _, SPIM3},
     },
+    pac,
     peripherals::*,
     pwm::{DutyCycle, SimpleConfig, SimplePwm},
     spim::{self, Error, Spim},
@@ -19,7 +20,32 @@ use wren_ui::{
     panel::{self, MADCTL, STRIP_PIXELS},
 };
 
-use super::Irqs;
+use super::{Irqs, WAKE, wait_stopped};
+
+fn disable_pwm() {
+    if !wait_stopped(|| pac::PWM1.events_stopped().read() != 0) {
+        // Never enter System OFF with an unconfirmed DMA stop.
+        crate::board::corne::sys_reset();
+    }
+    pac::PWM1.enable().write(|w| w.set_enable(false));
+}
+
+pub(super) fn stop() {
+    let spi = pac::SPIM3;
+    if spi.enable().read().enable() == pac::spim::vals::Enable::Enabled {
+        spi.events_stopped().write_value(0);
+        spi.tasks_stop().write_value(1);
+        if !wait_stopped(|| spi.events_stopped().read() != 0) {
+            crate::board::corne::sys_reset();
+        }
+        spi.enable()
+            .write(|w| w.set_enable(pac::spim::vals::Enable::Disabled));
+    }
+    if pac::PWM1.enable().read().enable() {
+        pac::PWM1.tasks_stop().write_value(1);
+        disable_pwm();
+    }
+}
 
 // Waveshare 1.69inch Touch LCD Pico demo, LCD_1in69.c, InitReg.
 // Keep the module-specific voltage, porch and gamma settings, but use
@@ -111,14 +137,19 @@ impl Panel {
         }
     }
 
-    fn light(&mut self, percent: u8) {
+    async fn light(&mut self, percent: u8) {
         if self.light == percent {
             return;
         }
-        // Restart from idle rather than spin waiting for the end of a
-        // running period in SimplePwm::set_duty.
-        self.pwm.disable();
+        // STOP takes effect at the period boundary. Yield to the keyboard
+        // instead of spinning here or in SimplePwm::set_duty.
+        if self.pwm.is_enabled() {
+            pac::PWM1.tasks_stop().write_value(1);
+            Timer::after_millis(1).await;
+            disable_pwm();
+        }
         if percent != 0 {
+            pac::PWM1.events_stopped().write_value(0);
             self.pwm.enable();
             self.pwm
                 .set_duty(0, DutyCycle::inverted(u16::from(percent) * 10));
@@ -161,7 +192,7 @@ impl Panel {
     }
 
     pub(super) async fn sleep(&mut self, bank: &mut Bank) -> Result<(), Error> {
-        self.light(0);
+        self.light(0).await;
         if self.awake {
             self.write(bank, &[0x28], 0).await?;
             self.write(bank, &[0x10], 0).await?;
@@ -215,8 +246,9 @@ impl Panel {
         if !self.awake {
             self.write(&mut banks[0], &[0x29], 0).await?;
             self.awake = true;
+            WAKE.signal(());
         }
-        self.light(brightness);
+        self.light(brightness).await;
         Ok(())
     }
 }
