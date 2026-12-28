@@ -1,9 +1,10 @@
 //! The time during which a dongle lets a new computer pair on one of its
 //! Bluetooth places.
 //!
-//! Asking again on the same place, asking on another, typing to another
-//! computer, a computer connecting there and the end of
-//! [`PAIRING_WINDOW_MS`] all close it. [`bond_verdict`] keeps any bond
+//! Asking to stop, asking on another place, typing to another computer, a
+//! computer connecting there and the end of [`PAIRING_WINDOW_MS`] all close
+//! it. Starting and stopping are separate requests, so one that arrives late,
+//! after the window closed some other way, cannot reopen it. [`bond_verdict`] keeps any bond
 //! already in that place until a new one replaces it, so closing never loses
 //! one.
 
@@ -23,14 +24,15 @@ impl PairingWindow {
         self.open.map(|(slot, _)| slot)
     }
 
-    /// Opens the window on `slot`, closing any other; if it was already
-    /// open there, closes it instead.
-    pub fn toggle(&mut self, slot: u8, now_ms: u64) {
-        self.open = if self.slot() == Some(slot) {
-            None
-        } else {
-            Some((slot, now_ms.saturating_add(PAIRING_WINDOW_MS)))
-        };
+    /// Opens the window on `slot`, closing any other. If it was already
+    /// open there, its time starts again.
+    pub fn start(&mut self, slot: u8, now_ms: u64) {
+        self.open = Some((slot, now_ms.saturating_add(PAIRING_WINDOW_MS)));
+    }
+
+    /// Closes the window, if one is open.
+    pub fn stop(&mut self) {
+        self.open = None;
     }
 
     /// The person chose to type to Bluetooth place `slot`, or to USB with
@@ -177,15 +179,38 @@ mod tests {
 
     fn opened(slot: u8) -> PairingWindow {
         let mut w = PairingWindow::default();
-        w.toggle(slot, 1_000);
+        w.start(slot, 1_000);
         w
     }
 
     #[test]
-    fn a_second_pair_on_the_same_place_cancels_it() {
+    fn a_second_start_on_the_same_place_restarts_the_time() {
         let mut w = opened(2);
+        w.start(2, 2_000);
         assert_eq!(w.slot(), Some(2));
-        w.toggle(2, 2_000);
+        assert_eq!(w.next_deadline_ms(), Some(2_000 + PAIRING_WINDOW_MS));
+        w.stop();
+        assert_eq!(w.slot(), None);
+        assert_eq!(w.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn a_late_stop_after_choosing_another_computer_changes_nothing() {
+        // The switcher sends the stop after the choice that closed it.
+        let mut w = opened(0);
+        w.select(None);
+        w.stop();
+        assert_eq!(w.slot(), None);
+    }
+
+    #[test]
+    fn a_late_stop_after_the_new_computer_paired_changes_nothing() {
+        // Empty place 1 (slot 0) pairs just as the person leaves the list:
+        // Pair(1), then Event::Host(0, true), then the list's StopPairing.
+        let mut w = opened(0);
+        w.connected(0);
+        assert_eq!(w.slot(), None);
+        w.stop();
         assert_eq!(w.slot(), None);
         assert_eq!(w.next_deadline_ms(), None);
     }
@@ -193,7 +218,7 @@ mod tests {
     #[test]
     fn pairing_on_another_place_moves_the_window_and_restarts_the_time() {
         let mut w = opened(2);
-        w.toggle(3, 5_000);
+        w.start(3, 5_000);
         assert_eq!(w.slot(), Some(3));
         assert_eq!(w.next_deadline_ms(), Some(5_000 + PAIRING_WINDOW_MS));
     }

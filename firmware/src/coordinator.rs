@@ -625,19 +625,20 @@ impl Central<'_> {
                 if usize::from(slot) >= MAX_BT_PROFILES {
                     return false;
                 }
-                if self.screen.pairing.slot() != Some(slot) && self.select_computer(host, t) {
+                if self.select_computer(host, t) {
                     return true;
                 }
-                self.screen.pairing.toggle(slot, t);
-                if self.screen.pairing.slot().is_none() {
-                    return false;
-                }
+                self.screen.pairing.start(slot, t);
                 // Advertise for the new computer even if this place was
                 // disconnected by hand.
                 self.manual_disconnect[usize::from(slot)] = false;
                 let p = &self.config.power_policy;
                 apply(self.power.set_adv_suppressed(false, t, p), self.links)
                     || apply(self.power.rearm_advertising(t, p), self.links)
+            }
+            Touch::StopPairing => {
+                self.screen.pairing.stop();
+                false
             }
             Touch::LockLayer(layer) => {
                 self.engine.lock_layer(layer);

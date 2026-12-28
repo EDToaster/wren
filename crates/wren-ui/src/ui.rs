@@ -36,8 +36,12 @@ const WPM_SLOTS: usize = 10;
 pub enum Command {
     /// Type to this computer: 0 for USB, 1 to 4 for Bluetooth.
     SelectHost(u8),
-    /// Start or, if it is already waiting, stop pairing in this place.
+    /// Let a new computer pair in this Bluetooth place, or give the one
+    /// waiting there its full time again.
     Pair(u8),
+    /// Stop waiting for a new computer, wherever that is. Nothing happens
+    /// if no place is waiting.
+    StopPairing,
     /// Lock this layer; 0 returns to the base layer.
     LockLayer(u8),
     /// The person picked this screen design; remember it.
@@ -544,14 +548,13 @@ impl Ui {
         self.view = View::Home;
         self.page = 0;
         // Leaving the switcher ends an unfinished pairing.
-        if let Some(i) = self
-            .model
-            .hosts
-            .iter()
-            .position(|h| h.link == HostLink::Pairing)
-        {
-            self.send(Command::Pair(i as u8));
+        if self.pairing() {
+            self.send(Command::StopPairing);
         }
+    }
+
+    fn pairing(&self) -> bool {
+        self.model.hosts.iter().any(|h| h.link == HostLink::Pairing)
     }
 
     fn open(&mut self) {
@@ -603,7 +606,8 @@ impl Ui {
             })),
             Some(Target::Host(h)) if usize::from(h) < HOSTS => {
                 match self.model.hosts[usize::from(h)].link {
-                    HostLink::Empty | HostLink::Pairing if h != 0 => self.send(Command::Pair(h)),
+                    HostLink::Empty if h != 0 => self.send(Command::Pair(h)),
+                    HostLink::Pairing => self.send(Command::StopPairing),
                     _ => {
                         if h != self.model.host {
                             self.send(Command::SelectHost(h));
@@ -679,8 +683,7 @@ impl Ui {
     pub fn refresh(&mut self, now: u64) -> Option<u64> {
         self.check_hold(now);
         // Pairing takes a while on the computer's side, so wait for it.
-        let pairing = self.model.hosts.iter().any(|h| h.link == HostLink::Pairing);
-        if pairing {
+        if self.pairing() {
             self.opened_at = now;
         }
         if self.view == View::Switcher
@@ -754,7 +757,7 @@ impl Ui {
         if typed != 0 {
             at((now / 500 + 1) * 500);
         }
-        if self.view == View::Switcher && !pairing {
+        if self.view == View::Switcher && !self.pairing() {
             at(self.opened_at + SWITCHER_MS);
         }
         if let Some((due, _)) = self.hold_due() {

@@ -1,6 +1,6 @@
 //! One virtual panel per WebAssembly instance. The browser writes the fixed
 //! name buffer and reads the RGBA buffer; neither takes a pointer from JS.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use wren_ui::{
     Command, HEIGHT, HOSTS, HostLink, LAYERS, SCREENS, Target, WIDTH,
@@ -10,6 +10,8 @@ use wren_ui::{
 thread_local! {
     static RIG: RefCell<Rig> = RefCell::new(Rig::new(0, &typical()));
     static NAMES: RefCell<[u8; HOSTS * 10 + LAYERS * 6]> = const { RefCell::new([0; HOSTS * 10 + LAYERS * 6]) };
+    /// The place waiting for a new computer and how it was before.
+    static UNPAIRED: Cell<Option<(u8, HostLink)>> = const { Cell::new(None) };
     static PIXELS: RefCell<Vec<u8>> = RefCell::new(vec![255; WIDTH as usize * HEIGHT as usize * 4]);
 }
 
@@ -43,6 +45,7 @@ pub extern "C" fn reset(screen: u8, preset: usize) {
     // Count idle time from the moment the preview starts instead.
     rig.ui.touch(None, rig.now);
     RIG.set(rig);
+    UNPAIRED.set(None);
 }
 
 #[unsafe(no_mangle)]
@@ -120,6 +123,18 @@ pub extern "C" fn advance(ms: u32) -> i32 {
     })
 }
 
+/// Puts back the place that was waiting for a new computer as it was.
+fn stop_pairing(m: &mut wren_ui::Model) {
+    let before = UNPAIRED.take();
+    for (i, h) in (0..).zip(&mut m.hosts) {
+        if h.link == HostLink::Pairing {
+            h.link = before
+                .filter(|(at, _)| *at == i)
+                .map_or(HostLink::Empty, |(_, link)| link);
+        }
+    }
+}
+
 /// Stand in for the firmware, then return the command tag and argument.
 #[unsafe(no_mangle)]
 pub extern "C" fn take_command() -> u32 {
@@ -131,16 +146,19 @@ pub extern "C" fn take_command() -> u32 {
         let (tag, arg) = match c {
             Command::SelectHost(i) => {
                 m.host = i;
+                stop_pairing(&mut m);
                 (1, i)
             }
             Command::Pair(i) => {
+                stop_pairing(&mut m);
                 let link = &mut m.hosts[usize::from(i)].link;
-                *link = if *link == HostLink::Pairing {
-                    HostLink::Empty
-                } else {
-                    HostLink::Pairing
-                };
+                UNPAIRED.set(Some((i, *link)));
+                *link = HostLink::Pairing;
                 (2, i)
+            }
+            Command::StopPairing => {
+                stop_pairing(&mut m);
+                (5, 0)
             }
             Command::LockLayer(i) => {
                 (m.layer, m.locked) = (i, i);

@@ -206,6 +206,45 @@ fn every_computer_can_be_reached_in_the_switcher() {
     });
 }
 
+/// The switcher on its first page with place 1 waiting for a new computer.
+fn pairing_on_place_one(screen: u8) -> Rig {
+    let mut m = typical();
+    m.host = 1;
+    m.hosts[1].link = HostLink::Pairing;
+    let mut rig = Rig::new(screen, &m);
+    let hosts = target(&rig, |t| *t == Target::Hosts);
+    rig.tap_in(hosts);
+    assert_eq!(rig.ui.view(), View::Switcher);
+    rig
+}
+
+#[test]
+fn choosing_another_computer_while_pairing_only_stops_it() {
+    screens(|name, i| {
+        let mut rig = pairing_on_place_one(i);
+        let usb = target(&rig, |t| *t == Target::Host(0));
+        rig.tap_in(usb);
+        assert_eq!(
+            rig.ui.next_command(),
+            Some(Command::SelectHost(0)),
+            "{name}"
+        );
+        assert_eq!(rig.ui.next_command(), Some(Command::StopPairing), "{name}");
+        assert_eq!(rig.ui.next_command(), None, "{name}");
+    });
+}
+
+#[test]
+fn tapping_the_place_that_is_pairing_stops_it() {
+    screens(|name, i| {
+        let mut rig = pairing_on_place_one(i);
+        let place = target(&rig, |t| *t == Target::Host(1));
+        rig.tap_in(place);
+        assert_eq!(rig.ui.next_command(), Some(Command::StopPairing), "{name}");
+        assert_eq!(rig.ui.view(), View::Switcher, "{name}");
+    });
+}
+
 #[test]
 fn the_switcher_closes_by_itself_but_not_while_pairing() {
     screens(|_, i| {

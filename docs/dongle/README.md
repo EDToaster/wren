@@ -11,7 +11,7 @@ Two designs are built in, **Hedgerow** and **Pocket Bot**. Both show the active 
 | Touch | What it does |
 | --- | --- |
 | Swipe left or right | Next or previous computer |
-| Swipe up, or tap the computer | List of computers. Tap one to switch, or an empty place to pair |
+| Swipe up, or tap the computer | List of computers. Tap one to switch, or an empty place to pair. Tap the place again, or leave the list, to stop pairing |
 | Swipe down | Battery levels for three seconds |
 | Tap a layer | Lock it. Tap it again to unlock |
 | Hold a layer | Back to the base layer |
