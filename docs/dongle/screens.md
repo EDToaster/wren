@@ -9,14 +9,14 @@ Start at the root of the Wren checkout with Rust stable and Node 22 installed. T
 ```sh
 cargo fmt --all
 cargo test -p wren-ui --features fixtures --test screens
-cargo run -p wren-ui-sim -- target/screens starter  # lower-case name; spaces become hyphens
+cargo run -p wren-ui-sim -- target/screens
 rustup target add wasm32-unknown-unknown
 cd web
 npm ci
 npm run dev
 ```
 
-Open the printed address, choose **Demo mode → Screen**, then pick the picture. Tap, hold or drag inside the preview. Try typing, a lost half, a low battery and pairing from the preview menu. After editing Rust, restart `npm run dev` to rebuild it. The PNGs in `target/screens` show the other test cases; omit the last argument to render everything.
+Open the printed address, choose **Demo mode → Screen**, then pick the picture. Tap, hold or drag inside the preview. Compare the starter with the built-in screens using the preview menu. After editing Rust, restart `npm run dev` to rebuild it. The PNGs in `target/screens` show all the test cases. To render just one design, add its lower-case name with spaces replaced by hyphens after `target/screens`.
 
 ## Change the picture
 

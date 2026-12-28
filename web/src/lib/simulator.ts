@@ -52,6 +52,7 @@ export function startSimulator(panel: Panel, canvas: HTMLCanvasElement, screen: 
   let timer: number | undefined;
   let pointer: number | undefined;
   let letter = 0;
+  let applySettings: (() => void) | undefined;
 
   function frame(input?: () => void) {
     clearTimeout(timer);
@@ -96,8 +97,9 @@ export function startSimulator(panel: Panel, canvas: HTMLCanvasElement, screen: 
   canvas.onlostpointercapture = () => {
     if (pointer === undefined) return;
     pointer = undefined;
+    // A touch interrupted by the OS must not register as a tap.
     panel.reset(screen, preset);
-    frame();
+    frame(applySettings);
   };
   canvas.onkeydown = (e) => {
     const key = keys.indexOf(e.key);
@@ -117,7 +119,8 @@ export function startSimulator(panel: Panel, canvas: HTMLCanvasElement, screen: 
       }
       settings.host_names.forEach((n) => put(n, 10));
       settings.layer_names.forEach((n) => put(n, 6));
-      frame(() => panel.set_model(layers, settings.brightness_pct, settings.off_after_min));
+      applySettings = () => panel.set_model(layers, settings.brightness_pct, settings.off_after_min);
+      frame(applySettings);
     },
     stop() {
       clearTimeout(timer);

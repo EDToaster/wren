@@ -38,7 +38,11 @@ pub extern "C" fn reset(screen: u8, preset: usize) {
         "switcher-pairing",
     ][preset];
     let (_, make) = STATES.iter().find(|(n, _)| *n == name).unwrap();
-    RIG.set(make(screen));
+    let mut rig = make(screen);
+    // Fixtures start far from zero so transitions have already finished.
+    // Count idle time from the moment the preview starts instead.
+    rig.ui.touch(None, rig.now);
+    RIG.set(rig);
 }
 
 #[unsafe(no_mangle)]
@@ -164,4 +168,23 @@ pub extern "C" fn pixels() -> *const u8 {
             rgba.as_ptr()
         })
     })
+}
+
+#[test]
+fn idle_time_starts_when_the_preview_opens_not_at_the_fixture_epoch() {
+    reset(0, 0);
+    set_model(3, 70, 1);
+    advance(59_999);
+    assert_eq!(backlight(), 70);
+    assert_eq!(advance(1), -1);
+    assert_eq!(backlight(), 0);
+    touch(180, 100);
+    touch(80, 100);
+    touch(-1, -1);
+    assert_eq!(backlight(), 70);
+    assert_eq!(take_command(), 0, "first swipe just wakes the screen");
+    touch(180, 100);
+    touch(80, 100);
+    touch(-1, -1);
+    assert_eq!(take_command(), 0x101, "second swipe selects Bluetooth 1");
 }
