@@ -419,14 +419,28 @@ impl Guard {
             BondVerdict::Failed => {
                 // A bond this link made without a window is discarded, and
                 // any stored one stays.
-                if let Some(held) = held
-                    && held.security_level == SecurityLevel::Encrypted
-                {
-                    let _ = stack.remove_bond_information(held.identity);
-                    self.reassert(stack);
-                }
+                self.discard(stack, conn);
                 Trust::Failed
             }
+        }
+    }
+
+    /// Takes a bond that a pairing on `conn` left in the stack, and that was
+    /// never saved, out again, and puts any stored one back.
+    pub(super) fn discard(&self, stack: &BleStack<'_>, conn: &Conn<'_>) {
+        let peer = conn.peer_identity();
+        let held = stack.with_bond_information(|bonds| {
+            bonds
+                .iter()
+                .find(|bond| bond.identity.match_identity(&peer))
+                .cloned()
+        });
+        // A saved bond is held at the marker level.
+        if let Some(held) = held
+            && held.security_level == SecurityLevel::Encrypted
+        {
+            let _ = stack.remove_bond_information(held.identity);
+            self.reassert(stack);
         }
     }
 

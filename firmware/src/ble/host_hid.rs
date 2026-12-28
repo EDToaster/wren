@@ -1450,6 +1450,15 @@ fn restore_subscriptions(server: &HostServer<'_>, gatt: &Gatt<'_, '_>, mask: u8)
         .set_client_att_table(gatt.raw(), &table.view());
 }
 
+/// A [`Guard::check`] in progress. It can be saving a new bond, and a
+/// bond in the stack that no profile owns would turn its host away until
+/// a reboot, so nothing may drop the link meanwhile.
+#[derive(Default)]
+struct Checking {
+    busy: Cell<bool>,
+    done: Wake,
+}
+
 /// [`Guard::check`], unless the peer is `taken`: known by now to be the host
 /// of another profile, which this link must not be trusted as.
 async fn check(
@@ -1458,11 +1467,16 @@ async fn check(
     store: &SharedStore,
     conn: &Conn<'_>,
     taken: &impl Fn() -> bool,
+    checking: &Checking,
 ) -> Trust {
     if taken() {
         return Trust::Failed;
     }
-    guard.check(stack, store, conn).await
+    checking.busy.set(true);
+    let trust = guard.check(stack, store, conn).await;
+    checking.busy.set(false);
+    checking.done.signal(());
+    trust
 }
 
 /// Like [`check`], but gives a pairing that is still distributing keys a
@@ -1473,15 +1487,16 @@ async fn settle(
     store: &SharedStore,
     conn: &Conn<'_>,
     taken: &impl Fn() -> bool,
+    checking: &Checking,
 ) -> Trust {
     for _ in 0..SETTLE_STEPS {
-        let trust = check(guard, stack, store, conn, taken).await;
+        let trust = check(guard, stack, store, conn, taken, checking).await;
         if trust != Trust::Pending || !conn.is_connected() {
             return trust;
         }
         Timer::after(SETTLE_STEP).await;
     }
-    check(guard, stack, store, conn, taken).await
+    check(guard, stack, store, conn, taken, checking).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1665,6 +1680,7 @@ async fn serve<'a>(
     // Pairing can reveal the peer to be a host that another profile is
     // bonded to. That bond stands; this pairing does not.
     let taken = || pairing && !up.get() && claimed(hosts, index, &gatt.raw().peer_identity());
+    let checking = Checking::default();
 
     let events = async {
         let started = Instant::now();
@@ -1688,7 +1704,7 @@ async fn serve<'a>(
                     None
                 }
             };
-            let mut trust = check(guard, stack, store, gatt.raw(), &taken).await;
+            let mut trust = check(guard, stack, store, gatt.raw(), &taken, &checking).await;
             let gated = match &event {
                 Some(GattConnectionEvent::Gatt {
                     event: GattEvent::Read(read),
@@ -1701,7 +1717,7 @@ async fn serve<'a>(
             if gated && trust == Trust::Pending {
                 // The stack only passes these on once the link is
                 // encrypted, so pairing is about to complete.
-                trust = settle(guard, stack, store, gatt.raw(), &taken).await;
+                trust = settle(guard, stack, store, gatt.raw(), &taken, &checking).await;
             }
             if trust == Trust::Failed {
                 break;
@@ -2141,14 +2157,23 @@ async fn serve<'a>(
     };
 
     // `Some` is a command, `None` a pairing whose profile was deselected
-    // or whose window closed.
+    // or whose window closed. Either waits for a check in progress.
     let stop = async {
+        let mut cmd = None;
         loop {
-            if pairing && !up.get() && (!slot.active.get() || windowed && !slot.window.get()) {
-                break None;
+            if !checking.busy.get()
+                && (cmd.is_some()
+                    || pairing
+                        && !up.get()
+                        && (!slot.active.get() || windowed && !slot.window.get()))
+            {
+                break cmd;
             }
-            if let Either::First(cmd) = select(slot.cmd.wait(), slot.stop_wake.wait()).await {
-                break Some(cmd);
+            let woken = select3(slot.cmd.wait(), slot.stop_wake.wait(), checking.done.wait());
+            if let Either3::First(next) = woken.await
+                && cmd != Some(SlotCmd::Clear)
+            {
+                cmd = Some(next);
             }
         }
     };
@@ -2181,6 +2206,10 @@ async fn serve<'a>(
     let usable = up.replace(false);
     slot.hid.clear();
     close(gatt.raw()).await;
+    if pairing && !usable {
+        // The link ended before a bond it made was saved.
+        guard.discard(stack, gatt.raw());
+    }
     diag::host_down(index);
     if usable {
         bus::EVENTS.send(Event::Host(index, false)).await;
