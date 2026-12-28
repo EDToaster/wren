@@ -169,6 +169,7 @@ pub(super) fn warning(cx: &Cx<'_>, s: &mut Scene, alert: Alert) {
     let _ = match alert.kind {
         AlertKind::Low(p) => write!(msg, "{side} {p}% LOW"),
         AlertKind::Lost => write!(msg, "{side} LOST"),
+        AlertKind::BothLost => write!(msg, "L+R LOST"),
     };
     s.round(
         Rect::new(26, 180, 228, 48),

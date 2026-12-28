@@ -280,6 +280,18 @@ fn a_short_dropout_is_no_warning_and_a_new_one_warns_again() {
 }
 
 #[test]
+fn one_tap_dismisses_a_warning_about_both_halves() {
+    screens(|name, i| {
+        let mut m = typical();
+        m.halves = [Half::Lost; 2];
+        let mut rig = Rig::new(i, &m);
+        let area = target(&rig, |t| *t == Target::Alert);
+        rig.tap_in(area);
+        assert_eq!(find(&rig, |t| *t == Target::Alert), None, "{name}");
+    });
+}
+
+#[test]
 fn an_unknown_design_falls_back() {
     let mut ui = Ui::new();
     ui.set_screen(200);

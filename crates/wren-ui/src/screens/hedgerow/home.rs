@@ -313,9 +313,9 @@ fn mods(cx: &Cx<'_>, s: &mut Scene) {
     }
 }
 
-/// The computer strip. A sideways swipe slides it with the finger and
-/// brings in the computer it will switch to, which brightens once letting
-/// go would switch.
+/// The computer strip. A sideways swipe slides it with the finger. Once
+/// letting go would switch, the next computer snaps into place, so its name
+/// can be read before deciding.
 fn strip(cx: &Cx<'_>, s: &mut Scene) {
     let swipe = cx.drag.and_then(|d| Some((d, d.host?)));
     let armed = cx
@@ -332,10 +332,14 @@ fn strip(cx: &Cx<'_>, s: &mut Scene) {
         return;
     };
     s.clipped(STRIP, |s| {
-        let by = drag.by.clamp(-SLIDE, SLIDE);
+        if drag.armed {
+            host_line(cx, s, next, HOST_X, true);
+            return;
+        }
+        let by = drag.by;
         host_line(cx, s, host, HOST_X + by, true);
         let from = if by < 0 { SLIDE } else { -SLIDE };
-        host_line(cx, s, next, HOST_X + by + from, drag.armed);
+        host_line(cx, s, next, HOST_X + by + from, false);
     });
 }
 
@@ -422,6 +426,10 @@ fn alert_band(cx: &Cx<'_>, s: &mut Scene, alert: Alert) {
             if matches!(cx.model.halves[other as usize], Half::Linked(_)) {
                 let _ = write!(sub.1, " {} is fine", side_name(other).1);
             }
+        }
+        AlertKind::BothLost => {
+            let _ = title.push_str("Both halves lost");
+            sub.0 = "searching...";
         }
     }
     let mid = WIDTH / 2;

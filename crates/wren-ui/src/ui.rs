@@ -80,6 +80,8 @@ pub enum AlertKind {
     Low(u8),
     /// The half stopped answering.
     Lost,
+    /// Neither half answers; the side means nothing.
+    BothLost,
 }
 
 /// A warning about one half.
@@ -539,6 +541,12 @@ impl Ui {
             Some(Target::Alert) => {
                 if let Some(a) = self.alert(self.active_at) {
                     self.halves[a.side as usize].dismissed = true;
+                    if a.kind == AlertKind::BothLost {
+                        self.halves = self.halves.map(|w| HalfWatch {
+                            dismissed: true,
+                            ..w
+                        });
+                    }
                 }
             }
             Some(Target::Send(c)) => self.send(c),
@@ -562,7 +570,17 @@ impl Ui {
                 (!watch.dismissed).then_some(Alert { side, kind })
             })
         };
-        find(true).or_else(|| find(false))
+        let lost = find(true).map(|a| Alert {
+            kind: if (self.halves.iter())
+                .all(|w| !w.dismissed && w.lost_at.is_some_and(|t| now >= t + LOST_MS))
+            {
+                AlertKind::BothLost
+            } else {
+                a.kind
+            },
+            ..a
+        });
+        lost.or_else(|| find(false))
     }
 
     /// Backlight in percent. It is off while the computer sleeps, while
