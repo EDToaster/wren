@@ -1,5 +1,5 @@
 //! Fonts, tinted masks and pixel art. Fonts and masks are generated from
-//! TTF and SVG files by `tools/wren-ui-assets`; sprites are typed by hand.
+//! TTF and SVG files by `tools/ui_art.py`; sprites are typed by hand.
 
 use crate::Color;
 

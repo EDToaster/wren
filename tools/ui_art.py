@@ -28,7 +28,7 @@ import pathlib
 import sys
 import tomllib
 
-from PIL import Image, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 CRATE = pathlib.Path(__file__).resolve().parent.parent / "crates/wren-ui"
 
@@ -85,8 +85,6 @@ def font(spec):
             glyphs.append(f"g({len(bits)},0,0,0,0,{advance})")
             continue
         im = Image.new("L", (x1 - x0, y1 - y0), 0)
-        from PIL import ImageDraw
-
         d = ImageDraw.Draw(im)
         d.fontmode = "1" if mono else "L"
         d.text((-x0, -y0), c, font=face, fill=255, anchor="ls")
@@ -136,7 +134,7 @@ def build(folder):
     if spec.get("font"):
         out += (
             "const fn g(offset: u32, w: u8, h: u8, x: i8, top: i8, advance: u16) -> Glyph {\n"
-            "    Glyph { offset, w, h, x, top, advance }\n}\n\n"
+            "    Glyph {\n        offset,\n        w,\n        h,\n        x,\n        top,\n        advance,\n    }\n}\n\n"
         )
     out += "\n".join("#[rustfmt::skip]\n" + text if not text.startswith("///") else text.replace("\npub", "\n#[rustfmt::skip]\npub", 1) for _, text, _ in parts)
     (folder / "art.rs").write_text(out)
