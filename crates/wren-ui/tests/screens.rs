@@ -326,3 +326,31 @@ fn choosing_the_same_design_keeps_the_switcher_page() {
         assert!(rig.panel == before, "{name}: the page changed");
     });
 }
+
+#[test]
+fn a_computer_waiting_to_pair_looks_different_from_a_free_place() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        rig.swipe(0, -90);
+        for _ in 0..SCREENS[usize::from(i)].switcher_pages() {
+            if find(&rig, |t| *t == Target::Host(4)).is_some() {
+                break;
+            }
+            rig.swipe(-90, 0);
+        }
+        let area = target(&rig, |t| *t == Target::Host(4));
+        let pixels = |r: &Rig| {
+            (area.y..area.bottom())
+                .flat_map(|y| {
+                    let at = y as usize * WIDTH as usize + area.x as usize;
+                    r.panel[at..at + area.w as usize].to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+        let free = pixels(&rig);
+        let mut m = typical();
+        m.hosts[4].link = HostLink::Pairing;
+        rig.set(&m);
+        assert!(pixels(&rig) != free, "{name}: pairing looks free");
+    });
+}
