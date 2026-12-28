@@ -16,7 +16,7 @@
 //! holding both layer keys, that holds the bootloader keys and `BtClear`.
 
 use wren_protocol::{
-    Action, Component, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_KEYS, Modifiers,
+    Action, Component, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_KEYS, Modifiers, pressed_bit,
 };
 
 /// Which half of a split keyboard a matrix position belongs to.
@@ -126,6 +126,17 @@ impl CorneMatrixMap {
             Some((half, _, _)) => Some(half),
             None => None,
         }
+    }
+
+    /// Bit mask of the logical key positions on `half` that are held in a
+    /// split batch's `pressed_mask` (see [`pressed_bit`]).
+    pub fn held_keys(half: SplitHalf, pressed_mask: u32) -> u64 {
+        (0..Self::KEY_COUNT)
+            .filter(|key| match Self::matrix_position(*key) {
+                Some((on, row, col)) => on == half && pressed_mask & pressed_bit(row, col) != 0,
+                None => false,
+            })
+            .fold(0, |mask, key| mask | 1 << key)
     }
 
     /// Bit mask of every logical key position on `half`, in the format of
@@ -317,6 +328,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn held_keys_reads_one_half_of_a_pressed_mask() {
+        let mask = pressed_bit(0, 1) | pressed_bit(3, 0);
+        assert_eq!(
+            CorneMatrixMap::held_keys(SplitHalf::Right, mask),
+            1 << 7 | 1 << 39
+        );
+        assert_eq!(CorneMatrixMap::held_keys(SplitHalf::Left, mask), 1 << 1);
     }
 
     #[test]

@@ -307,7 +307,7 @@ ReconnectDiagnostics
 10. `SetPowerPolicy(PowerPolicy)`
 11. `SaveConfig` — persist active `DynamicConfig` to internal flash
 12. `ResetDefaults` — restore factory Corne defaults (RAM + flash)
-13. `SetOutputMode(OutputMode)` — a dongle answers `Unsupported` to `Auto`, because it types only to the computer chosen. On a dongle, held keys are let go on the computer it leaves
+13. `SetOutputMode(OutputMode)` — a dongle answers `Unsupported` to `Auto`, because it types only to the computer chosen. Held keys are let go on the computer left, as for `BtSelect` (see the architecture doc)
 14. `EnterBootloader(Component)` — reboot one board into its UF2 bootloader. `NotConnected` if it cannot be reached; nothing reboots then. The board answering replies before it reboots. Firmware built before the target was added takes no payload and rejects this with `CodecError`
 15. `GetDiagnostics` — optional; existing firmware can reject this with `CodecError` or `Unsupported`. Do not change the v1 status or identity layouts.
 16. `GetReconnectDiagnostics` — optional in the same way: firmware without it answers `CodecError`, and a dongle built before it had Bluetooth computers answers `Unsupported`. Reading it is not activity.

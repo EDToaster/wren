@@ -313,6 +313,9 @@ pub struct KeymapEngine {
     combos: ComboState,
     /// Last report handed to the firmware.
     report: HidReport,
+    /// Bit `i` set: physical key `i` was let go by
+    /// [`KeymapEngine::leave_host`] and is ignored until it is seen released.
+    left_behind: u64,
 }
 
 impl Default for KeymapEngine {
@@ -337,6 +340,7 @@ impl KeymapEngine {
             last_tap_position: None,
             combos: ComboState::new(),
             report: HidReport::EMPTY,
+            left_behind: 0,
         }
     }
 
@@ -360,7 +364,11 @@ impl KeymapEngine {
         self.run_timers(now_ms, config, &mut out);
 
         let known = key_index < config.key_count && usize::from(key_index) < MAX_KEYS;
-        if known && self.is_down(key_index) != pressed {
+        if known && self.left_behind >> key_index & 1 == 1 {
+            if !pressed {
+                self.left_behind &= !(1 << key_index);
+            }
+        } else if known && self.is_down(key_index) != pressed {
             self.down ^= 1 << key_index;
             if pressed {
                 self.combo_press(key_index, now_ms, config, &mut out);
@@ -421,20 +429,51 @@ impl KeymapEngine {
         (u8::BITS - 1 - (self.toggled_layers | 1).leading_zeros()) as u8
     }
 
-    /// Physical keys down that hold a layer active.
+    /// Lets go of every key for a switch to another computer. Returns the
+    /// empty report for the computer left, if it had anything down.
     ///
-    /// Before switching computers, release every other key in
-    /// [`KeymapEngine::pressed_keys`], so nothing stays held on the computer
-    /// left behind or reaches the next one, while the layer that led to the
-    /// switch stays.
-    pub fn layer_keys(&self) -> u64 {
-        self.held
-            .iter()
-            .take(MAX_KEYS)
-            .enumerate()
-            .filter(|(_, held)| matches!(held, Held::Layer(_)))
-            .fold(0, |mask, (position, _)| mask | 1 << position)
-            & self.down
+    /// Keys holding a layer, alone or as a combo, stay down: the layer that
+    /// led to the switch must not drop under the finger. Every other key
+    /// down is let go and stays up, its presses ignored, until it is seen
+    /// released, so nothing held reaches the next computer, not even when a
+    /// split half that reconnects repeats its held keys as presses. What is
+    /// still undecided, a hold-tap and the keys behind it or a combo not yet
+    /// complete, is dropped without typing anything.
+    pub fn leave_host(&mut self) -> Option<HidReport> {
+        self.undecided = None;
+        self.captured.clear();
+        self.observed = 0;
+        let held = &self.held;
+        let mut kept = self.combos.keep_layer_combos(|id| {
+            matches!(held[usize::from(COMBO_POSITION_BASE + id)], Held::Layer(_))
+        });
+        for (position, held) in self.held.iter_mut().enumerate() {
+            // A layer whose release was dropped above is let go here.
+            let owner = matches!(held, Held::Layer(_))
+                && match position.checked_sub(MAX_KEYS) {
+                    None => self.down >> position & 1 == 1,
+                    Some(id) => self.combos.is_active(id as u8),
+                };
+            if !owner {
+                *held = Held::Nothing;
+            } else if position < MAX_KEYS {
+                kept |= 1 << position;
+            }
+        }
+        self.left_behind |= self.down & !kept;
+        self.down &= kept;
+        self.update_layers();
+        let mut out = EngineOutputs::new();
+        self.emit_report(&mut out);
+        out.reports.last().copied()
+    }
+
+    /// Notes that the physical keys in `keys` are up, as a split half
+    /// reports with its whole state: a key [`KeymapEngine::leave_host`] let
+    /// go is taken again on its next press, even if its release was lost
+    /// with the link.
+    pub fn keys_up(&mut self, keys: u64) {
+        self.left_behind &= !keys;
     }
 
     /// Index of the highest active layer.

@@ -253,6 +253,14 @@ impl Central<'_> {
             self.route = next;
         }
     }
+    /// [`Central::sync_route`] after a choice of output: the keys held are
+    /// let go if it changes computer.
+    fn switch_route(&mut self) {
+        if self.power.active_transport() != self.route {
+            let _ = self.engine.leave_host();
+        }
+        self.sync_route();
+    }
     fn active_ble_connected(&self) -> bool {
         self.host_links[usize::from(self.rpc.status.active_bt_profile)]
     }
@@ -264,9 +272,15 @@ impl Central<'_> {
             _ => 0,
         }
     }
+    /// Lets go of the keys held on the computer being left: see
+    /// [`KeymapEngine::leave_host`].
+    fn leave_host(&mut self) {
+        if let Some(report) = self.engine.leave_host() {
+            send_report(self.route, report);
+        }
+    }
     /// Makes a dongle type to computer `host` (see [`Central::computer`])
-    /// and to no other, even while it is away. Keys held on the computer it
-    /// leaves are let go there and stay up until pressed again.
+    /// and to no other, even while it is away.
     fn select_computer(&mut self, host: u8, t: u64) -> bool {
         if usize::from(host) > MAX_BT_PROFILES {
             return false;
@@ -274,17 +288,7 @@ impl Central<'_> {
         #[cfg(feature = "screen")]
         self.screen.pairing.select(host.checked_sub(1));
         if host != self.computer() {
-            // Keys holding a layer stay down: the layer that led here, such
-            // as the one with the host keys, must not drop under the finger.
-            let keys = self.engine.pressed_keys() & !self.engine.layer_keys();
-            for key in 0..Map::KEY_COUNT {
-                if keys & 1u64 << key != 0 {
-                    let out = self.engine.handle_key_event(key, false, t, self.config);
-                    for r in out.reports {
-                        send_report(self.route, r);
-                    }
-                }
-            }
+            self.leave_host();
         }
         self.power.set_output_mode(if host == 0 {
             wren_protocol::OutputMode::Usb
@@ -295,12 +299,14 @@ impl Central<'_> {
         host > 0 && self.select_host(host - 1, t)
     }
     fn select_host(&mut self, slot: u8, t: u64) -> bool {
-        let policy = &self.config.power_policy;
         self.manual_disconnect[usize::from(slot)] = false;
         // Selecting a profile asks for its host now: burst, as after a wake.
         if !self.profile.select(slot) {
+            let policy = &self.config.power_policy;
             return apply(self.power.burst_advertising(t, policy), self.links);
         }
+        self.leave_host();
+        let policy = &self.config.power_policy;
         self.rpc.status.active_bt_profile = slot;
         BLE_HID.clear();
         PROFILE.sender().send(self.profile);
@@ -420,7 +426,7 @@ impl Central<'_> {
                         }
                     } else {
                         self.power.toggle_output_mode();
-                        self.sync_route();
+                        self.switch_route();
                     }
                 }
                 SystemEvent::Bootloader(target) => {
@@ -581,7 +587,7 @@ impl Central<'_> {
                 sleep |= self.select_computer(host, now());
             } else {
                 self.power.set_output_mode(mode);
-                self.sync_route();
+                self.switch_route();
             }
         }
         // The transport reboots this board once the reply is out.
@@ -733,11 +739,20 @@ impl Central<'_> {
         model
     }
     /// Delivers every edge of a split batch in order, stopping if one of
-    /// them ends in sleep.
-    fn keys(&mut self, slot: u8, edges: &[SplitKeyEdge], t: u64) -> bool {
-        edges
+    /// them ends in sleep. The keys the half then holds, `held`, tell which
+    /// keys let go by [`KeymapEngine::leave_host`] are up, even if their
+    /// release was lost.
+    fn keys(&mut self, slot: u8, edges: &[SplitKeyEdge], held: u32, t: u64) -> bool {
+        let half = half(slot);
+        if edges
             .iter()
-            .any(|e| self.key(half(slot), e.row(), e.col(), e.pressed(), t))
+            .any(|e| self.key(half, e.row(), e.col(), e.pressed(), t))
+        {
+            return true;
+        }
+        self.engine
+            .keys_up(Map::half_mask(half) & !Map::held_keys(half, held));
+        false
     }
 }
 fn half(slot: u8) -> SplitHalf {
@@ -878,10 +893,15 @@ pub async fn central(
                 {
                     c.key(half(slot), row, col, pressed, t)
                 }
-                Event::Remote(slot, Remote::KeyBatch { edges, .. })
-                    if c.links.get(slot as usize) == Some(&true) =>
-                {
-                    c.keys(slot, &edges, t)
+                Event::Remote(
+                    slot,
+                    Remote::KeyBatch {
+                        edges,
+                        pressed_mask,
+                        ..
+                    },
+                ) if c.links.get(slot as usize) == Some(&true) => {
+                    c.keys(slot, &edges, pressed_mask, t)
                 }
                 Event::Remote(
                     slot,

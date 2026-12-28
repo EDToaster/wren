@@ -1043,20 +1043,110 @@ fn a_layer_toggled_by_key_shows_as_locked() {
     assert_eq!(rig.engine.locked_layer(), 2);
 }
 
+// ---------------------------------------------------------------------
+// Leaving a computer
+// ---------------------------------------------------------------------
+
 #[test]
-fn releasing_all_but_layer_keys_keeps_the_layer_and_empties_the_report() {
+fn leaving_a_host_keeps_the_layer_and_lets_go_of_the_rest() {
     let mut rig = Rig::corne();
     let _ = rig.press(MO_NAV, 0);
-    let _ = rig.press(W, 10);
-    assert_eq!(rig.engine.layer_keys(), mask(&[MO_NAV]));
-
-    let others = rig.engine.pressed_keys() & !rig.engine.layer_keys();
-    assert_eq!(others, mask(&[W]));
-    let out = rig.release(W, 20);
-    assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+    let _ = rig.press(NAV_LEFT, 10);
+    assert_eq!(rig.engine.leave_host(), Some(HidReport::EMPTY));
     assert_eq!(rig.engine.active_layer_mask(), 0b011, "nav is still held");
-    // The physical release that follows later changes nothing.
-    assert!(rig.release(W, 30).reports.is_empty());
+    assert!(rig.release(NAV_LEFT, 20).is_empty());
+    let _ = rig.release(MO_NAV, 30);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+}
+
+#[test]
+fn a_key_left_behind_ignores_presses_until_it_is_released() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(W, 0);
+    assert_eq!(rig.engine.leave_host(), Some(HidReport::EMPTY));
+    // A split half that reconnects repeats the keys it holds as presses.
+    assert!(rig.press(W, 10).is_empty());
+    assert!(rig.release(W, 20).is_empty());
+    assert_eq!(
+        rig.press(W, 30).reports.as_slice(),
+        [kb(NONE, &[KeyCode::W])]
+    );
+}
+
+#[test]
+fn a_key_left_behind_is_taken_again_once_seen_up() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(W, 0);
+    let _ = rig.engine.leave_host();
+    // Its release was lost with the link, but the half's state shows it up.
+    rig.engine.keys_up(mask(&[W]));
+    assert_eq!(
+        rig.press(W, 30).reports.as_slice(),
+        [kb(NONE, &[KeyCode::W])]
+    );
+}
+
+#[test]
+fn leaving_a_host_drops_an_undecided_hold_tap_without_typing() {
+    let mut rig = Rig::corne();
+    assert!(rig.press(F, 0).is_empty());
+    assert!(rig.press(W, 10).is_empty());
+    assert_eq!(rig.engine.leave_host(), None);
+    assert_eq!(rig.deadline(), None);
+    assert!(rig.tick(1_000).is_empty());
+    assert!(rig.release(F, 1_010).is_empty());
+    assert!(rig.release(W, 1_020).is_empty());
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn leaving_a_host_drops_a_pending_combo_without_typing() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], COMBO_ACTION);
+    assert!(rig.press(Q, 0).is_empty());
+    assert_eq!(rig.engine.leave_host(), None);
+    assert!(rig.tick(1_000).is_empty());
+    assert!(rig.release(Q, 1_010).is_empty());
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn leaving_a_host_keeps_a_layer_held_by_a_combo() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], Action::MomentaryLayer(1));
+    let _ = rig.press(Q, 0);
+    let _ = rig.press(W, 10);
+    let _ = rig.press(NAV_LEFT, 20);
+    assert_eq!(rig.engine.leave_host(), Some(HidReport::EMPTY));
+    assert_eq!(rig.engine.active_layer_mask(), 0b011);
+    assert!(rig.release(NAV_LEFT, 30).is_empty());
+    let _ = rig.release(Q, 40);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+    let _ = rig.release(W, 50);
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn leaving_a_host_lets_go_of_a_layer_whose_release_waited() {
+    let mut rig = Rig::corne();
+    rig.set_test_profile(plain_profile(HoldTapFlavor::HoldPreferred));
+    rig.set_key(
+        1,
+        Q,
+        Action::HoldTap {
+            profile_id: TEST_PROFILE,
+            hold_code: KeyCode::LCTRL,
+            hold_mods: NONE,
+            tap_code: KeyCode::Q,
+            tap_mods: NONE,
+        },
+    );
+    let _ = rig.press(MO_NAV, 0);
+    assert!(rig.press(Q, 10).is_empty());
+    // The release of nav waits behind the undecided hold-tap.
+    let _ = rig.release(MO_NAV, 20);
+    assert_eq!(rig.engine.leave_host(), None);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
 }
 
 #[test]
