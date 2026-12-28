@@ -51,6 +51,7 @@ jobs:
           cargo clippy --bin corne_left --features dongle -- -D warnings
           cargo clippy --bin corne_left --features screen -- -D warnings
           cargo clippy --bin corne_right --features left-satellite -- -D warnings
+          cargo clippy --bin corne_right --features xiao-ble,left-satellite -- -D warnings
           cargo clippy --bins --features rc-clock,dongle,left-satellite,split-recovery,ext-power-high-z,reg0-dcdc,errata-246 -- -D warnings
           cargo clippy --bins --features xiao-ble,split-recovery -- -D warnings
           cargo clippy --all-features --bins -- -D warnings
@@ -80,6 +81,8 @@ jobs:
           cargo build --release --features xiao-ble,rc-clock --bins
           python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_left ../dist/xiao_left_rc.uf2
           python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_right ../dist/xiao_right_rc.uf2
+          cargo build --release --features xiao-ble,left-satellite --bin corne_right
+          python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_right ../dist/xiao_left_satellite.uf2
           cargo build --release --features xiao-ble,split-recovery --bin forget_split_bonds
           python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/forget_split_bonds ../dist/xiao_forget_split_bonds.uf2
       - name: Upload UF2 artifacts

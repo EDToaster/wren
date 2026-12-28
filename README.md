@@ -61,6 +61,9 @@ cargo build --release --features xiao-ble --bin corne_left
 cargo build --release --features dongle --bin corne_left
 cargo build --release --features left-satellite --bin corne_right
 
+# XIAO dongle with a touch screen; see docs/dongle/README.md
+cargo build --release --features screen --bin corne_left
+
 # Maintenance UF2 to clear split-only bonds while keeping host profiles & keymap
 cargo build --release --features split-recovery --bin forget_split_bonds
 
