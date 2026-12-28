@@ -33,7 +33,7 @@ use embassy_sync::watch::Receiver;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::Vec;
 use trouble_host::prelude::*;
-use wren_core::{AdvMode, BondVerdict, ScanMode, bond_admits, bond_verdict};
+use wren_core::{AdvMode, BondVerdict, ScanMode, bond_admits, bond_verdict, slot_open};
 use wren_protocol::{
     SplitCentralCommand, SplitPeripheralEvent, decode_split_command, decode_split_event,
     encode_split_command, encode_split_event, reconcile_key_batch, uuid,
@@ -271,14 +271,23 @@ pub(super) struct Guard {
     fresh: bool,
     /// Flash could not be read: neither trust nor pair.
     locked: bool,
-    /// A new peer may pair in place of the stored one, which is kept, and
-    /// turned away, until the new bond has been saved.
-    replacing: bool,
+    /// The pairing window is open: a new peer may pair, in place of any
+    /// stored one, which is kept, and turned away, until the new bond has
+    /// been saved.
+    window: bool,
+    /// An empty slot, too, only pairs while its window is open.
+    window_only: bool,
 }
 
 impl Guard {
-    /// Loads `slot` and hands its bond to the stack.
-    pub(super) async fn load(stack: &BleStack<'_>, store: &SharedStore, slot: u8) -> Self {
+    /// Loads `slot` and hands its bond to the stack. With `window_only`,
+    /// the slot never pairs outside a pairing window, even while empty.
+    pub(super) async fn load(
+        stack: &BleStack<'_>,
+        store: &SharedStore,
+        slot: u8,
+        window_only: bool,
+    ) -> Self {
         let loaded = store.lock().await.try_load_bond(slot).await;
         let (stored, locked) = match loaded {
             Ok(Some(bond)) => {
@@ -296,7 +305,8 @@ impl Guard {
             stored,
             fresh: false,
             locked,
-            replacing: false,
+            window: false,
+            window_only,
         }
     }
 
@@ -306,7 +316,7 @@ impl Guard {
             let _ = stack.remove_bond_information(bond.identity);
         }
         self.locked = true;
-        self.replacing = false;
+        self.window = false;
     }
 
     /// Hands the persisted bond to the stack again, after a pairing on
@@ -335,21 +345,19 @@ impl Guard {
         self.stored.as_ref().map(|bond| bond.identity)
     }
 
-    /// No bond is stored, or it is being replaced, so the next peer to pair
-    /// is persisted.
+    /// The next peer to pair is persisted, see [`slot_open`].
     pub(super) fn open(&self) -> bool {
-        !self.locked && (self.stored.is_none() || self.replacing)
+        !self.locked && slot_open(self.stored.is_some(), self.window, self.window_only)
     }
 
-    /// A new peer may pair in place of the stored one.
-    pub(super) fn replacing(&self) -> bool {
-        self.replacing
+    /// Only an open pairing window lets a new peer in.
+    pub(super) fn windowed(&self) -> bool {
+        self.window_only || self.stored.is_some()
     }
 
-    /// Lets a new peer pair in place of the stored one, or stops that. Call
-    /// between links only.
-    pub(super) fn set_replacing(&mut self, replacing: bool) {
-        self.replacing = replacing && self.stored.is_some();
+    /// Opens or closes the pairing window. Call between links only.
+    pub(super) fn set_window(&mut self, window: bool) {
+        self.window = window;
     }
 
     /// The slot can neither trust nor pair.
@@ -369,7 +377,7 @@ impl Guard {
             .stored
             .as_ref()
             .map(|s| s.identity.match_identity(&peer));
-        if !bond_admits(stored, self.replacing) {
+        if !bond_admits(stored, self.open()) {
             return false;
         }
         // Only an open slot creates bonds.
@@ -401,7 +409,7 @@ impl Guard {
         // reached by a pairing that left no bond behind, i.e. by someone
         // borrowing the peer's address.
         let proven = self.fresh || level == SecurityLevel::EncryptedAuthenticated;
-        match bond_verdict(stored, held.is_some(), self.replacing, proven) {
+        match bond_verdict(stored, held.is_some(), self.open(), proven) {
             BondVerdict::Pending => Trust::Pending,
             BondVerdict::Trusted => Trust::Trusted,
             BondVerdict::Adopt => match held {
@@ -409,12 +417,13 @@ impl Guard {
                 None => Trust::Failed,
             },
             BondVerdict::Failed => {
-                // A new bond made here without a window: keep the stored one.
-                if let (Some(stored), Some(held)) = (&self.stored, held)
-                    && *stored != held
+                // A bond this link made without a window is discarded, and
+                // any stored one stays.
+                if let Some(held) = held
+                    && held.security_level == SecurityLevel::Encrypted
                 {
                     let _ = stack.remove_bond_information(held.identity);
-                    let _ = stack.add_bond_information(stored.clone());
+                    self.reassert(stack);
                 }
                 Trust::Failed
             }
@@ -444,7 +453,7 @@ impl Guard {
             }
             self.stored = Some(marked);
             self.fresh = true;
-            self.replacing = false;
+            self.window = false;
             return Trust::Trusted;
         }
         // Never trust a pairing that would not survive a reboot.
@@ -502,7 +511,7 @@ pub async fn peripheral(stack: &BleStack<'_>, store: &SharedStore) {
     else {
         return;
     };
-    let mut guard = Guard::load(stack, store, SPLIT_BOND_BASE).await;
+    let mut guard = Guard::load(stack, store, SPLIT_BOND_BASE, false).await;
     let mut radio = stack.peripheral();
 
     loop {
@@ -1091,7 +1100,7 @@ async fn slot_task<'a>(
     else {
         return;
     };
-    let mut guard = Guard::load(stack, store, SPLIT_BOND_BASE + id).await;
+    let mut guard = Guard::load(stack, store, SPLIT_BOND_BASE + id, false).await;
     let peer = store.lock().await.try_load_peer(id).await;
     match (peer, guard.open()) {
         // Paired: a bond and the address it belongs to.

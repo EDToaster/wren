@@ -62,7 +62,9 @@ pub use config::{ConfigError, DynamicConfig, Layers};
 pub use corne::{CorneMatrixMap, SplitHalf};
 pub use debounce::{DebounceEvent, DebounceEvents, Debouncer};
 pub use keymap::{EngineOutputs, HidReport, KeymapEngine, ReportKind, ReportsEnabled, SystemEvent};
-pub use pairing::{BondVerdict, PAIRING_WINDOW_MS, PairingWindow, bond_admits, bond_verdict};
+pub use pairing::{
+    BondVerdict, PAIRING_WINDOW_MS, PairingWindow, bond_admits, bond_verdict, slot_open,
+};
 pub use power::{
     ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerResidency, PowerRole,
     ScanMode, resolve_output_target, sleep_ack_grace_ms,

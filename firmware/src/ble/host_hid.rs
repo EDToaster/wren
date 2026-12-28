@@ -28,6 +28,8 @@
 //! needs the profile to be cleared first, or, from the dongle's screen, a
 //! pairing window: for its duration the profile is open while its bonded host
 //! is turned away, and the bond is only replaced once a new host has paired.
+//! On a dongle with a screen, a profile without a bond is only open in its
+//! window too, and neither advertises nor lets a host in otherwise.
 //!
 //! Every profile uses the same device address, and the stack tells bonds
 //! apart by the host's identity address. One host can therefore be bonded to
@@ -100,6 +102,8 @@ use wren_core::hid::{
 /// Host profiles. Each has a bond slot of the same number, and may have a
 /// link of its own.
 const HOST_SLOTS: usize = MAX_BT_PROFILES;
+/// Every pairing waits for the person to open a window on the screen.
+const WINDOW_ONLY: bool = cfg!(feature = "screen");
 const _: () = assert!(HOST_SLOTS == 4 && HOST_SLOTS == crate::storage::HOST_SLOTS as usize);
 
 const CONFIG_SERVICE: [u8; 16] = uuid::CONFIG_SERVICE_UUID.to_le_bytes();
@@ -954,10 +958,10 @@ pub async fn run(stack: &BleStack<'static>, store: &SharedStore) {
     // subscriptions are at hand, before any host can connect. A bond only
     // leaves the stack again when its profile is cleared.
     let guards = [
-        Guard::load(stack, store, 0).await,
-        Guard::load(stack, store, 1).await,
-        Guard::load(stack, store, 2).await,
-        Guard::load(stack, store, 3).await,
+        Guard::load(stack, store, 0, WINDOW_ONLY).await,
+        Guard::load(stack, store, 1, WINDOW_ONLY).await,
+        Guard::load(stack, store, 2, WINDOW_ONLY).await,
+        Guard::load(stack, store, 3, WINDOW_ONLY).await,
     ];
     let masks = [
         stored_subscriptions(store, 0).await,
@@ -1108,6 +1112,11 @@ fn plan(hosts: &Hosts<'_>, mode: AdvMode) -> Option<Plan> {
     }
     let open = slot.open.get();
     let bonded = slot.identity.get().filter(|_| !open);
+    if !open && bonded.is_none() {
+        // An empty profile that waits for its pairing window: no host
+        // could connect.
+        return None;
+    }
     let mode = match mode {
         AdvMode::Burst if bonded.is_none() => AdvMode::Fast,
         mode => mode,
@@ -1498,7 +1507,7 @@ async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut s
     } = *ctx;
     let slot = &hosts.slots[usize::from(index)];
     loop {
-        guard.set_replacing(slot.window.get());
+        guard.set_window(slot.window.get());
         hosts.sync(index, &guard);
         slot.busy.set(false);
         hosts.adv_wake.signal(());
@@ -1516,7 +1525,7 @@ async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut s
                 // There is no link to drop.
                 Either4::Third(SlotCmd::Disconnect) => {}
                 Either4::Fourth(()) => {
-                    guard.set_replacing(slot.window.get());
+                    guard.set_window(slot.window.get());
                     hosts.sync(index, &guard);
                     hosts.adv_wake.signal(());
                 }
@@ -1606,8 +1615,8 @@ async fn serve<'a>(
     }
     // Only the active profile takes in a new host.
     let pairing = guard.open();
-    // In a pairing window, which can close before the host has paired.
-    let replacing = guard.replacing();
+    // Only in a pairing window, which can close before the host has paired.
+    let windowed = guard.windowed();
     let handle = conn.handle().raw();
     let Ok(gatt) = conn.with_attribute_server(&server.server) else {
         return End::Dropped { usable: false };
@@ -2135,7 +2144,7 @@ async fn serve<'a>(
     // or whose window closed.
     let stop = async {
         loop {
-            if pairing && !up.get() && (!slot.active.get() || replacing && !slot.window.get()) {
+            if pairing && !up.get() && (!slot.active.get() || windowed && !slot.window.get()) {
                 break None;
             }
             if let Either::First(cmd) = select(slot.cmd.wait(), slot.stop_wake.wait()).await {

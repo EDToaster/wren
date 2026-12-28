@@ -78,11 +78,23 @@ pub enum BondVerdict {
     Failed,
 }
 
+/// Whether a bond slot takes in a new peer. One with a bond only does
+/// while its pairing `window` is open. An empty one always does, unless
+/// `window_only`: a dongle with a screen pairs only when the person opened
+/// a window, since anyone in reach could pair with it otherwise.
+pub fn slot_open(bonded: bool, window: bool, window_only: bool) -> bool {
+    window || !(bonded || window_only)
+}
+
 /// Whether a bond slot lets a peer connect at all. `stored` is `None` for an
-/// empty slot, else whether the peer is the bonded one. While `replacing`,
-/// the bonded peer is turned away and only others may try to pair.
-pub fn bond_admits(stored: Option<bool>, replacing: bool) -> bool {
-    stored != Some(replacing)
+/// empty slot, else whether the peer is the bonded one. `open` is
+/// [`slot_open`]. While a slot with a bond is open, its peer is turned away
+/// and only others may try to pair.
+pub fn bond_admits(stored: Option<bool>, open: bool) -> bool {
+    match stored {
+        None => open,
+        Some(bonded_peer) => bonded_peer != open,
+    }
 }
 
 /// Decides about an encrypted link on a bond slot.
@@ -90,23 +102,16 @@ pub fn bond_admits(stored: Option<bool>, replacing: bool) -> bool {
 /// - `stored`: `None` for an empty slot, else whether the bond the stack
 ///   holds for the peer is the stored one.
 /// - `held`: the stack holds a bond for the peer.
-/// - `replacing`: a pairing window is open on a slot that has a bond.
+/// - `open`: the slot takes in a new peer, see [`slot_open`].
 /// - `proven`: the link was encrypted with the stored keys, rather than by a
 ///   pairing that left no bond behind.
-pub fn bond_verdict(
-    stored: Option<bool>,
-    held: bool,
-    replacing: bool,
-    proven: bool,
-) -> BondVerdict {
+pub fn bond_verdict(stored: Option<bool>, held: bool, open: bool, proven: bool) -> BondVerdict {
     match (stored, held) {
-        (None, false) => BondVerdict::Pending,
-        (None, true) => BondVerdict::Adopt,
-        (Some(true), true) if replacing => BondVerdict::Failed,
+        (Some(true), true) if open => BondVerdict::Failed,
         (Some(true), true) if proven => BondVerdict::Trusted,
-        (Some(_), true) if replacing => BondVerdict::Adopt,
-        (Some(_), false) if replacing => BondVerdict::Pending,
-        (Some(_), _) => BondVerdict::Failed,
+        (_, true) if open => BondVerdict::Adopt,
+        (_, false) if open => BondVerdict::Pending,
+        _ => BondVerdict::Failed,
     }
 }
 
@@ -116,7 +121,7 @@ mod tests {
 
     #[test]
     fn a_full_place_turns_away_its_computer_only_while_pairing() {
-        assert!(bond_admits(None, false));
+        assert!(bond_admits(None, true));
         assert!(bond_admits(Some(true), false));
         assert!(!bond_admits(Some(false), false));
         assert!(!bond_admits(Some(true), true));
@@ -170,11 +175,34 @@ mod tests {
 
     #[test]
     fn an_empty_place_adopts_the_first_bond() {
+        let open = slot_open(false, false, false);
+        assert!(bond_admits(None, open));
+        assert_eq!(bond_verdict(None, false, open, false), BondVerdict::Pending);
+        assert_eq!(bond_verdict(None, true, open, false), BondVerdict::Adopt);
+    }
+
+    #[test]
+    fn with_a_screen_an_empty_place_pairs_only_in_its_window() {
+        let closed = slot_open(false, false, true);
+        assert!(!closed);
+        assert!(!bond_admits(None, closed));
+        // A pairing that got in before the window closed is not stored.
         assert_eq!(
-            bond_verdict(None, false, false, false),
-            BondVerdict::Pending
+            bond_verdict(None, false, closed, false),
+            BondVerdict::Failed
         );
-        assert_eq!(bond_verdict(None, true, false, false), BondVerdict::Adopt);
+        assert_eq!(bond_verdict(None, true, closed, false), BondVerdict::Failed);
+        let open = slot_open(false, true, true);
+        assert!(bond_admits(None, open));
+        assert_eq!(bond_verdict(None, true, open, false), BondVerdict::Adopt);
+    }
+
+    #[test]
+    fn a_place_with_a_bond_opens_only_in_its_window() {
+        assert!(!slot_open(true, false, false));
+        assert!(!slot_open(true, false, true));
+        assert!(slot_open(true, true, false));
+        assert!(slot_open(true, true, true));
     }
 
     fn opened(slot: u8) -> PairingWindow {
