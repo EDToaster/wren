@@ -29,7 +29,11 @@ pub enum Computer {
 /// changes.
 #[derive(Clone, Debug, Default)]
 pub struct KeyTarget {
+    /// The computer the keys held are for.
     current: Option<Computer>,
+    /// No computer can get the keys; the keys held for `current` when that
+    /// began are [marked](KeymapEngine::mark_held).
+    gap: bool,
     pairings: [u8; MAX_BT_PROFILES],
 }
 
@@ -38,25 +42,39 @@ impl KeyTarget {
     pub const fn new() -> Self {
         Self {
             current: None,
+            gap: false,
             pairings: [0; MAX_BT_PROFILES],
         }
     }
 
     /// The computer that gets the keys: the USB host in
-    /// [`OutputMode::Usb`], and in [`OutputMode::Auto`] while USB is
-    /// connected; otherwise the computer of the active profile, even while
-    /// it is away.
-    pub fn chosen(&self, mode: OutputMode, usb_connected: bool, profile: u8) -> Computer {
-        match (mode, usb_connected) {
-            (OutputMode::Usb, _) | (OutputMode::Auto, true) => Computer::Usb,
-            _ => Computer::Bluetooth {
-                profile,
-                pairing: self
-                    .pairings
-                    .get(usize::from(profile))
-                    .copied()
-                    .unwrap_or(0),
-            },
+    /// [`OutputMode::Usb`], the active profile's computer in
+    /// [`OutputMode::Ble`], even while either is away. In
+    /// [`OutputMode::Auto`], whichever of them is connected, USB first, or
+    /// `None` if neither is.
+    pub fn chosen(
+        &self,
+        mode: OutputMode,
+        usb_connected: bool,
+        ble_connected: bool,
+        profile: u8,
+    ) -> Option<Computer> {
+        match mode {
+            OutputMode::Usb => Some(Computer::Usb),
+            OutputMode::Auto if usb_connected => Some(Computer::Usb),
+            OutputMode::Auto if !ble_connected => None,
+            _ => Some(self.bluetooth(profile)),
+        }
+    }
+
+    fn bluetooth(&self, profile: u8) -> Computer {
+        Computer::Bluetooth {
+            profile,
+            pairing: self
+                .pairings
+                .get(usize::from(profile))
+                .copied()
+                .unwrap_or(0),
         }
     }
 
@@ -73,16 +91,39 @@ impl KeyTarget {
     /// keys. If that is another computer than before, lets go of the keys
     /// held and returns the empty report for the computer left, if it had
     /// anything down.
+    ///
+    /// While none is chosen, the keys held stay held for the computer they
+    /// were for, in case it comes back. If another one comes instead, only
+    /// those keys are let go: keys first pressed in between are for it.
     pub fn follow(
         &mut self,
         engine: &mut KeymapEngine,
         mode: OutputMode,
         usb_connected: bool,
+        ble_connected: bool,
         profile: u8,
     ) -> Option<HidReport> {
-        let next = self.chosen(mode, usb_connected, profile);
+        let Some(next) = self.chosen(mode, usb_connected, ble_connected, profile) else {
+            let current = self.current?;
+            if !self.gap {
+                self.gap = true;
+                engine.mark_held();
+            }
+            // Still the computer Auto would pick if it came back.
+            if current == Computer::Usb || current == self.bluetooth(profile) {
+                return None;
+            }
+            self.current = None;
+            self.gap = false;
+            return engine.leave_keys(engine.marked());
+        };
+        let keys = if core::mem::take(&mut self.gap) {
+            engine.marked()
+        } else {
+            u64::MAX
+        };
         let left = self.current.replace(next).is_some_and(|c| c != next);
-        if left { engine.leave_host() } else { None }
+        if left { engine.leave_keys(keys) } else { None }
     }
 }
 

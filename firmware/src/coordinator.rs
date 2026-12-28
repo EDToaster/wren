@@ -253,6 +253,7 @@ impl Central<'_> {
             &mut self.engine,
             self.power.output_mode(),
             self.power.usb_connected(),
+            self.power.ble_connected(),
             self.rpc.status.active_bt_profile,
         ) {
             send_report(self.route, report);
@@ -636,7 +637,9 @@ impl Central<'_> {
                     || apply(self.power.rearm_advertising(t, p), self.links)
             }
             Touch::StopPairing => {
+                let open = self.screen.pairing.current();
                 self.screen.pairing.stop();
+                self.pairing_given_up(open);
                 false
             }
             Touch::LockLayer(layer) => {
@@ -652,6 +655,17 @@ impl Central<'_> {
                 }
                 false
             }
+        }
+    }
+    /// If the window `open` has closed with no new computer, the keys held
+    /// while waiting for one are not for the computer that was there.
+    #[cfg(feature = "screen")]
+    fn pairing_given_up(&mut self, open: Option<wren_core::OpenWindow>) {
+        if let Some(window) = open
+            && self.screen.pairing.current().is_none()
+        {
+            self.target.replace(window.slot);
+            self.sync_route();
         }
     }
     /// Tells the screen and `host_hid` what changed since the last turn.
@@ -856,7 +870,11 @@ pub async fn central(
         let sleep = match event {
             Either4::Fourth(Either::First(())) => {
                 #[cfg(feature = "screen")]
-                c.screen.pairing.tick(t);
+                {
+                    let open = c.screen.pairing.current();
+                    c.screen.pairing.tick(t);
+                    c.pairing_given_up(open);
+                }
                 let out = c.engine.tick(t, c.config);
                 c.emit(out, t)
             }
