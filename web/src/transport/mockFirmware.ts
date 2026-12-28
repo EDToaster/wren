@@ -160,7 +160,7 @@ export class MockFirmware {
   private ram: DynamicConfig = defaultDynamicConfig();
   private flash: DynamicConfig = defaultDynamicConfig();
   private dirty = false;
-  private outputMode: OutputMode = "Auto";
+  private outputMode: OutputMode = "Usb";
   private readonly now: () => number;
   private readonly bootAt: number;
   private lastActivity: number;
@@ -174,7 +174,7 @@ export class MockFirmware {
   private touches = 0;
   /** Set when this board enters the bootloader; the transport then drops the link. */
   rebootRequested = false;
-  /** The simulated right half is in its bootloader, so the split link is down. */
+  private leftInBootloader = false;
   private rightInBootloader = false;
 
   constructor(opts: MockFirmwareOptions = {}) {
@@ -254,7 +254,8 @@ export class MockFirmware {
     const subrate = power_state === "ShortIdle" ? p.short_idle_subrate : power_state === "DeepIdle" ? p.deep_idle_subrate : 1;
     const minutes = (this.now() - this.bootAt) / 60_000;
     const usb = true;
-    const split = this.splitConnected();
+    const { left, right } = this.components();
+    const split = left || right;
     return {
       power_state,
       output_mode: this.outputMode,
@@ -263,25 +264,24 @@ export class MockFirmware {
       active_bt_profile: 0,
       split_connected: split,
       active_layer_mask: 0b001,
-      central_battery_pct: Math.max(0, 94 - Math.floor(minutes / 20)),
-      peripheral_battery_pct: split ? Math.max(0, 88 - Math.floor(minutes / 25)) : BATTERY_UNKNOWN,
+      central_battery_pct: left ? Math.max(0, 94 - Math.floor(minutes / 20)) : BATTERY_UNKNOWN,
+      peripheral_battery_pct: right ? Math.max(0, 88 - Math.floor(minutes / 25)) : BATTERY_UNKNOWN,
       split_subrate_factor: split ? subrate : 0,
       config_dirty: this.dirty,
     };
   }
 
   components(): Components {
-    return { local: "Left", left: true, right: this.splitConnected() };
-  }
-
-  private splitConnected(): boolean {
-    return !this.rightInBootloader && this.powerState() !== "CoordinatedSleep";
+    const awake = this.powerState() !== "CoordinatedSleep";
+    return { local: "Dongle", left: awake && !this.leftInBootloader, right: awake && !this.rightInBootloader };
   }
 
   diagnostics(): LinkDiagnostics {
     this.accountResidency();
     const state = this.powerState();
     const awake = state !== "CoordinatedSleep";
+    const { left, right } = this.components();
+    const connected = left || right;
     const p = this.ram.power;
     const factor = state === "ShortIdle" ? p.short_idle_subrate : state === "DeepIdle" ? p.deep_idle_subrate : 1;
     const c = this.counters;
@@ -289,17 +289,17 @@ export class MockFirmware {
       active_slot: 0,
       hosts: MOCK_HOSTS.map((h) => ({ ...(awake ? h : NO_HOST) })),
       split: {
-        connected: awake,
-        conn_interval_us: awake ? SPLIT_INTERVAL_US : 0,
-        peripheral_latency: awake ? MOCK_SPLIT_PERIPHERAL_LATENCY : 0,
-        supervision_timeout_ms: awake
+        connected,
+        conn_interval_us: connected ? SPLIT_INTERVAL_US : 0,
+        peripheral_latency: connected ? MOCK_SPLIT_PERIPHERAL_LATENCY : 0,
+        supervision_timeout_ms: connected
           ? Math.min(SPLIT_MAX_SUPERVISION_MS, Math.max(SPLIT_SUPERVISION_MS, Math.round((SPLIT_INTERVAL_US * factor * 3) / 1000)))
           : 0,
-        subrate_factor: awake ? factor : 0,
-        subrate_continuation: awake && factor > 1 ? 3 : 0,
-        tx_phy: awake ? "Le2M" : "Unknown",
-        rx_phy: awake ? "Le2M" : "Unknown",
-        att_mtu: awake ? 247 : 0,
+        subrate_factor: connected ? factor : 0,
+        subrate_continuation: connected && factor > 1 ? 3 : 0,
+        tx_phy: connected ? "Le2M" : "Unknown",
+        rx_phy: connected ? "Le2M" : "Unknown",
+        att_mtu: connected ? 247 : 0,
         subrate_retries: Math.min(U16_MAX, c.subrateRetries),
         seq_gaps: Math.min(U16_MAX, c.seqGaps),
       },
@@ -350,9 +350,10 @@ export class MockFirmware {
       case "GetStatusWithBattery": {
         if (this.legacyStatus) return err(this.legacyStatus);
         const status = this.status();
+        const { left, right } = this.components();
         return {
           kind: "StatusWithBattery",
-          status: { ...status, central_battery_mv: 4103, peripheral_battery_mv: status.split_connected ? 4031 : 0 },
+          status: { ...status, central_battery_mv: left ? 4103 : 0, peripheral_battery_mv: right ? 4031 : 0 },
         };
       }
       case "GetLayer": {
@@ -417,11 +418,13 @@ export class MockFirmware {
         this.dirty = false;
         return { kind: "Ok" };
       case "SetOutputMode":
+        if (req.mode === "Auto") return err("Unsupported");
         this.outputMode = req.mode;
         return { kind: "Ok" };
       case "EnterBootloader":
         if (!isConnected(this.components(), req.component)) return err("NotConnected");
-        if (req.component === "Right") this.rightInBootloader = true;
+        if (req.component === "Left") this.leftInBootloader = true;
+        else if (req.component === "Right") this.rightInBootloader = true;
         else this.rebootRequested = true;
         return { kind: "Ok" };
       case "GetComponents":
@@ -440,6 +443,7 @@ export class MockFirmware {
     this.ram = cloneConfig(this.flash);
     this.dirty = false;
     this.rebootRequested = false;
+    this.leftInBootloader = false;
     this.rightInBootloader = false;
     // Diagnostics count from boot.
     for (const key of Object.keys(this.counters) as (keyof DiagCounters)[]) this.counters[key] = 0;

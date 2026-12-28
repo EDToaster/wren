@@ -30,6 +30,7 @@ import {
 } from "../transport";
 
 import { desktop, NativeTransport, type NativeChoice, type PickDevice } from "../transport/native";
+import { mergeDisplay } from "./display";
 
 interface Picker {
   choices: NativeChoice[];
@@ -50,7 +51,8 @@ export interface DeviceConfig {
   profiles: HoldTapProfile[];
   combos: ComboDef[];
   power: PowerPolicy;
-  display: Awaited<ReturnType<WrenClient["display"]>>;
+  local: Component | null;
+  display: Awaited<ReturnType<WrenClient["display"]>> | null;
 }
 
 export interface DiagnosticsState {
@@ -90,7 +92,8 @@ export interface DeviceState {
   setProfile(p: HoldTapProfile): Promise<boolean>;
   setCombo(c: ComboDef): Promise<boolean>;
   setPower(p: PowerPolicy): Promise<boolean>;
-  setDisplay(settings: DisplaySettings): Promise<boolean>;
+  refreshDisplay(): Promise<void>;
+  setDisplay(base: DisplaySettings, draft: DisplaySettings): Promise<boolean>;
   setOutputMode(m: OutputMode): Promise<void>;
   save(): Promise<void>;
   resetDefaults(): Promise<void>;
@@ -143,9 +146,19 @@ function errorText(e: unknown): string {
   return String(e);
 }
 
+// Older keyboards may not recognize a newer request. Other failures still matter.
+async function optionalRead<T>(request: Promise<T>): Promise<T | null> {
+  try {
+    return await request;
+  } catch (e) {
+    if (e instanceof RpcRemoteError && (e.error === "CodecError" || e.error === "Unsupported")) return null;
+    throw e;
+  }
+}
+
 async function loadConfig(client: WrenClient, onProgress: (p: number) => void): Promise<DeviceConfig> {
   const info = await client.deviceInfo();
-  const total = info.layer_count + info.hold_tap_profile_count + info.combo_count + 2;
+  const total = info.layer_count + info.hold_tap_profile_count + info.combo_count + 3;
   let done = 0;
   const tick = () => onProgress(++done / total);
   const layers: Action[][] = [];
@@ -165,9 +178,11 @@ async function loadConfig(client: WrenClient, onProgress: (p: number) => void): 
   }
   const power = await client.powerPolicy();
   tick();
-  const display = await client.display();
+  const components = await optionalRead(client.components());
   tick();
-  return { info, layers, profiles, combos, power, display };
+  const display = await optionalRead(client.display());
+  tick();
+  return { info, layers, profiles, combos, power, local: components?.local ?? null, display };
 }
 
 export function DeviceProvider({ children }: { children: ReactNode }) {
@@ -347,11 +362,27 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     [mutate],
   );
 
+  const refreshDisplay = useCallback(async () => {
+    const c = clientRef.current;
+    if (!c) return;
+    try {
+      const display = await optionalRead(c.display());
+      if (clientRef.current !== c) return;
+      // Refocusing with unchanged settings should not restart a running preview.
+      setConfig((cfg) => !cfg || JSON.stringify(cfg.display) === JSON.stringify(display) ? cfg : { ...cfg, display });
+    } catch (e) {
+      if (clientRef.current === c) toast("error", errorText(e));
+    }
+  }, [toast]);
+
   const setDisplay = useCallback(
-    (settings: DisplaySettings) => mutate(
-      (c) => c.setDisplay(settings),
-      () => setConfig((cfg) => cfg && { ...cfg, display: { ...cfg.display, settings } }),
-    ),
+    (base: DisplaySettings, draft: DisplaySettings) => mutate(async (c) => {
+      // A hold on the dongle may have changed the design since the tab opened.
+      const display = await c.display();
+      const settings = mergeDisplay(base, draft, display.settings);
+      await c.setDisplay(settings);
+      if (clientRef.current === c) setConfig((cfg) => cfg && { ...cfg, display: { ...display, settings } });
+    }),
     [mutate],
   );
 
@@ -428,7 +459,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
 
   const layerNames = useMemo(
     () => Array.from({ length: config?.info.layer_count ?? 3 }, (_, i) =>
-      config?.display.screens ? config.display.settings.layer_names[i] || `L${i}` : CORNE_LAYER_NAMES[i] ?? `Layer ${i}`,
+      config?.display?.screens ? config.display.settings.layer_names[i] || `L${i}` : CORNE_LAYER_NAMES[i] ?? `Layer ${i}`,
     ),
     [config?.info.layer_count, config?.display],
   );
@@ -460,6 +491,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     setProfile,
     setCombo,
     setPower,
+    refreshDisplay,
     setDisplay,
     setOutputMode,
     save,

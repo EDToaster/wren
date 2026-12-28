@@ -1,20 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HEIGHT, PRESETS, WIDTH, loadSimulator, startSimulator } from "../lib/simulator";
-import { validName, type DisplaySettings } from "../protocol";
+import { validName } from "../protocol";
+import type { useDisplayDraft } from "../state/display";
 import screens from "../screens.json";
 import { useDevice, type DeviceConfig } from "../state/device";
 import { Button, Card, RangeField } from "./ui";
 
-export function ScreenTab({ display, layers }: { display: DeviceConfig["display"]; layers: number }) {
-  const { setDisplay, busy } = useDevice();
-  const saved = display.settings;
-  const [draft, setDraft] = useState(saved);
+export function ScreenTab({ display, layers, editor }: {
+  display: NonNullable<DeviceConfig["display"]>;
+  layers: number;
+  editor: NonNullable<ReturnType<typeof useDisplayDraft>>;
+}) {
+  const { setDisplay, refreshDisplay, busy } = useDevice();
+  const { draft, change, dirty, revert } = editor;
   const [preset, setPreset] = useState(0);
   const [sim, setSim] = useState<Awaited<ReturnType<typeof loadSimulator>> | null>();
   const canvas = useRef<HTMLCanvasElement>(null);
   const preview = useRef<ReturnType<typeof startSimulator>>(null);
-  const choose = useCallback((screen: number) => setDraft((d) => ({ ...d, screen })), []);
-  useEffect(() => setDraft(saved), [saved]);
+  const choose = useCallback((screen: number) => change({ screen }), [change]);
+  useEffect(() => {
+    void refreshDisplay();
+    window.addEventListener("focus", refreshDisplay);
+    return () => window.removeEventListener("focus", refreshDisplay);
+  }, [refreshDisplay]);
   useEffect(() => {
     let active = true;
     loadSimulator().then((s) => { if (active) setSim(s); }, () => { if (active) setSim(null); });
@@ -28,18 +36,19 @@ export function ScreenTab({ display, layers }: { display: DeviceConfig["display"
   }, [sim, draft.screen, preset, choose]);
   useEffect(() => preview.current?.configure(draft, layers), [sim, draft, layers, preset]);
 
-  const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   const valid = draft.host_names.every((n) => validName(n, 10)) && draft.layer_names.every((n) => validName(n, 6));
-  const change = (patch: Partial<DisplaySettings>) => setDraft((d) => ({ ...d, ...patch }));
+  async function apply() {
+    if (await setDisplay(display.settings, draft)) revert();
+  }
   const designs = Array.from({ length: display.screens }, (_, i) => screens[i] ?? `Design ${i + 1}`);
 
   return (
     <Card
       title="Dongle screen"
-      subtitle="Try changes here, then apply them to the keyboard. Save to Flash to keep them after unplugging."
+      subtitle={dirty ? "Unapplied changes. Apply to keyboard before saving to flash." : "Try changes here, then apply them to the keyboard. Save to Flash to keep them after unplugging."}
       actions={<>
-        <Button size="sm" variant="ghost" disabled={!dirty} onClick={() => setDraft(saved)}>Revert</Button>
-        <Button size="sm" variant="primary" disabled={!dirty || !valid || busy} onClick={() => void setDisplay(draft)}>Apply to keyboard</Button>
+        <Button size="sm" variant="ghost" disabled={!dirty} onClick={revert}>Revert</Button>
+        <Button size="sm" variant="primary" disabled={!dirty || !valid || busy} onClick={() => void apply()}>Apply to keyboard</Button>
       </>}
     >
       <div className="screen-layout">
