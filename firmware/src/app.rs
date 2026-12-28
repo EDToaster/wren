@@ -23,11 +23,12 @@ const CENTRAL_STACK_RESERVE: u32 = if cfg!(feature = "dongle") {
 } else {
     STACK_RESERVE_CENTRAL
 };
-// Worst cases at the time of writing: central 40.9 KB, dongle 36.6 KB,
-// peripheral 12.4 KB (the 32 KB floor already covers it). Re-run the
-// analyzer after any change to the futures in this file.
+// Worst cases at the time of writing: central 42.9 KB, dongle 45.0 KB with
+// the screen and its Bluetooth computers, peripheral 12.5 KB (the 32 KB
+// floor already covers it). Re-run the analyzer after any change to the
+// futures in this file.
 const STACK_RESERVE_CENTRAL: u32 = 64 * 1024;
-const STACK_RESERVE_DONGLE: u32 = 56 * 1024;
+const STACK_RESERVE_DONGLE: u32 = 68 * 1024;
 const STACK_RESERVE_PERIPHERAL: u32 = 32 * 1024;
 
 async fn radio(stack: &BleStack<'_>) -> ! {
@@ -65,6 +66,8 @@ async fn disconnect(stack: &BleStack<'_>) {
 
 /// No await after releasing MPSL: its executor task cannot run again.
 async fn shutdown(stack: BleStack<'static>, mut pins: MatrixPins) -> ! {
+    #[cfg(feature = "screen")]
+    crate::screen::shutdown().await;
     drop(stack); // SoftdeviceController::drop calls sdc_disable()
     // For an explicit SleepNow key, arming HIGH before release would reset
     // immediately in a loop. Wait on PORT (not polling) with the radio off.
@@ -118,18 +121,14 @@ pub async fn central(spawner: Spawner) -> ! {
         let io = join3(
             join(radio(&b.stack), async {
                 ble::prepare_multirole(&b.stack).await;
-                #[cfg(not(feature = "dongle"))]
                 ble::prime_resolving_list(&b.stack, b.store).await;
                 // Built here rather than captured: a captured future is kept
                 // twice, once as the capture and once in the join.
-                #[cfg(not(feature = "dongle"))]
                 join(
                     ble::host_hid::run(&b.stack, b.store),
                     ble::split::central(&b.stack, b.store),
                 )
                 .await;
-                #[cfg(feature = "dongle")]
-                ble::split::central(&b.stack, b.store).await;
             }),
             join(central_matrix(&mut b.pins), central_battery(b.adc)),
             join(usb::run(b.usbd, b.mpsl), crate::panic::healthy()),

@@ -2,7 +2,26 @@
 
 A USB dongle with a small touch screen, modelled on [Prospector](https://github.com/carrefinho/prospector). It is the main keyboard, as in ZMK: it holds the keymap and the computer profiles, and both halves are plain satellites that use the same small amount of battery.
 
-**Status: design only.** Nothing here has been built or tested on hardware, and the firmware cannot drive the screen yet.
+**Status: not tested on hardware.** The firmware builds and its logic and pictures are tested on a computer, but no dongle has been assembled yet.
+
+## Screens
+
+Two designs are built in, **Hedgerow** and **Pocket Bot**. Both show the active layer, the computer being typed to, both batteries and what the halves are doing.
+
+| Touch | What it does |
+| --- | --- |
+| Swipe left or right | Next or previous computer |
+| Swipe up, or tap the computer | List of computers. Tap one to switch, or an empty place to pair. Tap the place again, or leave the list, to stop pairing |
+| Swipe down | Battery levels for three seconds |
+| Tap a layer | Lock it. Tap it again to unlock |
+| Hold a layer | Back to the base layer |
+| Tap a warning | Dismiss it |
+| Hold a computer in the list | Pair a new computer in its place. The old one stays until the new one has paired |
+| Hold the computer for a second | Change design |
+
+Computers only find the dongle while a place is pairing. A touch that starts while the screen is dark only wakes it, even if a key is already waking it. Any touch also has the dongle look again for halves that are away, in case it stopped looking. Names, brightness and the time until the screen turns off are on the configurator's **Screen** tab.
+
+To add your own design, follow [Add a dongle screen](screens.md).
 
 ## Parts
 
@@ -10,7 +29,7 @@ A USB dongle with a small touch screen, modelled on [Prospector](https://github.
 | --- | --- |
 | Seeed XIAO nRF52840 | Runs the dongle |
 | [Waveshare 1.69" Touch LCD](https://www.waveshare.com/wiki/1.69inch_Touch_LCD_Module) | 240 × 280, mounted in landscape. Get the touch version |
-| [Adafruit APDS9960](https://learn.adafruit.com/adafruit-apds9960-breakout/pinouts) | Optional light sensor, for automatic brightness |
+| [Adafruit APDS9960](https://learn.adafruit.com/adafruit-apds9960-breakout/pinouts) | Optional light sensor. The wiring leaves room for it, but the firmware does not use it yet |
 
 ## Wiring
 
@@ -35,12 +54,33 @@ A USB dongle with a small touch screen, modelled on [Prospector](https://github.
 - **Prospector firmware will not work with this wiring.** For its stock ZMK firmware, keep the Prospector column.
 - With the light sensor fitted, every pin is used. Without it, D2 is free.
 - The display module already has pull-ups on the touch lines.
+- If the touch chip doesn't answer or TP_IRQ stays low, the dongle restarts with USB selected instead of going into deep sleep. Check the touch wiring.
 
-## Firmware work left
+## Build and flash
 
-The existing `dongle` build covers the keymap, USB and two satellites. It still needs:
+Get the UF2 files from the `wren-corne-uf2` artifact of a CI run on `main`, or build them as below. The left half needs its own firmware, because it no longer holds the keymap. The right half runs its normal image.
 
-1. A XIAO dongle pin map. The current one uses D0 to D9 for a key matrix.
-2. Startup, sleep and wake without a key matrix.
-3. Bluetooth computer profiles. The dongle is USB only today.
-4. Display and touch drivers. A full frame is 134,400 bytes, so draw in strips and redraw only what changed. At 16 MHz a full repaint takes about 67 ms.
+| Board | UF2 from CI |
+| --- | --- |
+| Dongle | `xiao_dongle_screen.uf2` |
+| Left half | `xiao_left_satellite.uf2`, or `corne_left_satellite.uf2` on a nice!nano |
+| Right half | `xiao_right.uf2`, or `corne_right.uf2` on a nice!nano |
+| Either half, once, to clear old pairings | `xiao_forget_split_bonds.uf2`, or `forget_split_bonds.uf2` on a nice!nano |
+
+```sh
+cd firmware
+# Dongle
+cargo build --release --features screen --bin corne_left
+python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_left ../dist/xiao_dongle_screen.uf2
+# Left half on a XIAO
+cargo build --release --features xiao-ble,left-satellite --bin corne_right
+python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_right ../dist/xiao_left_satellite.uf2
+# Left half on a nice!nano; add rc-clock to the features if the board needs it
+cargo build --release --features left-satellite --bin corne_right
+python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_right ../dist/corne_left_satellite.uf2
+```
+
+1. The dongle starts with the factory keymap, and there is no export or import yet. If you changed yours, note it down from the configurator before flashing the half that holds it.
+2. Halves that were paired with each other remember it. On each half, flash the image that clears old pairings and wait for the board to return to its bootloader drive. It keeps the keymap and the computers; see [Replace a bonded split peer](../../firmware/BRINGUP.md#replace-a-bonded-split-peer).
+3. Double-tap reset on each board and copy its UF2 to the drive that appears.
+4. Plug in the dongle and turn on both halves. Set the keymap and the names in the configurator, then **Save to Flash**.

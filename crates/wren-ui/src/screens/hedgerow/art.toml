@@ -1,0 +1,108 @@
+# Fonts and masks for Hedgerow. Run `python3 tools/ui_art.py hedgerow`
+# after changing this file.
+
+[[font]]
+name = "NUM_BIG"
+file = "Fraunces-600.ttf"
+px = 66
+chars = "0-7"
+
+[[font]]
+name = "NUM"
+file = "Fraunces-600.ttf"
+px = 30
+chars = "0-7"
+
+[[font]]
+name = "SERIF"
+file = "Fraunces-600.ttf"
+px = 32
+chars = " %.0-9A-Za-z"
+
+[[font]]
+name = "SERIF_SMALL"
+file = "Fraunces-500.ttf"
+px = 20
+
+[[font]]
+name = "SANS_BIG"
+file = "IBMPlexSans-600.ttf"
+px = 34
+chars = " %'.0-9A-Za-z-"
+
+[[font]]
+name = "SANS"
+file = "IBMPlexSans-600.ttf"
+px = 28
+chars = " '.0-9A-Za-z-"
+
+[[font]]
+name = "SANS_SMALL"
+file = "IBMPlexSans-600.ttf"
+px = 20
+
+[[font]]
+name = "MONO"
+file = "JetBrainsMono-600.ttf"
+px = 20
+chars = "BLRSTU0-9"
+
+[[mask]]
+name = "WREN"
+file = "svg/wren.svg"
+w = 50
+h = 43
+
+[[mask]]
+name = "WREN_WING"
+file = "svg/wren-wing.svg"
+w = 18
+h = 10
+
+[[mask]]
+name = "BRANCH"
+file = "svg/branch.svg"
+w = 280
+h = 18
+
+[[mask]]
+name = "TWIG"
+file = "svg/twig.svg"
+w = 13
+h = 18
+
+[[mask]]
+name = "LOCK"
+file = "svg/lock.svg"
+w = 15
+h = 19
+
+[[mask]]
+name = "CROSS"
+file = "svg/cross.svg"
+w = 12
+h = 14
+
+[[mask]]
+name = "CTRL"
+file = "svg/ctrl.svg"
+w = 16
+h = 16
+
+[[mask]]
+name = "SHIFT"
+file = "svg/shift.svg"
+w = 16
+h = 16
+
+[[mask]]
+name = "ALT"
+file = "svg/alt.svg"
+w = 16
+h = 16
+
+[[mask]]
+name = "GUI"
+file = "svg/gui.svg"
+w = 16
+h = 16

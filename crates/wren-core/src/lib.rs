@@ -6,6 +6,8 @@
 //! next instant it needs to run through a `next_deadline_ms` method, so the
 //! firmware can sleep on interrupts and one-shot timers instead of polling.
 //!
+//! - [`computer`]: [`KeyTarget`], which follows the computer that gets the
+//!   keys and lets go of the keys held when it changes.
 //! - [`config`]: [`DynamicConfig`], the runtime-editable keymap, hold-tap
 //!   profiles, combos and power policy, with validation and flash
 //!   serialization.
@@ -44,26 +46,35 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod computer;
 pub mod config;
 pub mod corne;
 pub mod debounce;
 pub mod hid;
 pub mod keymap;
+pub mod pairing;
 pub mod power;
+pub mod profile;
 pub mod reconnect;
 pub mod rpc_handler;
 
 /// Re-export of the wire protocol crate the engine is built on.
 pub use wren_protocol as protocol;
 
+pub use computer::{Computer, KeyTarget};
 pub use config::{ConfigError, DynamicConfig, Layers};
 pub use corne::{CorneMatrixMap, SplitHalf};
 pub use debounce::{DebounceEvent, DebounceEvents, Debouncer};
 pub use keymap::{EngineOutputs, HidReport, KeymapEngine, ReportKind, ReportsEnabled, SystemEvent};
+pub use pairing::{
+    Admission, BondVerdict, OpenWindow, PAIRING_WINDOW_MS, PairingWindow, bond_admits,
+    bond_verdict, slot_open,
+};
 pub use power::{
     ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerResidency, PowerRole,
     ScanMode, resolve_output_target, sleep_ack_grace_ms,
 };
+pub use profile::ProfileChoice;
 pub use rpc_handler::{
     RpcRuntimeState, RpcSideEffect, encode_response_or_error, handle_rpc_payload,
     handle_rpc_request,

@@ -1,0 +1,15 @@
+[package]
+name = "wren-ui"
+description = "no_std, allocation-free touch screens for the Wren dongle: declarative scenes, partial redraws, gestures and the built-in screen designs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+heapless.workspace = true
+
+[features]
+default = []
+# Sample keyboards and gestures for tests and the simulator.
+fixtures = []

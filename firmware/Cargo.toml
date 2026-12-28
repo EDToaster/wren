@@ -14,6 +14,8 @@ rc-clock = []
 # `tools/elf2uf2.py --board xiao-ble`.
 xiao-ble = []
 dongle = []
+# A 1.69" touch screen on a XIAO dongle; see `docs/dongle/README.md`.
+screen = ["dongle", "xiao-ble", "dep:wren-ui"]
 left-satellite = []
 split-recovery = []
 # Leave P0.13 (VCC switch on nice!nano v2) floating instead of driving it low,
@@ -63,6 +65,7 @@ postcard = { version = "1.2.0", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 wren-protocol = { path = "../crates/wren-protocol", default-features = false }
 wren-core = { path = "../crates/wren-core", default-features = false }
+wren-ui = { path = "../crates/wren-ui", optional = true }
 
 [profile.release]
 opt-level = "s"

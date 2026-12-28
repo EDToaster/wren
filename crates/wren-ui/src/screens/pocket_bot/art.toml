@@ -1,0 +1,20 @@
+# All three faces draw configurable names, including punctuation.
+[[font]]
+name = "SILK"
+file = "Silkscreen-400.ttf"
+px = 8
+mono = true
+
+# Pixelify's grid is 11 px. At 1x all weights collapse to hairlines;
+# use the 4x and 3x outlines so the heavier strokes survive.
+[[font]]
+name = "LARGE"
+file = "PixelifySans-500.ttf"
+px = 44
+mono = true
+
+[[font]]
+name = "NAME"
+file = "PixelifySans-700.ttf"
+px = 33
+mono = true

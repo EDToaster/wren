@@ -14,12 +14,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wren_protocol::codec::{self, CodecError};
 use wren_protocol::{
-    Action, ComboDef, ComboKeys, Component, Components, DeviceInfo, HoldTapFlavor, HoldTapProfile,
-    KeyCode, LayerKeys, LiveStatus, MAX_BT_PROFILES, MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers,
-    OutputMode, PROTOCOL_VERSION, PowerPolicy, PowerState, RpcError, RpcRequest, RpcResponse,
-    SplitCentralCommand, SplitPeripheralEvent, decode_rpc_request, decode_rpc_response,
-    decode_split_command, decode_split_event, encode_rpc_request, encode_rpc_response,
-    encode_split_command, encode_split_event,
+    Action, ComboDef, ComboKeys, Component, Components, DeviceInfo, DisplaySettings, HOST_NAME_LEN,
+    HoldTapFlavor, HoldTapProfile, KeyCode, LAYER_NAME_LEN, LayerKeys, LiveStatus, MAX_BT_PROFILES,
+    MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers, OutputMode, PROTOCOL_VERSION, PowerPolicy, PowerState,
+    RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
+    decode_rpc_request, decode_rpc_response, decode_split_command, decode_split_event,
+    encode_rpc_request, encode_rpc_response, encode_split_command, encode_split_event,
 };
 use wren_protocol::{
     BlePhy, DirectedOutcome, HostLinkDiag, LinkDiagnostics, ParamTuneState, ReconnectDiagnostics,
@@ -280,6 +280,46 @@ fn rpc_request_remaining_variants() {
         &RpcRequest::EnterBootloader(Component::Right),
         "0e 02",
     );
+}
+
+#[test]
+fn display_settings() {
+    assert_golden("RpcRequest::GetDisplay", &RpcRequest::GetDisplay, "13");
+    assert_golden(
+        "RpcRequest::SetDisplay(default)",
+        &RpcRequest::SetDisplay(DisplaySettings::default()),
+        "14 00 50 0a 00 00 00 00 00 04 42 61 73 65 03 4e 61 76 03 4e 75 6d 03 53 79 73 00 00 00 00",
+    );
+    // The same settings and bytes as the configurator's vectors.ts.
+    let mut settings = DisplaySettings {
+        screen: 1,
+        brightness_pct: 80,
+        off_after_min: 255,
+        host_names: Default::default(),
+        layer_names: Default::default(),
+    };
+    for (slot, name) in settings
+        .host_names
+        .iter_mut()
+        .zip(["USB", "A ~", "", "", "B"])
+    {
+        slot.push_str(name).unwrap();
+    }
+    settings.layer_names[0].push_str("Base").unwrap();
+    settings.layer_names[7].push_str("Z").unwrap();
+    assert_golden(
+        "RpcResponse::Display",
+        &RpcResponse::Display {
+            screens: 2,
+            settings,
+        },
+        "0d 02 01 50 ff 03 55 53 42 03 41 20 7e 00 00 01 42 04 42 61 73 65 00 00 00 00 00 00 01 5a",
+    );
+    // An 11-byte host name does not fit its 10 bytes.
+    let mut too_long = hex("14 00 50 0a 0b");
+    too_long.extend([b'a'; 11]);
+    too_long.extend(hex("00 00 00 00 00 00 00 00 00 00 00 00"));
+    assert!(decode_rpc_request(&too_long).is_err());
 }
 
 #[test]
@@ -847,8 +887,8 @@ fn decode_rejects_trailing_bytes() {
 #[test]
 fn decode_rejects_malformed_input() {
     // Discriminants one past the last variant of each enum.
-    assert_eq!(decode_rpc_request(&hex("13")), Err(CodecError::Malformed));
-    assert_eq!(decode_rpc_response(&hex("0d")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_request(&hex("15")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_response(&hex("0e")), Err(CodecError::Malformed));
     // ReconnectDiagnostics with DirectedOutcome 5 and ReconnectPath 3.
     assert_eq!(
         decode_rpc_response(&hex("0a 00 00 05 00 00 00 00 00")),
@@ -945,6 +985,13 @@ fn every_request_fits_its_documented_bound() {
             battery_report_interval_s: u16::MAX,
             debounce_press_ms: u8::MAX,
             debounce_release_ms: u8::MAX,
+        }),
+        RpcRequest::SetDisplay(DisplaySettings {
+            screen: u8::MAX,
+            brightness_pct: u8::MAX,
+            off_after_min: u8::MAX,
+            host_names: core::array::from_fn(|_| "~".repeat(HOST_NAME_LEN).parse().unwrap()),
+            layer_names: core::array::from_fn(|_| "~".repeat(LAYER_NAME_LEN).parse().unwrap()),
         }),
     ];
     let longest = worst_requests

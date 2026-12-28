@@ -722,6 +722,22 @@ impl PowerManager {
         out
     }
 
+    /// Starts the central's search for an absent split peer over with a
+    /// fresh `Fast` window, then the usual backoff, even if it had stopped
+    /// and the cooldown before a probe has not passed.
+    ///
+    /// Use it for a deliberate act of the person at a dongle, such as a
+    /// touch on its screen. Keys cannot do it there: they are on the halves
+    /// being searched for. Does nothing while the peer is linked.
+    pub fn rearm_scan(&mut self, now_ms: u64, policy: &PowerPolicy) -> PowerCommands {
+        let mut out = PowerCommands::new();
+        if self.role == PowerRole::Central && self.is_awake() && !self.split_connected {
+            self.scan.arm(now_ms);
+        }
+        self.step(now_ms, policy, &mut out);
+        out
+    }
+
     /// Starts advertising over with an [`AdvMode::Burst`] of
     /// [`ADV_BURST_WINDOW_MS`], then the usual `Fast`, `Slow` and `Stopped`
     /// backoff. Like [`PowerManager::rearm_advertising`] it lifts the

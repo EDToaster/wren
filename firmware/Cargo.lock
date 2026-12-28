@@ -2022,6 +2022,7 @@ dependencies = [
  "usbd-hid",
  "wren-core",
  "wren-protocol",
+ "wren-ui",
 ]
 
 [[package]]
@@ -2031,6 +2032,13 @@ dependencies = [
  "heapless 0.9.4",
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "wren-ui"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.4",
 ]
 
 [[package]]

@@ -7,5 +7,7 @@ mod coordinator;
 pub mod diag;
 pub mod matrix;
 pub(crate) mod panic;
+#[cfg(feature = "screen")]
+mod screen;
 pub mod storage;
 pub mod usb;

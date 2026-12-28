@@ -24,8 +24,8 @@ use embassy_nrf::{
 
 /// The pins one board module hands to [`init`].
 pub(super) struct BoardPins<P, B> {
-    pub(super) rows: [Peri<'static, AnyPin>; 4],
-    pub(super) cols: [Peri<'static, AnyPin>; 6],
+    pub(super) rows: [Peri<'static, AnyPin>; hw::ROW_PINS.len()],
+    pub(super) cols: [Peri<'static, AnyPin>; hw::COL_PINS.len()],
     pub(super) led: Peri<'static, AnyPin>,
     pub(super) power: P,
     pub(super) battery: B,
@@ -60,6 +60,15 @@ pub(crate) fn init<const CENTRAL: bool>(spawner: Spawner) -> Board {
     crate::panic::on_boot();
     let p = embassy_nrf::init(config());
     let hw_pins: hw::Pins = hw::take!(p);
+    #[cfg(feature = "screen")]
+    if CENTRAL {
+        use crate::screen::{Panel, Touch, run};
+        let panel = Panel::new(
+            p.SPI3, p.P0_05, p.P0_04, p.P1_14, p.P1_12, p.P0_29, p.PWM1, p.P1_11,
+        );
+        let touch = Touch::new(p.TWISPI0, p.P1_15, p.P1_13, p.P0_03, p.P0_02);
+        spawner.spawn(run(panel, touch).unwrap());
+    }
     let power = hw::Power::new(hw_pins.power);
     let led = Output::new(hw_pins.led, hw::LED_OFF, OutputDrive::Standard);
     let rows = hw_pins.rows.map(|pin| Input::new(pin, Pull::Down));
@@ -116,14 +125,18 @@ pub fn config() -> Config {
     cfg.dcdc.reg0 = hw::REG0_DCDC;
     cfg.dcdc.reg1 = true;
     cfg.dcdc.reg0_voltage = None;
-    cfg.gpiote_interrupt_priority = Priority::P6;
+    cfg.gpiote_interrupt_priority = if cfg!(feature = "screen") {
+        Priority::P7
+    } else {
+        Priority::P6
+    };
     cfg.time_interrupt_priority = Priority::P6;
     cfg
 }
 
 pub struct MatrixPins {
-    pub rows: [Input<'static>; 4],
-    pub cols: [Output<'static>; 6],
+    pub rows: [Input<'static>; hw::ROW_PINS.len()],
+    pub cols: [Output<'static>; hw::COL_PINS.len()],
 }
 impl MatrixPins {
     pub fn mirror(&mut self) {
@@ -218,6 +231,8 @@ pub fn enter_system_off(mut pins: MatrixPins) -> ! {
         port.pin_cnf(index)
             .modify(|w| w.set_sense(pac::gpio::vals::Sense::High));
     }
+    #[cfg(feature = "screen")]
+    crate::screen::arm_wake();
     system_off()
 }
 
@@ -243,6 +258,8 @@ fn system_off() -> ! {
 pub(crate) fn panic_system_off() -> ! {
     use embassy_nrf::interrupt::typelevel::Interrupt as _;
     embassy_nrf::interrupt::typelevel::GPIOTE::disable();
+    #[cfg(feature = "screen")]
+    crate::screen::force_off();
     for (port, index) in hw::COL_PINS {
         port.outclr().write(|w| w.set_pin(index, true));
         port.dirset().write(|w| w.set_pin(index, true));

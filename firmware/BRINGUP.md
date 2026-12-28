@@ -153,6 +153,10 @@ cargo build --locked --release --features split-recovery --bin forget_split_bond
 python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/forget_split_bonds target/forget-split-bonds.uf2
 ```
 
+On a XIAO, build with `--features xiao-ble,split-recovery` and pass
+`--board xiao-ble` to `elf2uf2.py`. CI builds both images, as
+`forget_split_bonds.uf2` and `xiao_forget_split_bonds.uf2`.
+
 Add `rc-clock` to the build features for a board that needs it. With both
 sides physically in your possession, install the maintenance UF2 on the
 central and each satellite being re-provisioned. A successful clear

@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/wren-protocol",
     "crates/wren-core",
+    "crates/wren-ui",
+    "tools/wren-ui-sim",
 ]
 exclude = [
     "firmware",

@@ -356,15 +356,25 @@ impl Handler for DeviceHandler<'_> {
     }
 
     fn suspended(&mut self, suspended: bool) {
-        SUSPENDED.store(suspended, Ordering::Relaxed);
+        let changed = SUSPENDED.swap(suspended, Ordering::Relaxed) != suspended;
         if !suspended {
             RESYNC.signal(());
+        }
+        // Wakes the coordinator, which shows a sleeping computer.
+        if cfg!(feature = "screen") && changed {
+            USB_STATE.signal(CONFIGURED.load(Ordering::Relaxed));
         }
     }
 
     fn remote_wakeup_enabled(&mut self, enabled: bool) {
         REMOTE_WAKEUP.store(enabled, Ordering::Relaxed);
     }
+}
+
+/// The computer on the USB port has the bus suspended, asleep as a rule.
+#[cfg(feature = "screen")]
+pub fn host_asleep() -> bool {
+    CONFIGURED.load(Ordering::Relaxed) && SUSPENDED.load(Ordering::Relaxed)
 }
 
 /// Publishes configured-state changes on [`USB_STATE`]; the signal always

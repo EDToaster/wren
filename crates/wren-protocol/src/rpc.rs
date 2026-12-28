@@ -12,14 +12,19 @@ use crate::constants::MAX_KEYS;
 use crate::device::{
     Component, Components, DeviceInfo, LinkDiagnostics, LiveStatus, ReconnectDiagnostics,
 };
+use crate::display::DisplaySettings;
 use crate::power::{OutputMode, PowerPolicy};
 
 /// The actions of one layer, indexed by key position.
 pub type LayerKeys = heapless::Vec<Action, MAX_KEYS>;
 
 /// A request from the configurator to the keyboard.
+///
+/// [`RpcRequest::SetDisplay`] is the largest variant in memory, for the same
+/// reason as [`RpcResponse::Layer`].
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[allow(clippy::large_enum_variant)]
 pub enum RpcRequest {
     /// `0`: liveness check; answered by [`RpcResponse::Pong`] with the same
     /// value.
@@ -77,12 +82,17 @@ pub enum RpcRequest {
     GetStatusWithBattery,
     /// `18`: read which boards are connected.
     GetComponents,
+    /// `19`: read the [`DisplaySettings`] and how many screens there are.
+    GetDisplay,
+    /// `20`: replace the [`DisplaySettings`] in RAM; they apply at once and
+    /// are saved by [`RpcRequest::SaveConfig`].
+    SetDisplay(DisplaySettings),
 }
 
 impl RpcRequest {
     /// Largest `postcard` encoding of a request, in bytes
-    /// ([`RpcRequest::SetPowerPolicy`] with every field at its maximum).
-    pub const MAX_ENCODED_LEN: usize = 29;
+    /// ([`RpcRequest::SetDisplay`] with every name at full length).
+    pub const MAX_ENCODED_LEN: usize = 1 + DisplaySettings::MAX_ENCODED_LEN;
 }
 
 /// Why the keyboard rejected an [`RpcRequest`].
@@ -175,6 +185,13 @@ pub enum RpcResponse {
     },
     /// `12`: answer to [`RpcRequest::GetComponents`].
     Components(Components),
+    /// `13`: answer to [`RpcRequest::GetDisplay`].
+    Display {
+        /// Screen designs the firmware has; 0 without a screen.
+        screens: u8,
+        /// The settings in RAM.
+        settings: DisplaySettings,
+    },
 }
 
 impl From<RpcError> for RpcResponse {

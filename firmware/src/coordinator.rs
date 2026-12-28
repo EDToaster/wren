@@ -6,13 +6,13 @@ use crate::{
     diag,
     storage::SharedStore,
 };
-use embassy_futures::select::{Either3, Either4, select3, select4};
+use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_time::{Instant, Timer};
 use heapless::Vec;
 use wren_core::{
-    ActiveTransport, CorneMatrixMap as Map, DynamicConfig, EngineOutputs, HidReport, KeymapEngine,
-    PowerCommand, PowerCommands, PowerManager, PowerResidency, RpcRuntimeState, RpcSideEffect,
-    ScanMode, SplitHalf, SystemEvent,
+    ActiveTransport, CorneMatrixMap as Map, DynamicConfig, EngineOutputs, HidReport, KeyTarget,
+    KeymapEngine, PowerCommand, PowerCommands, PowerManager, PowerResidency, ProfileChoice,
+    RpcRuntimeState, RpcSideEffect, ScanMode, SplitHalf, SystemEvent,
 };
 use wren_protocol::{
     Component, Components, MAX_BT_PROFILES, PowerPolicy, PowerState, RpcRequest, RpcResponse,
@@ -196,15 +196,68 @@ struct Central<'a> {
     links: [bool; 2],
     ack: [bool; 2],
     route: ActiveTransport,
+    target: KeyTarget,
+    /// The profile that gets the keys; `rpc.status.active_bt_profile`
+    /// follows it.
+    profile: ProfileChoice,
     host_links: [bool; MAX_BT_PROFILES],
     manual_disconnect: [bool; MAX_BT_PROFILES],
     // In dongle mode the main manager tracks whether ANY split link is up
     // for subrating/sleep. A second manager tracks whether ALL are found so
     // scanning for the other half still backs off independently.
     discovery: PowerManager,
+    #[cfg(feature = "screen")]
+    screen: Screen,
+}
+
+/// What the coordinator keeps for the screen.
+#[cfg(feature = "screen")]
+#[derive(Default)]
+struct Screen {
+    /// The model last published.
+    shown: Option<wren_ui::Model>,
+    /// The look last published.
+    look: Option<bus::screen::Look>,
+    /// Host slots with a bond, as `host_hid` last published them.
+    bonds: u8,
+    pairing: wren_core::PairingWindow,
+    /// The pairing window `host_hid` was last told about.
+    pairing_sent: Option<wren_core::OpenWindow>,
+    /// Each split slot has been linked since boot.
+    seen: [bool; 2],
+    /// Each split slot dropped after acknowledging a sleep command.
+    asleep: [bool; 2],
+}
+
+/// What the screen asked for, or a change in the bonded hosts.
+#[cfg(feature = "screen")]
+type ScreenInput = embassy_futures::select::Either<wren_ui::Command, u8>;
+#[cfg(not(feature = "screen"))]
+type ScreenInput = core::convert::Infallible;
+
+async fn screen_input() -> ScreenInput {
+    #[cfg(feature = "screen")]
+    return embassy_futures::select::select(
+        bus::screen::COMMANDS.receive(),
+        bus::screen::BONDS.wait(),
+    )
+    .await;
+    #[cfg(not(feature = "screen"))]
+    core::future::pending().await
 }
 impl Central<'_> {
+    /// Sends the keys to the computer now chosen. This is the only place
+    /// that lets go of held keys for a change of computer.
     fn sync_route(&mut self) {
+        if let Some(report) = self.target.follow(
+            &mut self.engine,
+            self.power.output_mode(),
+            self.power.usb_connected(),
+            self.power.ble_connected(),
+            self.rpc.status.active_bt_profile,
+        ) {
+            send_report(self.route, report);
+        }
         let next = self.power.active_transport();
         if self.route != next {
             send_report(self.route, HidReport::EMPTY);
@@ -215,16 +268,41 @@ impl Central<'_> {
     fn active_ble_connected(&self) -> bool {
         self.host_links[usize::from(self.rpc.status.active_bt_profile)]
     }
+    /// The computer a dongle types to: 0 for USB, 1 to 4 for the Bluetooth
+    /// profiles.
+    fn computer(&self) -> u8 {
+        match self.power.output_mode() {
+            wren_protocol::OutputMode::Ble => self.rpc.status.active_bt_profile + 1,
+            _ => 0,
+        }
+    }
+    /// Makes a dongle type to computer `host` (see [`Central::computer`])
+    /// and to no other, even while it is away.
+    fn select_computer(&mut self, host: u8, t: u64) -> bool {
+        if usize::from(host) > MAX_BT_PROFILES {
+            return false;
+        }
+        #[cfg(feature = "screen")]
+        self.screen.pairing.select(host.checked_sub(1));
+        self.power.set_output_mode(if host == 0 {
+            wren_protocol::OutputMode::Usb
+        } else {
+            wren_protocol::OutputMode::Ble
+        });
+        self.sync_route();
+        host > 0 && self.select_host(host - 1, t)
+    }
     fn select_host(&mut self, slot: u8, t: u64) -> bool {
-        let policy = &self.config.power_policy;
         self.manual_disconnect[usize::from(slot)] = false;
         // Selecting a profile asks for its host now: burst, as after a wake.
-        if slot == self.rpc.status.active_bt_profile {
+        if !self.profile.select(slot) {
+            let policy = &self.config.power_policy;
             return apply(self.power.burst_advertising(t, policy), self.links);
         }
+        let policy = &self.config.power_policy;
         self.rpc.status.active_bt_profile = slot;
         BLE_HID.clear();
-        PROFILE.sender().send(slot);
+        PROFILE.sender().send(self.profile);
         let ble = self.active_ble_connected();
         let usb = self.power.usb_connected();
         if apply(
@@ -254,6 +332,8 @@ impl Central<'_> {
         self.host_links[i] = up;
         if up {
             self.manual_disconnect[i] = false;
+            #[cfg(feature = "screen")]
+            self.screen.pairing.connected(slot);
         }
         if slot != self.rpc.status.active_bt_profile {
             return false;
@@ -287,16 +367,18 @@ impl Central<'_> {
         for e in out.system_events {
             match e {
                 SystemEvent::BtSelect(n) => {
-                    if !cfg!(feature = "dongle")
-                        && usize::from(n) < MAX_BT_PROFILES
-                        && self.select_host(n, t)
-                    {
+                    let sleep = if cfg!(feature = "dongle") {
+                        self.select_computer(n.saturating_add(1), t)
+                    } else {
+                        usize::from(n) < MAX_BT_PROFILES && self.select_host(n, t)
+                    };
+                    if sleep {
                         return true;
                     }
                 }
                 SystemEvent::BtDisconnect(n) => {
                     let i = usize::from(n);
-                    if cfg!(feature = "dongle") || i >= MAX_BT_PROFILES {
+                    if i >= MAX_BT_PROFILES {
                         continue;
                     }
                     send_host_cmd(HostCmd::Disconnect(n));
@@ -314,21 +396,28 @@ impl Central<'_> {
                     }
                 }
                 SystemEvent::BtClear => {
-                    if !cfg!(feature = "dongle") {
-                        let slot = self.rpc.status.active_bt_profile;
-                        self.manual_disconnect[usize::from(slot)] = false;
-                        BLE_HID.clear();
-                        send_host_cmd(HostCmd::Clear(slot));
-                        if apply(
-                            self.power.rearm_advertising(t, &self.config.power_policy),
-                            self.links,
-                        ) {
-                            return true;
-                        }
+                    let slot = self.rpc.status.active_bt_profile;
+                    self.manual_disconnect[usize::from(slot)] = false;
+                    BLE_HID.clear();
+                    send_host_cmd(HostCmd::Clear(slot));
+                    if apply(
+                        self.power.rearm_advertising(t, &self.config.power_policy),
+                        self.links,
+                    ) {
+                        return true;
                     }
                 }
                 SystemEvent::OutputToggle => {
-                    if !cfg!(feature = "dongle") {
+                    if cfg!(feature = "dongle") {
+                        let next = if self.computer() == 0 {
+                            self.rpc.status.active_bt_profile + 1
+                        } else {
+                            0
+                        };
+                        if self.select_computer(next, t) {
+                            return true;
+                        }
+                    } else {
                         self.power.toggle_output_mode();
                         self.sync_route();
                     }
@@ -369,19 +458,27 @@ impl Central<'_> {
         }
         let was_up = self.links[i];
         self.links[i] = up;
+        #[cfg(feature = "screen")]
+        {
+            self.screen.seen[i] |= up;
+            self.screen.asleep[i] = !up && self.ack[i];
+        }
         self.ack[i] = false;
         if up {
             sync_peer(i, &self.config.power_policy);
         } else {
+            // BLE hosts stop showing a stale level, as with ZMK.
             if cfg!(feature = "dongle") && slot == 1 {
                 // The left satellite stands in for the central half.
                 self.rpc.status.central_battery_pct = 255;
                 self.rpc.central_battery_mv = 0;
+                if was_up {
+                    BATTERY.sender().send(0);
+                }
             } else if slot == 0 {
                 self.rpc.status.peripheral_battery_pct = 255;
                 self.rpc.peripheral_battery_mv = 0;
-                if was_up && !cfg!(feature = "dongle") {
-                    // BLE hosts stop showing a stale level, as with ZMK.
+                if was_up {
                     PERIPHERAL_BATTERY.sender().send(0);
                 }
             }
@@ -389,7 +486,7 @@ impl Central<'_> {
             let held = self.engine.pressed_keys() & Map::half_mask(half(slot));
             for key in 0..Map::KEY_COUNT {
                 if held & (1u64 << key) != 0 {
-                    let out = self.engine.handle_key_event(key, false, t, self.config);
+                    let out = self.engine.drop_key(key, t, self.config);
                     if self.emit(out, t) {
                         return true;
                     }
@@ -436,7 +533,9 @@ impl Central<'_> {
             right: self.links[0],
         };
         let (mut r, effect) = match call.request {
-            Ok(wren_protocol::RpcRequest::SetOutputMode(wren_protocol::OutputMode::Ble))
+            // A dongle types to the computer chosen, never to whichever is
+            // there.
+            Ok(wren_protocol::RpcRequest::SetOutputMode(wren_protocol::OutputMode::Auto))
                 if cfg!(feature = "dongle") =>
             {
                 (
@@ -450,8 +549,7 @@ impl Central<'_> {
                     // power manager.
                     self.rpc.diagnostics = Some(self.diagnostics(now()));
                 }
-                if matches!(req, RpcRequest::GetReconnectDiagnostics) && !cfg!(feature = "dongle") {
-                    // The dongle has no host radio, so it answers Unsupported.
+                if matches!(req, RpcRequest::GetReconnectDiagnostics) {
                     self.rpc.reconnect = Some(diag::reconnect_snapshot());
                 }
                 wren_core::handle_rpc_request(req, self.config, &mut self.rpc)
@@ -474,8 +572,16 @@ impl Central<'_> {
             r = self.rpc.finish_persist(ok);
         }
         if let RpcSideEffect::SetOutputMode(mode) = effect {
-            self.power.set_output_mode(mode);
-            self.sync_route();
+            if cfg!(feature = "dongle") {
+                let host = match mode {
+                    wren_protocol::OutputMode::Ble => self.rpc.status.active_bt_profile + 1,
+                    _ => 0,
+                };
+                sleep |= self.select_computer(host, now());
+            } else {
+                self.power.set_output_mode(mode);
+                self.sync_route();
+            }
         }
         // The transport reboots this board once the reply is out.
         let reboot_local = effect == RpcSideEffect::EnterBootloader(LOCAL);
@@ -493,12 +599,174 @@ impl Central<'_> {
         (d.active_ms, d.short_idle_ms, d.deep_idle_ms) = self.tier.residency.snapshot(t);
         d
     }
+    #[cfg(feature = "screen")]
+    async fn screen_input(&mut self, input: ScreenInput, t: u64) -> bool {
+        use wren_ui::Command as Touch;
+        let cmd = match input {
+            Either::First(cmd) => cmd,
+            Either::Second(bonds) => {
+                self.screen.bonds = bonds;
+                return false;
+            }
+        };
+        // Someone is at the dongle, so look for absent halves again even if
+        // the search gave up: their keys cannot restart it.
+        let _ = self.discovery.rearm_scan(t, &self.config.power_policy);
+        match cmd {
+            Touch::Wake => false,
+            Touch::SelectHost(host) => self.select_computer(host, t),
+            Touch::Pair(host) => {
+                let Some(slot) = host.checked_sub(1) else {
+                    return false;
+                };
+                if usize::from(slot) >= MAX_BT_PROFILES {
+                    return false;
+                }
+                // Nothing held reaches the computer that pairs, nor the one
+                // it replaces once that one returns.
+                self.target.replace(slot);
+                if self.select_computer(host, t) {
+                    return true;
+                }
+                self.screen.pairing.start(slot, t);
+                // Advertise for the new computer even if this place was
+                // disconnected by hand.
+                self.manual_disconnect[usize::from(slot)] = false;
+                let p = &self.config.power_policy;
+                apply(self.power.set_adv_suppressed(false, t, p), self.links)
+                    || apply(self.power.rearm_advertising(t, p), self.links)
+            }
+            Touch::StopPairing => {
+                let open = self.screen.pairing.current();
+                self.screen.pairing.stop();
+                self.pairing_given_up(open);
+                false
+            }
+            Touch::LockLayer(layer) => {
+                self.engine.lock_layer(layer);
+                false
+            }
+            Touch::SaveScreen(screen) => {
+                if usize::from(screen) < wren_ui::SCREENS.len() {
+                    self.config.display.screen = screen;
+                    // Only the screen choice: unsaved keymap edits stay
+                    // unsaved. If it cannot be saved, it lasts until reset.
+                    let _ = self.store.lock().await.save_screen(screen).await;
+                }
+                false
+            }
+        }
+    }
+    /// If the window `open` has closed with no new computer, the keys held
+    /// while waiting for one are not for the computer that was there.
+    #[cfg(feature = "screen")]
+    fn pairing_given_up(&mut self, open: Option<wren_core::OpenWindow>) {
+        if let Some(window) = open
+            && self.screen.pairing.current().is_none()
+        {
+            self.target.replace(window.slot);
+            self.sync_route();
+        }
+    }
+    /// Tells the screen and `host_hid` what changed since the last turn.
+    #[cfg(feature = "screen")]
+    fn publish(&mut self) {
+        let window = self.screen.pairing.current();
+        if window != self.screen.pairing_sent {
+            self.screen.pairing_sent = window;
+            bus::screen::PAIRING.signal(window);
+        }
+        let d = &self.config.display;
+        let look = bus::screen::Look {
+            screen: d.screen,
+            brightness: d.brightness_pct,
+            off_after_min: d.off_after_min,
+        };
+        if self.screen.look != Some(look) {
+            self.screen.look = Some(look);
+            bus::screen::LOOK.signal(look);
+        }
+        let model = self.model();
+        if self.screen.shown.as_ref() != Some(&model) {
+            bus::screen::MODEL.signal(model.clone());
+            self.screen.shown = Some(model);
+        }
+    }
+    #[cfg(feature = "screen")]
+    fn model(&self) -> wren_ui::Model {
+        use wren_ui::{Half, HostLink, Mods};
+        let d = &self.config.display;
+        let mut model = wren_ui::Model {
+            layer: self.engine.highest_active_layer(),
+            locked: self.engine.locked_layer(),
+            layer_count: self.config.used_layers(),
+            layer_names: d.layer_names.clone(),
+            hosts: Default::default(),
+            host: self.computer(),
+            halves: Default::default(),
+            keys: self.engine.pressed_keys(),
+            mods: Mods::default(),
+            suspended: crate::usb::host_asleep(),
+        };
+        let active = self.rpc.status.active_bt_profile;
+        for (i, host) in model.hosts.iter_mut().enumerate() {
+            host.name = d.host_names[i].clone();
+            host.link = match i.checked_sub(1) {
+                None if self.power.usb_connected() => HostLink::Ready,
+                None => HostLink::Away,
+                Some(p) if self.screen.pairing.slot() == Some(p as u8) => HostLink::Pairing,
+                Some(p) if self.host_links[p] => HostLink::Ready,
+                Some(p) if self.screen.bonds & 1 << p == 0 => HostLink::Empty,
+                Some(p)
+                    if p == usize::from(active)
+                        && self.power.adv_mode() != wren_core::AdvMode::Stopped =>
+                {
+                    HostLink::Connecting
+                }
+                Some(_) => HostLink::Away,
+            };
+        }
+        // The screen lists the left half first; split slot 1 is the left.
+        let battery = [
+            self.rpc.status.central_battery_pct,
+            self.rpc.status.peripheral_battery_pct,
+        ];
+        for (half, slot) in model.halves.iter_mut().zip([1, 0]) {
+            *half = if self.links[slot] {
+                let pct = battery[1 - slot];
+                Half::Linked((pct <= 100).then_some(pct))
+            } else if self.screen.asleep[slot] {
+                Half::Asleep
+            } else if self.screen.seen[slot] {
+                Half::Lost
+            } else {
+                Half::Searching
+            };
+        }
+        let m = self.engine.current_report().modifiers;
+        model.mods = Mods {
+            ctrl: m & 0x11 != 0,
+            shift: m & 0x22 != 0,
+            alt: m & 0x44 != 0,
+            gui: m & 0x88 != 0,
+        };
+        model
+    }
     /// Delivers every edge of a split batch in order, stopping if one of
-    /// them ends in sleep.
-    fn keys(&mut self, slot: u8, edges: &[SplitKeyEdge], t: u64) -> bool {
-        edges
+    /// them ends in sleep. The keys the half then holds, `held`, tell which
+    /// keys let go by [`KeymapEngine::leave_host`] are up, even if their
+    /// release was lost.
+    fn keys(&mut self, slot: u8, edges: &[SplitKeyEdge], held: u32, t: u64) -> bool {
+        let half = half(slot);
+        if edges
             .iter()
-            .any(|e| self.key(half(slot), e.row(), e.col(), e.pressed(), t))
+            .any(|e| self.key(half, e.row(), e.col(), e.pressed(), t))
+        {
+            return true;
+        }
+        self.engine
+            .keys_up(Map::half_mask(half) & !Map::held_keys(half, held));
+        false
     }
 }
 fn half(slot: u8) -> SplitHalf {
@@ -527,13 +795,25 @@ pub async fn central(
         links: [false; 2],
         ack: [false; 2],
         route: ActiveTransport::None,
+        target: KeyTarget::new(),
+        profile: ProfileChoice::START,
         host_links: [false; MAX_BT_PROFILES],
         manual_disconnect: [false; MAX_BT_PROFILES],
+        #[cfg(feature = "screen")]
+        screen: Screen::default(),
     };
+    #[cfg(feature = "screen")]
+    {
+        c.rpc.screens = wren_ui::SCREENS.len() as u8;
+        if usize::from(c.config.display.screen) >= wren_ui::SCREENS.len() {
+            c.config.display.screen = 0;
+        }
+    }
     timing(&c.config.power_policy);
     if cfg!(feature = "dongle") {
         c.power.set_output_mode(wren_protocol::OutputMode::Usb);
     }
+    c.sync_route();
     // A key woke the keyboard from System OFF: someone is waiting, and the
     // host it was last used with is likely awake and looking for it.
     let boot = if crate::panic::woke_from_off() {
@@ -542,6 +822,8 @@ pub async fn central(
         c.power.start(t, &c.config.power_policy)
     };
     apply(boot, c.links);
+    #[cfg(feature = "screen")]
+    c.publish();
     loop {
         let t = now();
         if EVENTS.is_empty() && apply(c.power.tick(t, &c.config.power_policy), c.links) {
@@ -571,6 +853,8 @@ pub async fn central(
             } else {
                 None
             },
+            #[cfg(feature = "screen")]
+            c.screen.pairing.next_deadline_ms(),
         ]
         .into_iter()
         .flatten()
@@ -579,15 +863,25 @@ pub async fn central(
             EVENTS.receive_timed(),
             USB_STATE.wait(),
             RPC.receive(),
-            deadline(due),
+            select(deadline(due), screen_input()),
         )
         .await;
         let t = now();
         let sleep = match event {
-            Either4::Fourth(()) => {
+            Either4::Fourth(Either::First(())) => {
+                #[cfg(feature = "screen")]
+                {
+                    let open = c.screen.pairing.current();
+                    c.screen.pairing.tick(t);
+                    c.pairing_given_up(open);
+                }
                 let out = c.engine.tick(t, c.config);
                 c.emit(out, t)
             }
+            #[cfg(feature = "screen")]
+            Either4::Fourth(Either::Second(input)) => c.screen_input(input, t).await,
+            #[cfg(not(feature = "screen"))]
+            Either4::Fourth(Either::Second(input)) => match input {},
             Either4::Second(usb) => {
                 if !usb {
                     USB_HID.clear();
@@ -619,10 +913,15 @@ pub async fn central(
                 {
                     c.key(half(slot), row, col, pressed, t)
                 }
-                Event::Remote(slot, Remote::KeyBatch { edges, .. })
-                    if c.links.get(slot as usize) == Some(&true) =>
-                {
-                    c.keys(slot, &edges, t)
+                Event::Remote(
+                    slot,
+                    Remote::KeyBatch {
+                        edges,
+                        pressed_mask,
+                        ..
+                    },
+                ) if c.links.get(slot as usize) == Some(&true) => {
+                    c.keys(slot, &edges, pressed_mask, t)
                 }
                 Event::Remote(
                     slot,
@@ -634,18 +933,22 @@ pub async fn central(
                     if cfg!(feature = "dongle") && slot == 1 {
                         c.rpc.status.central_battery_pct = percent;
                         c.rpc.central_battery_mv = millivolts;
+                        BATTERY.sender().send(percent);
                     } else if slot == 0 {
                         c.rpc.status.peripheral_battery_pct = percent;
                         c.rpc.peripheral_battery_mv = millivolts;
-                        if !cfg!(feature = "dongle") {
-                            PERIPHERAL_BATTERY.sender().send(percent);
-                        }
+                        PERIPHERAL_BATTERY.sender().send(percent);
                     }
                     false
                 }
                 Event::Remote(slot, Remote::SleepAck) => c.ack_sleep(slot, t),
                 Event::Split(slot, up) => c.split(slot, up, t),
                 Event::Host(slot, up) => c.host_link(slot, up, t),
+                Event::Paired(slot) => {
+                    c.target.replace(slot);
+                    c.sync_route();
+                    false
+                }
                 Event::Battery(pct, mv) => {
                     // A dongle has no battery of its own; its central level
                     // comes from the left satellite.
@@ -663,6 +966,9 @@ pub async fn central(
         if sleep {
             break;
         }
+        // After the reports are out, so the screen never delays a key.
+        #[cfg(feature = "screen")]
+        c.publish();
     }
 }
 

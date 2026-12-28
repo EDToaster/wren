@@ -12,9 +12,10 @@
 
 use wren_core::protocol::framing::{self, FrameReassembler};
 use wren_core::protocol::{
-    Action, ComboDef, ComboKeys, Component, HoldTapFlavor, HoldTapProfile, KeyCode, LiveStatus,
-    MAX_RPC_PAYLOAD, Modifiers, OutputMode, PowerPolicy, RpcError, RpcRequest, RpcResponse,
-    USB_RAW_HID_REPORT_SIZE, decode_rpc_response, encode_rpc_request,
+    Action, ComboDef, ComboKeys, Component, DisplaySettings, HOST_NAME_LEN, HoldTapFlavor,
+    HoldTapProfile, KeyCode, LAYER_NAME_LEN, LiveStatus, MAX_RPC_PAYLOAD, Modifiers, OutputMode,
+    PowerPolicy, RpcError, RpcRequest, RpcResponse, USB_RAW_HID_REPORT_SIZE, decode_rpc_response,
+    encode_rpc_request,
 };
 use wren_core::{
     DynamicConfig, RpcRuntimeState, RpcSideEffect, encode_response_or_error, handle_rpc_payload,
@@ -193,6 +194,33 @@ const TRANSPORTS: [Transport; 4] = [
     Transport::Ble { att_mtu: 65 },
     Transport::Ble { att_mtu: 247 },
 ];
+
+#[test]
+fn largest_set_display_crosses_every_transport() {
+    let settings = DisplaySettings {
+        host_names: core::array::from_fn(|_| "~".repeat(HOST_NAME_LEN).parse().unwrap()),
+        layer_names: core::array::from_fn(|_| "~".repeat(LAYER_NAME_LEN).parse().unwrap()),
+        ..DisplaySettings::default()
+    };
+    let mut buf = [0u8; RpcRequest::MAX_ENCODED_LEN];
+    let request = RpcRequest::SetDisplay(settings.clone());
+    assert_eq!(
+        encode_rpc_request(&request, &mut buf).unwrap().len(),
+        RpcRequest::MAX_ENCODED_LEN
+    );
+    for transport in TRANSPORTS {
+        let mut session = Session::new(transport);
+        assert_eq!(session.call(&request), RpcResponse::Ok, "{transport:?}");
+        assert_eq!(
+            session.call(&RpcRequest::GetDisplay),
+            RpcResponse::Display {
+                screens: 0,
+                settings: settings.clone(),
+            },
+            "{transport:?}"
+        );
+    }
+}
 
 #[test]
 fn get_layer_returns_the_factory_keymap_over_every_transport() {

@@ -1,9 +1,10 @@
 //! Tests of the RPC request handler.
 
 use wren_protocol::{
-    Action, BATTERY_UNKNOWN, ComboDef, ComboKeys, Component, Components, DeviceInfo, HoldTapFlavor,
-    HoldTapProfile, KeyCode, LiveStatus, MAX_RPC_PAYLOAD, Modifiers, OutputMode, PowerPolicy,
-    PowerState, RpcError, RpcRequest, RpcResponse, decode_rpc_response, encode_rpc_request,
+    Action, BATTERY_UNKNOWN, ComboDef, ComboKeys, Component, Components, DeviceInfo,
+    DisplaySettings, HoldTapFlavor, HoldTapProfile, KeyCode, LiveStatus, MAX_RPC_PAYLOAD,
+    Modifiers, OutputMode, PowerPolicy, PowerState, RpcError, RpcRequest, RpcResponse,
+    decode_rpc_response, encode_rpc_request,
 };
 
 use super::{
@@ -536,6 +537,73 @@ fn save_config_persists_and_clears_dirty_only_once_stored() {
         handle_rpc_request(RpcRequest::SaveConfig, &mut config, &mut state),
         (RpcResponse::Ok, RpcSideEffect::PersistConfig)
     );
+}
+
+#[test]
+fn set_display_edits_ram_and_get_display_reports_the_screen_count() {
+    let (mut config, mut state) = setup();
+    state.screens = 2;
+    let mut settings = DisplaySettings {
+        screen: 1,
+        brightness_pct: 100,
+        ..DisplaySettings::default()
+    };
+    settings.host_names[2] = "Work".try_into().unwrap();
+
+    let (response, effect) = handle_rpc_request(
+        RpcRequest::SetDisplay(settings.clone()),
+        &mut config,
+        &mut state,
+    );
+    assert_eq!(response, RpcResponse::Ok);
+    assert_eq!(effect, RpcSideEffect::None);
+    assert!(state.status.config_dirty);
+    assert_eq!(
+        handle_rpc_request(RpcRequest::GetDisplay, &mut config, &mut state).0,
+        RpcResponse::Display {
+            screens: 2,
+            settings,
+        }
+    );
+}
+
+#[test]
+fn set_display_rejects_a_screen_the_firmware_lacks() {
+    // Without a screen only screen 0 is accepted.
+    assert_rejected(
+        RpcRequest::SetDisplay(DisplaySettings {
+            screen: 1,
+            ..DisplaySettings::default()
+        }),
+        RpcError::InvalidParameter,
+    );
+    assert_rejected(
+        RpcRequest::SetDisplay(DisplaySettings {
+            brightness_pct: 0,
+            ..DisplaySettings::default()
+        }),
+        RpcError::InvalidParameter,
+    );
+    let (mut config, mut state) = setup();
+    assert_eq!(
+        handle_rpc_request(
+            RpcRequest::SetDisplay(DisplaySettings::default()),
+            &mut config,
+            &mut state,
+        )
+        .0,
+        RpcResponse::Ok
+    );
+    state.screens = 2;
+    let (response, _) = handle_rpc_request(
+        RpcRequest::SetDisplay(DisplaySettings {
+            screen: 2,
+            ..DisplaySettings::default()
+        }),
+        &mut config,
+        &mut state,
+    );
+    assert_eq!(response, RpcResponse::Error(RpcError::InvalidParameter));
 }
 
 #[test]

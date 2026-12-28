@@ -15,8 +15,10 @@ use embassy_nrf::{
 
 /// Matrix rows (inputs with pull-down) and columns (outputs), as [`take`]
 /// maps them, for code that cannot go through the HAL.
+#[cfg(not(feature = "screen"))]
 pub(super) const ROW_PINS: [(pac::gpio::Gpio, usize); 4] =
     [(pac::P0, 2), (pac::P0, 3), (pac::P0, 28), (pac::P0, 29)];
+#[cfg(not(feature = "screen"))]
 pub(super) const COL_PINS: [(pac::gpio::Gpio, usize); 6] = [
     (pac::P0, 4),
     (pac::P0, 5),
@@ -25,6 +27,12 @@ pub(super) const COL_PINS: [(pac::gpio::Gpio, usize); 6] = [
     (pac::P1, 13),
     (pac::P1, 14),
 ];
+
+// Empty at compile time, including the raw GPIO paths on sleep and panic.
+#[cfg(feature = "screen")]
+pub(super) const ROW_PINS: [(pac::gpio::Gpio, usize); 0] = [];
+#[cfg(feature = "screen")]
+pub(super) const COL_PINS: [(pac::gpio::Gpio, usize); 0] = [];
 
 /// Each half is wired by hand in logical column order: D4 is the outer
 /// column on the left half and the inner column on the right half.
@@ -40,12 +48,18 @@ pub(super) const REG0_DCDC: bool = false;
 macro_rules! take {
     ($p:ident) => {
         $crate::board::corne::BoardPins {
+            #[cfg(feature = "screen")]
+            rows: [],
+            #[cfg(feature = "screen")]
+            cols: [],
+            #[cfg(not(feature = "screen"))]
             rows: [
                 $p.P0_02.into(),
                 $p.P0_03.into(),
                 $p.P0_28.into(),
                 $p.P0_29.into(),
             ],
+            #[cfg(not(feature = "screen"))]
             cols: [
                 $p.P0_04.into(),
                 $p.P0_05.into(),

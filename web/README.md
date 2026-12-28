@@ -7,6 +7,7 @@ Vite + React + TypeScript configurator for the Wren firmware on a 42-key Corne. 
 From `web/`, install Node 22+, Rust stable and the [Tauri system prerequisites](https://v2.tauri.app/start/prerequisites/). On Linux you also need the libudev and D-Bus development packages (Ubuntu: `libudev-dev libdbus-1-dev`) and BlueZ for Bluetooth.
 
 ```sh
+rustup target add wasm32-unknown-unknown
 npm ci
 npm run desktop:dev       # local development with hot reload
 npm run desktop:build     # src-tauri/target/release/wren-configurator[.exe]
@@ -24,7 +25,10 @@ The standalone Cargo workspace in `src-tauri/` depends on `wren-protocol` withou
 
 ## Browser
 
+Install Node 22+ and Rust stable. The dev, test and build scripts compile the actual dongle screens to WebAssembly and read the design names from that build. Neither generated file is checked in. To try a design without a keyboard choose **Demo mode → Screen**. See [adding a screen](../docs/dongle/screens.md).
+
 ```sh
+rustup target add wasm32-unknown-unknown
 npm ci
 npm test        # vitest: postcard vectors, framing, mock end-to-end RPCs, WebHID / Web Bluetooth transports
 npm run build   # tsc --noEmit + vite build -> dist/
@@ -48,7 +52,7 @@ WebHID and Web Bluetooth require Chrome or Edge on a secure origin (https or loc
 
 ## Deployment
 
-`.github/workflows/deploy-pages.yml` builds, tests, and deploys `web/` to GitHub Pages (https://edtoaster.github.io/wren/) on pushes to `main` that touch `web/`, or on manual dispatch.
+`.github/workflows/deploy-pages.yml` builds, tests, and deploys `web/` to GitHub Pages (https://edtoaster.github.io/wren/) on pushes to `main` that change the web app, dongle UI, simulator, workspace manifest, lockfile or toolchain, or on manual dispatch.
 It requires Settings → Pages → Source set to GitHub Actions, and a public repository (or GitHub Pro) for Pages on a private repo.
 
 ## Layout

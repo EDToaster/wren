@@ -246,6 +246,14 @@ export interface ReconnectDiagnostics {
   slot: number;
 }
 
+export interface DisplaySettings {
+  screen: number;
+  brightness_pct: number;
+  off_after_min: number;
+  host_names: string[]; // USB, then Bluetooth 1–4
+  layer_names: string[]; // layers 0–7
+}
+
 export type RpcRequest =
   | { kind: "Ping"; value: number }
   | { kind: "GetDeviceInfo" }
@@ -267,7 +275,9 @@ export type RpcRequest =
   /** Optional: firmware built before discriminant 16 answers `Error(CodecError)` or `Error(Unsupported)`. */
   | { kind: "GetReconnectDiagnostics" }
   | { kind: "GetStatusWithBattery" }
-  | { kind: "GetComponents" };
+  | { kind: "GetComponents" }
+  | { kind: "GetDisplay" }
+  | { kind: "SetDisplay"; settings: DisplaySettings };
 
 export type RpcRequestKind = RpcRequest["kind"];
 
@@ -291,6 +301,8 @@ export const RPC_REQUEST_VARIANTS = [
   "GetReconnectDiagnostics",
   "GetStatusWithBattery",
   "GetComponents",
+  "GetDisplay",
+  "SetDisplay",
 ] as const satisfies readonly RpcRequestKind[];
 
 export const RPC_ERRORS = [
@@ -319,7 +331,8 @@ export type RpcResponse =
   | { kind: "Diagnostics"; diagnostics: LinkDiagnostics }
   | { kind: "ReconnectDiagnostics"; reconnect: ReconnectDiagnostics }
   | { kind: "StatusWithBattery"; status: LiveStatus & BatteryVoltages }
-  | { kind: "Components"; components: Components };
+  | { kind: "Components"; components: Components }
+  | { kind: "Display"; screens: number; settings: DisplaySettings };
 
 export type RpcResponseKind = RpcResponse["kind"];
 
@@ -337,6 +350,7 @@ export const RPC_RESPONSE_VARIANTS = [
   "ReconnectDiagnostics",
   "StatusWithBattery",
   "Components",
+  "Display",
 ] as const satisfies readonly RpcResponseKind[];
 
 // ---- Split link PDUs -------------------------------------------------------

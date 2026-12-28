@@ -2,7 +2,7 @@
 
 This document is the single source of truth shared between `crates/wren-protocol` (Rust, `no_std`) and `web/src/protocol` (TypeScript). All payloads are encoded using [`postcard`](https://postcard.jamesmunns.com/) (raw 1-byte `u8`/`i8`/`bool`, LEB128 varints for `u16`/`u32`/`u64`, zigzag varints for `i16+`, struct fields in declaration order, enum discriminants as varint `0, 1, 2, ...`).
 
-Note on BLE MTU: Over BLE GATT, firmware negotiates ATT MTU >= 247 so multi-key `RpcResponse::Layer` payloads (up to 423 bytes for a worst-case 42-key Corne layer) fit within `MAX_CHUNKS = 16` and `MAX_RPC_PAYLOAD = 512`. Host-to-keyboard `RpcRequest` messages are at most 29 bytes and fit comfortably even at the 23-byte minimum ATT MTU.
+Note on BLE MTU: Over BLE GATT, firmware negotiates ATT MTU >= 247 so multi-key `RpcResponse::Layer` payloads (up to 423 bytes for a worst-case 42-key Corne layer) fit within `MAX_CHUNKS = 16` and `MAX_RPC_PAYLOAD = 512`. Host-to-keyboard `RpcRequest` messages are at most 115 bytes (`SetDisplay` with every name at full length) and fit even at the 23-byte minimum ATT MTU, where 16 chunks carry 256 bytes.
 
 ## Constants & Transport Identifiers
 
@@ -95,9 +95,9 @@ Standard USB HID Usage Page `0x07` keyboard usages (`0x0000..=0x00E7`), plus Con
 4. `ToggleLayer(u8)` — toggles layer on press (`&tog`)
 5. `HoldTap { profile_id: u8, hold_code: KeyCode, hold_mods: Modifiers, tap_code: KeyCode, tap_mods: Modifiers }` — references a dynamic `HoldTapProfile` by `profile_id`
 6. `LayerTap { profile_id: u8, layer: u8, tap_code: KeyCode, tap_mods: Modifiers }` — momentary layer on hold, key on tap
-7. `BtSelect(u8)` — switch active BLE host profile (`0..4`) without dropping other connected BLE hosts
+7. `BtSelect(u8)` — switch active BLE host profile (`0..4`) without dropping other connected BLE hosts; on a dongle it also makes Bluetooth the output
 8. `BtClear` — disconnect the active BLE host profile and erase its bond
-9. `OutputToggle` — toggle USB vs BLE host output preference
+9. `OutputToggle` — toggle USB vs BLE host output preference; on a dongle, between USB and the active profile
 10. `Bootloader` — reboot the board running the keymap (the dongle, or the left half without one) into the Adafruit UF2 bootloader (GPREGRET = `0x57`). Kept so keymaps already in flash decode; assign `BootloaderOn` instead
 11. `SleepNow` — trigger immediate coordinated deep sleep
 12. `BtDisconnect(u8)` — disconnect one BLE host profile slot (`0..4`) without erasing its bond
@@ -210,6 +210,19 @@ struct Components {
 
 A half is left or right according to the firmware image it runs.
 
+### `DisplaySettings` (struct)
+```text
+screen: u8                                  // screen design, below the `screens` count of response 13; 0 without a screen
+brightness_pct: u8                          // backlight, 1..=100
+off_after_min: u8                           // idle minutes until the backlight turns off, 0 = never
+host_names: [heapless::String<10>; 5]       // USB, then Bluetooth profiles 0..=3
+layer_names: [heapless::String<6>; 8]       // layers 0..=7
+```
+
+The arrays have no length prefix. Each string is a varint byte length followed by that many bytes; the firmware accepts only printable ASCII (`0x20..=0x7E`), and an empty name means the screen shows its own default. Defaults: screen 0, 80 %, 10 minutes, empty host names, layer names `Base`, `Nav`, `Num`, `Sys` and four empty ones.
+
+The settings are part of the keyboard's config: `SetDisplay` applies them at once, `SaveConfig` stores them with the rest, and `ResetDefaults` restores the defaults. Choosing a screen on the dongle's touch screen stores only `screen`; it does not save other unsaved changes.
+
 ### `LinkDiagnostics` and nested records
 
 All records below are shown in exact wire order. Four host records are inline (no length prefix); disconnected/unobserved fields default to zero. `BlePhy` discriminants: 0 unknown, 1 LE 1M, 2 LE 2M, 3 LE Coded. `ParamTuneState`: 0 idle, 1 negotiating, 2 interval ≤15 ms with latency, 3 interval ≤15 ms without latency, 4 slow host override after fallbacks.
@@ -294,12 +307,14 @@ ReconnectDiagnostics
 10. `SetPowerPolicy(PowerPolicy)`
 11. `SaveConfig` — persist active `DynamicConfig` to internal flash
 12. `ResetDefaults` — restore factory Corne defaults (RAM + flash)
-13. `SetOutputMode(OutputMode)`
+13. `SetOutputMode(OutputMode)` — a dongle answers `Unsupported` to `Auto`, because it types only to the computer chosen. Held keys are let go on the computer left, as for `BtSelect` (see the architecture doc)
 14. `EnterBootloader(Component)` — reboot one board into its UF2 bootloader. `NotConnected` if it cannot be reached; nothing reboots then. The board answering replies before it reboots. Firmware built before the target was added takes no payload and rejects this with `CodecError`
 15. `GetDiagnostics` — optional; existing firmware can reject this with `CodecError` or `Unsupported`. Do not change the v1 status or identity layouts.
-16. `GetReconnectDiagnostics` — optional in the same way: firmware without it answers `CodecError`, and the dongle (no host radio) answers `Unsupported`. Reading it is not activity.
+16. `GetReconnectDiagnostics` — optional in the same way: firmware without it answers `CodecError`, and a dongle built before it had Bluetooth computers answers `Unsupported`. Reading it is not activity.
 17. `GetStatusWithBattery` — optional read of cached measurements. Use this instead of polling twice. On `CodecError` or `Unsupported`, use `GetStatus` for the rest of the connection.
 18. `GetComponents` — read which boards are connected
+19. `GetDisplay` — read the display settings; answered with `Display`
+20. `SetDisplay(DisplaySettings)` — replace the display settings in RAM; they apply at once and set `config_dirty`. `InvalidParameter` if `brightness_pct` is outside `1..=100`, a name is not printable ASCII, or `screen` is not below `screens` (only 0 is accepted when `screens` is 0); a name longer than its capacity does not decode and gets `CodecError`. Firmware built before this request answers `CodecError`
 
 ### `RpcError` (enum)
 0. `InvalidLayer`
@@ -326,6 +341,7 @@ ReconnectDiagnostics
 10. `ReconnectDiagnostics(ReconnectDiagnostics)` — at most 21 bytes.
 11. `StatusWithBattery { status: LiveStatus, central_battery_mv: u16, peripheral_battery_mv: u16 }`
 12. `Components(Components)`
+13. `Display { screens: u8, settings: DisplaySettings }` — `screens` is the number of screen designs the firmware has, 0 without a screen
 
 Response 11 carries the unchanged `LiveStatus` followed by two postcard unsigned varints, left then right. Zero means no sample is available (including a disconnected half). A nonzero measurement is independent of the percentage: for example, USB power suppresses the percentage (255), not the measured voltage. Existing `GetStatus` and split messages are unchanged.
 

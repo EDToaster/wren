@@ -57,9 +57,12 @@ cargo build --release --features rc-clock --bin corne_right
 # XIAO nRF52840 half (convert with: elf2uf2.py --board xiao-ble)
 cargo build --release --features xiao-ble --bin corne_left
 
-# Optional USB dongle topology (USB-only central + left & right BLE satellites)
+# Optional dongle topology (central for USB and four Bluetooth computers + left & right BLE satellites)
 cargo build --release --features dongle --bin corne_left
 cargo build --release --features left-satellite --bin corne_right
+
+# XIAO dongle with a touch screen; see docs/dongle/README.md
+cargo build --release --features screen --bin corne_left
 
 # Maintenance UF2 to clear split-only bonds while keeping host profiles & keymap
 cargo build --release --features split-recovery --bin forget_split_bonds

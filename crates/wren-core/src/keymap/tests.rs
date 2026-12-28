@@ -3,7 +3,8 @@
 use std::vec::Vec;
 
 use wren_protocol::{
-    Action, ComboDef, ComboKeys, Component, HoldTapFlavor, HoldTapProfile, KeyCode, Modifiers,
+    Action, ComboDef, ComboKeys, Component, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_LAYERS,
+    Modifiers,
 };
 
 use super::{EngineOutputs, HidReport, KeymapEngine, MAX_CAPTURED_EVENTS, SystemEvent};
@@ -973,6 +974,214 @@ fn base_layer_cannot_be_toggled_off_and_bad_layers_are_ignored() {
         let _ = rig.release(key, at as u64 * 100 + 50);
     }
     assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn lock_layer_replaces_toggles_and_zero_returns_to_base() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, Q, Action::ToggleLayer(1));
+    let _ = rig.tap(Q, 0);
+    assert_eq!(rig.engine.active_layer_mask(), 0b011);
+
+    rig.engine.lock_layer(2);
+    assert_eq!(rig.engine.locked_layer(), 2);
+    assert_eq!(rig.engine.active_layer_mask(), 0b101);
+    assert_eq!(rig.tap(W, 100)[0], kb(NONE, &[KeyCode::N2]));
+
+    rig.engine.lock_layer(MAX_LAYERS as u8);
+    assert_eq!(rig.engine.locked_layer(), 2, "a missing layer is ignored");
+
+    rig.engine.lock_layer(0);
+    assert_eq!(rig.engine.locked_layer(), 0);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+    assert_eq!(rig.tap(W, 200)[0], kb(NONE, &[KeyCode::W]));
+}
+
+#[test]
+fn lock_layer_keeps_held_layers_and_keys() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(MO_NAV, 0);
+    let _ = rig.press(W, 10);
+    assert_eq!(rig.engine.current_report(), kb(NONE, &[KeyCode::F2]));
+
+    rig.engine.lock_layer(2);
+    assert_eq!(rig.engine.active_layer_mask(), 0b111, "nav is still held");
+    // W keeps the F2 its press sent.
+    let out = rig.release(W, 20);
+    assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+    // The higher locked layer wins over the held one.
+    assert_eq!(rig.tap(E, 30)[0], kb(NONE, &[KeyCode::N3]));
+
+    let out = rig.release(MO_NAV, 100);
+    assert_eq!(out.active_layer_mask, 0b101);
+    // Holding and releasing the locked layer's own key leaves it locked.
+    let _ = rig.press(MO_NUM, 200);
+    let out = rig.release(MO_NUM, 250);
+    assert_eq!(out.active_layer_mask, 0b101);
+
+    let _ = rig.engine.reset();
+    assert_eq!(rig.engine.locked_layer(), 0);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+}
+
+#[test]
+fn a_toggle_key_switches_a_locked_layer_off() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, Q, Action::ToggleLayer(2));
+    rig.set_key(2, Q, Action::ToggleLayer(2));
+    rig.engine.lock_layer(2);
+    let _ = rig.tap(Q, 0);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+    assert_eq!(rig.engine.locked_layer(), 0);
+}
+
+#[test]
+fn a_layer_toggled_by_key_shows_as_locked() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, Q, Action::ToggleLayer(2));
+    let _ = rig.tap(Q, 0);
+    assert_eq!(rig.engine.locked_layer(), 2);
+}
+
+// ---------------------------------------------------------------------
+// Leaving a computer
+// ---------------------------------------------------------------------
+
+#[test]
+fn leaving_a_host_keeps_the_layer_and_lets_go_of_the_rest() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(MO_NAV, 0);
+    let _ = rig.press(NAV_LEFT, 10);
+    assert_eq!(rig.engine.leave_host(), Some(HidReport::EMPTY));
+    assert_eq!(rig.engine.active_layer_mask(), 0b011, "nav is still held");
+    assert!(rig.release(NAV_LEFT, 20).is_empty());
+    let _ = rig.release(MO_NAV, 30);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+}
+
+#[test]
+fn a_key_left_behind_ignores_presses_until_it_is_released() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(W, 0);
+    assert_eq!(rig.engine.leave_host(), Some(HidReport::EMPTY));
+    // A split half that reconnects repeats the keys it holds as presses.
+    assert!(rig.press(W, 10).is_empty());
+    assert!(rig.release(W, 20).is_empty());
+    assert_eq!(
+        rig.press(W, 30).reports.as_slice(),
+        [kb(NONE, &[KeyCode::W])]
+    );
+}
+
+/// The keys of a half that drops are let go one by one, and the first can
+/// set off a switch: letting go of F runs the profile key pressed behind it.
+#[test]
+fn a_switch_set_off_by_a_dropout_keeps_the_other_keys_let_go() {
+    let mut rig = Rig::corne();
+    let config = rig.config.clone();
+    let _ = rig.press(F, 0);
+    let _ = rig.press(MO_NAV, 10);
+    let _ = rig.press(G, 20);
+    let out = rig.engine.drop_key(F, 30, &config);
+    assert!(
+        out.system_events.contains(&SystemEvent::BtSelect(1)),
+        "G switches computers"
+    );
+    let _ = rig.engine.leave_host();
+    let _ = rig.engine.drop_key(MO_NAV, 40, &config);
+    let _ = rig.engine.drop_key(G, 50, &config);
+    // The half is back with G still held.
+    assert!(rig.press(G, 60).is_empty());
+    assert!(rig.release(G, 70).is_empty());
+    assert!(!rig.press(G, 80).is_empty() || !rig.release(G, 90).is_empty());
+}
+
+#[test]
+fn a_key_left_behind_is_taken_again_once_seen_up() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(W, 0);
+    let _ = rig.engine.leave_host();
+    // Its release was lost with the link, but the half's state shows it up.
+    rig.engine.keys_up(mask(&[W]));
+    assert_eq!(
+        rig.press(W, 30).reports.as_slice(),
+        [kb(NONE, &[KeyCode::W])]
+    );
+}
+
+#[test]
+fn leaving_a_host_drops_an_undecided_hold_tap_without_typing() {
+    let mut rig = Rig::corne();
+    assert!(rig.press(F, 0).is_empty());
+    assert!(rig.press(W, 10).is_empty());
+    assert_eq!(rig.engine.leave_host(), None);
+    assert_eq!(rig.deadline(), None);
+    assert!(rig.tick(1_000).is_empty());
+    assert!(rig.release(F, 1_010).is_empty());
+    assert!(rig.release(W, 1_020).is_empty());
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn leaving_a_host_drops_a_pending_combo_without_typing() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], COMBO_ACTION);
+    assert!(rig.press(Q, 0).is_empty());
+    assert_eq!(rig.engine.leave_host(), None);
+    assert!(rig.tick(1_000).is_empty());
+    assert!(rig.release(Q, 1_010).is_empty());
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn leaving_a_host_keeps_a_layer_held_by_a_combo() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], Action::MomentaryLayer(1));
+    let _ = rig.press(Q, 0);
+    let _ = rig.press(W, 10);
+    let _ = rig.press(NAV_LEFT, 20);
+    assert_eq!(rig.engine.leave_host(), Some(HidReport::EMPTY));
+    assert_eq!(rig.engine.active_layer_mask(), 0b011);
+    assert!(rig.release(NAV_LEFT, 30).is_empty());
+    let _ = rig.release(Q, 40);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+    let _ = rig.release(W, 50);
+    assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn leaving_a_host_lets_go_of_a_layer_whose_release_waited() {
+    let mut rig = Rig::corne();
+    rig.set_test_profile(plain_profile(HoldTapFlavor::HoldPreferred));
+    rig.set_key(
+        1,
+        Q,
+        Action::HoldTap {
+            profile_id: TEST_PROFILE,
+            hold_code: KeyCode::LCTRL,
+            hold_mods: NONE,
+            tap_code: KeyCode::Q,
+            tap_mods: NONE,
+        },
+    );
+    let _ = rig.press(MO_NAV, 0);
+    assert!(rig.press(Q, 10).is_empty());
+    // The release of nav waits behind the undecided hold-tap.
+    let _ = rig.release(MO_NAV, 20);
+    assert_eq!(rig.engine.leave_host(), None);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+}
+
+#[test]
+fn combos_see_the_locked_layer() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], COMBO_ACTION);
+    rig.config.combos[0].layer_mask = 0b100;
+
+    rig.engine.lock_layer(2);
+    assert!(rig.press(Q, 0).is_empty());
+    let out = rig.press(W, 10);
+    assert_eq!(out.reports.as_slice(), [CAPS]);
 }
 
 // ---------------------------------------------------------------------

@@ -25,7 +25,11 @@
 //! without a bond is *open*: while it is the active one the keyboard
 //! advertises as discoverable, and the first host that pairs is persisted. A
 //! profile with a bond accepts that host only, so pairing a different host
-//! needs the profile to be cleared first.
+//! needs the profile to be cleared first, or, from the dongle's screen, a
+//! pairing window: for its duration the profile is open while its bonded host
+//! is turned away, and the bond is only replaced once a new host has paired.
+//! On a dongle with a screen, a profile without a bond is only open in its
+//! window too, and neither advertises nor lets a host in otherwise.
 //!
 //! Every profile uses the same device address, and the stack tells bonds
 //! apart by the host's identity address. One host can therefore be bonded to
@@ -74,7 +78,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use trouble_host::prelude::*;
-use wren_core::{AdvMode, HidReport, ReportKind, ReportsEnabled};
+use wren_core::{AdvMode, HidReport, OpenWindow, ProfileChoice, ReportKind, ReportsEnabled};
 use wren_protocol::framing::{self, BLE_MAX_CHUNK_SIZE, FrameReassembler};
 use wren_protocol::{
     DirectedOutcome, MAX_BT_PROFILES, MAX_RPC_PAYLOAD, ParamTuneState, PowerState, ReconnectPath,
@@ -98,6 +102,8 @@ use wren_core::hid::{
 /// Host profiles. Each has a bond slot of the same number, and may have a
 /// link of its own.
 const HOST_SLOTS: usize = MAX_BT_PROFILES;
+/// Every pairing waits for the person to open a window on the screen.
+const WINDOW_ONLY: bool = cfg!(feature = "screen");
 const _: () = assert!(HOST_SLOTS == 4 && HOST_SLOTS == crate::storage::HOST_SLOTS as usize);
 
 const CONFIG_SERVICE: [u8; 16] = uuid::CONFIG_SERVICE_UUID.to_le_bytes();
@@ -648,6 +654,11 @@ struct HostSlot<'a> {
     hid: Channel<NoopRawMutex, HidReport, { bus::HID_QUEUE }>,
     /// A pairing on another link replaced this slot's bond in the stack.
     mend: Wake,
+    /// The pairing window open on this profile, by its id: a new host may
+    /// pair in place of the bonded one.
+    window: Cell<Option<u16>>,
+    /// `window` changed, for the task that owns the bond.
+    window_wake: Wake,
     // One per waiter, so that a change wakes each of them. Every waiter
     // reads the state it waits for, so a wake-up without a change is fine.
     /// `active` changed, for whoever decides to drop the link.
@@ -676,6 +687,8 @@ impl HostSlot<'_> {
             cmd: Signal::new(),
             hid: Channel::new(),
             mend: Signal::new(),
+            window: Cell::new(None),
+            window_wake: Signal::new(),
             stop_wake: Signal::new(),
             reports_wake: Signal::new(),
             power_wake: Signal::new(),
@@ -729,6 +742,8 @@ struct Hosts<'a> {
     slots: [HostSlot<'a>; HOST_SLOTS],
     /// The active profile; its slot has `active` set.
     active: Cell<u8>,
+    /// The latest choice of profile acted on.
+    seen: Cell<ProfileChoice>,
     /// Transmit power of every host link.
     tx_dbm: Cell<i8>,
     /// Last valid battery level, if there was one.
@@ -755,7 +770,8 @@ impl<'a> Hosts<'a> {
     ///
     /// `place` is never dropped. Nothing in `Hosts` needs to be: a link left
     /// in a slot's `link` signal is closed by the controller with the stack.
-    fn init(place: &mut MaybeUninit<Self>, active: u8, tx_dbm: i8) -> &Self {
+    fn init(place: &mut MaybeUninit<Self>, choice: ProfileChoice, tx_dbm: i8) -> &Self {
+        let active = choice.slot();
         let p = place.as_mut_ptr();
         // SAFETY: `p` comes from a live `MaybeUninit<Self>`, and every field
         // is written exactly once before the reference is formed.
@@ -764,6 +780,7 @@ impl<'a> Hosts<'a> {
                 (&raw mut (*p).slots[i]).write(HostSlot::new());
             }
             (&raw mut (*p).active).write(Cell::new(active));
+            (&raw mut (*p).seen).write(Cell::new(choice));
             (&raw mut (*p).tx_dbm).write(Cell::new(tx_dbm));
             (&raw mut (*p).battery).write(Cell::new(None));
             (&raw mut (*p).peripheral_battery).write(Cell::new(None));
@@ -782,15 +799,21 @@ impl<'a> Hosts<'a> {
         &self.slots[usize::from(self.active.get())]
     }
 
-    /// Switches to profile `next`. Nothing is disconnected: the hosts only
-    /// trade places.
-    fn select(&self, next: u8) {
-        let current = self.active.get();
-        if usize::from(next) >= HOST_SLOTS || next == current {
+    /// Switches to the profile `choice` names. Nothing is disconnected: the
+    /// hosts only trade places.
+    fn select(&self, choice: ProfileChoice) {
+        // Every host switched away from, even one switched back to since,
+        // is told that every key was released.
+        let left = choice.left_since(&self.seen.replace(choice));
+        let next = choice.slot();
+        if left == 0 {
             return;
         }
-        // The outgoing host is told that every key was released.
-        self.slots[usize::from(current)].activate(false);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if left & 1 << i != 0 {
+                slot.activate(false);
+            }
+        }
         self.active.set(next);
         self.slots[usize::from(next)].activate(true);
         // Its host is likely in reach and about to be used.
@@ -820,6 +843,35 @@ impl<'a> Hosts<'a> {
         if let Some(slot) = self.slots.get(usize::from(slot)) {
             slot.command(cmd);
         }
+    }
+
+    /// Opens `window` on its slot and closes any other.
+    fn pair(&self, window: Option<OpenWindow>) {
+        for (index, host) in (0..).zip(&self.slots) {
+            let id = window.filter(|w| w.slot == index).map(|w| w.id);
+            if host.window.replace(id) == id {
+                continue;
+            }
+            host.window_wake.signal(());
+            host.stop_wake.signal(());
+            if id.is_some() && host.identity.get().is_some() {
+                // Makes room for the new host.
+                host.command(SlotCmd::Disconnect);
+            }
+        }
+        self.adv_wake.signal(());
+    }
+
+    /// Publishes what the guard of `index` allows.
+    fn sync(&self, index: u8, guard: &Guard) {
+        self.slots[usize::from(index)].sync(guard);
+        #[cfg(feature = "screen")]
+        bus::screen::BONDS.signal(
+            (0..)
+                .zip(&self.slots)
+                .filter(|(_, slot)| slot.identity.get().is_some())
+                .fold(0, |mask, (index, _)| mask | 1 << index),
+        );
     }
 
     fn set_tx_power(&self, dbm: i8) {
@@ -907,10 +959,10 @@ pub async fn run(stack: &BleStack<'static>, store: &SharedStore) {
     // subscriptions are at hand, before any host can connect. A bond only
     // leaves the stack again when its profile is cleared.
     let guards = [
-        Guard::load(stack, store, 0).await,
-        Guard::load(stack, store, 1).await,
-        Guard::load(stack, store, 2).await,
-        Guard::load(stack, store, 3).await,
+        Guard::load(stack, store, 0, WINDOW_ONLY).await,
+        Guard::load(stack, store, 1, WINDOW_ONLY).await,
+        Guard::load(stack, store, 2, WINDOW_ONLY).await,
+        Guard::load(stack, store, 3, WINDOW_ONLY).await,
     ];
     let masks = [
         stored_subscriptions(store, 0).await,
@@ -922,12 +974,9 @@ pub async fn run(stack: &BleStack<'static>, store: &SharedStore) {
     for (slot, private) in (0..).zip(&mut private) {
         *private = store.lock().await.load_host_private(slot).await;
     }
-    let active = profile
-        .try_get()
-        .filter(|slot| usize::from(*slot) < HOST_SLOTS)
-        .unwrap_or(0);
+    let choice = profile.try_get().unwrap_or(ProfileChoice::START);
     let mut place = MaybeUninit::uninit();
-    let hosts = Hosts::init(&mut place, active, tx_power.try_get().unwrap_or(0));
+    let hosts = Hosts::init(&mut place, choice, tx_power.try_get().unwrap_or(0));
     for (slot, private) in hosts.slots.iter().zip(private) {
         slot.private.set(private);
     }
@@ -978,7 +1027,7 @@ async fn stored_subscriptions(store: &SharedStore, slot: u8) -> u8 {
 
 /// Bus inputs that concern more than one link. Each receiver is taken once.
 struct Inputs {
-    profile: StateRx<u8>,
+    profile: StateRx<ProfileChoice>,
     tx_power: StateRx<i8>,
     battery: StateRx<u8>,
     peripheral_battery: StateRx<u8>,
@@ -1000,16 +1049,19 @@ async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
         // meant for the new profile.
         let input = select4(
             inputs.profile.changed(),
-            bus::HOST_CMD.receive(),
+            select(bus::HOST_CMD.receive(), pairing()),
             bus::BLE_HID.receive(),
             levels,
         );
         match input.await {
             Either4::First(next) => hosts.select(next),
-            Either4::Second(HostCmd::Clear(slot)) => hosts.command(slot, SlotCmd::Clear),
-            Either4::Second(HostCmd::Disconnect(slot)) => {
+            Either4::Second(Either::First(HostCmd::Clear(slot))) => {
+                hosts.command(slot, SlotCmd::Clear);
+            }
+            Either4::Second(Either::First(HostCmd::Disconnect(slot))) => {
                 hosts.command(slot, SlotCmd::Disconnect);
             }
+            Either4::Second(Either::Second(slot)) => hosts.pair(slot),
             Either4::Third(report) => hosts.route(report),
             Either4::Fourth(Either4::First(dbm)) => hosts.set_tx_power(dbm),
             Either4::Fourth(Either4::Second(level)) => hosts.set_battery(ctx.server, level),
@@ -1019,6 +1071,15 @@ async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
             Either4::Fourth(Either4::Fourth(state)) => hosts.set_power_state(state),
         }
     }
+}
+
+/// The pairing window the coordinator opened, whenever that changes. Only
+/// a dongle with a screen has windows.
+async fn pairing() -> Option<OpenWindow> {
+    #[cfg(feature = "screen")]
+    return bus::screen::PAIRING.wait().await;
+    #[cfg(not(feature = "screen"))]
+    pending().await
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,6 +1113,11 @@ fn plan(hosts: &Hosts<'_>, mode: AdvMode) -> Option<Plan> {
     }
     let open = slot.open.get();
     let bonded = slot.identity.get().filter(|_| !open);
+    if !open && bonded.is_none() {
+        // An empty profile that waits for its pairing window: no host
+        // could connect.
+        return None;
+    }
     let mode = match mode {
         AdvMode::Burst if bonded.is_none() => AdvMode::Fast,
         mode => mode,
@@ -1385,19 +1451,35 @@ fn restore_subscriptions(server: &HostServer<'_>, gatt: &Gatt<'_, '_>, mask: u8)
         .set_client_att_table(gatt.raw(), &table.view());
 }
 
+/// A [`Guard::check`] in progress. It can be saving a new bond, and a
+/// bond in the stack that no profile owns would turn its host away until
+/// a reboot, so nothing may drop the link meanwhile.
+#[derive(Default)]
+struct Checking {
+    busy: Cell<bool>,
+    done: Wake,
+}
+
 /// [`Guard::check`], unless the peer is `taken`: known by now to be the host
-/// of another profile, which this link must not be trusted as.
+/// of another profile, which this link must not be trusted as. `window` is
+/// the profile's pairing window, read right before a new bond is saved.
 async fn check(
     guard: &mut Guard,
     stack: &BleStack<'_>,
     store: &SharedStore,
     conn: &Conn<'_>,
     taken: &impl Fn() -> bool,
+    checking: &Checking,
+    window: &Cell<Option<u16>>,
 ) -> Trust {
     if taken() {
         return Trust::Failed;
     }
-    guard.check(stack, store, conn).await
+    checking.busy.set(true);
+    let trust = guard.check(stack, store, conn, || window.get()).await;
+    checking.busy.set(false);
+    checking.done.signal(());
+    trust
 }
 
 /// Like [`check`], but gives a pairing that is still distributing keys a
@@ -1408,15 +1490,17 @@ async fn settle(
     store: &SharedStore,
     conn: &Conn<'_>,
     taken: &impl Fn() -> bool,
+    checking: &Checking,
+    window: &Cell<Option<u16>>,
 ) -> Trust {
     for _ in 0..SETTLE_STEPS {
-        let trust = check(guard, stack, store, conn, taken).await;
+        let trust = check(guard, stack, store, conn, taken, checking, window).await;
         if trust != Trust::Pending || !conn.is_connected() {
             return trust;
         }
         Timer::after(SETTLE_STEP).await;
     }
-    check(guard, stack, store, conn, taken).await
+    check(guard, stack, store, conn, taken, checking, window).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1442,16 +1526,28 @@ async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut s
     } = *ctx;
     let slot = &hosts.slots[usize::from(index)];
     loop {
-        slot.sync(&guard);
+        guard.set_window(slot.window.get());
+        hosts.sync(index, &guard);
         slot.busy.set(false);
         hosts.adv_wake.signal(());
         let conn = loop {
-            match select3(slot.mend.wait(), slot.link.wait(), slot.cmd.wait()).await {
-                Either3::First(()) => guard.reassert(stack),
-                Either3::Second(conn) => break Some(conn),
-                Either3::Third(SlotCmd::Clear) => break None,
+            let woken = select4(
+                slot.mend.wait(),
+                slot.link.wait(),
+                slot.cmd.wait(),
+                slot.window_wake.wait(),
+            );
+            match woken.await {
+                Either4::First(()) => guard.reassert(stack),
+                Either4::Second(conn) => break Some(conn),
+                Either4::Third(SlotCmd::Clear) => break None,
                 // There is no link to drop.
-                Either3::Third(SlotCmd::Disconnect) => {}
+                Either4::Third(SlotCmd::Disconnect) => {}
+                Either4::Fourth(()) => {
+                    guard.set_window(slot.window.get());
+                    hosts.sync(index, &guard);
+                    hosts.adv_wake.signal(());
+                }
             }
         };
         let Some(conn) = conn else {
@@ -1463,7 +1559,7 @@ async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut s
             continue;
         };
         let end = serve(ctx, index, &mut guard, &mut subscribed, conn).await;
-        slot.sync(&guard);
+        hosts.sync(index, &guard);
         if let End::Dropped { usable: false } = end {
             // A peer that keeps failing must not keep the radio busy. The
             // slot stays taken meanwhile, unless it is needed.
@@ -1538,6 +1634,8 @@ async fn serve<'a>(
     }
     // Only the active profile takes in a new host.
     let pairing = guard.open();
+    // A pairing from a window that has closed since is not wanted.
+    let admission = guard.admission();
     let handle = conn.handle().raw();
     let Ok(gatt) = conn.with_attribute_server(&server.server) else {
         return End::Dropped { usable: false };
@@ -1586,6 +1684,7 @@ async fn serve<'a>(
     // Pairing can reveal the peer to be a host that another profile is
     // bonded to. That bond stands; this pairing does not.
     let taken = || pairing && !up.get() && claimed(hosts, index, &gatt.raw().peer_identity());
+    let checking = Checking::default();
 
     let events = async {
         let started = Instant::now();
@@ -1609,7 +1708,16 @@ async fn serve<'a>(
                     None
                 }
             };
-            let mut trust = check(guard, stack, store, gatt.raw(), &taken).await;
+            let mut trust = check(
+                guard,
+                stack,
+                store,
+                gatt.raw(),
+                &taken,
+                &checking,
+                &slot.window,
+            )
+            .await;
             let gated = match &event {
                 Some(GattConnectionEvent::Gatt {
                     event: GattEvent::Read(read),
@@ -1622,7 +1730,16 @@ async fn serve<'a>(
             if gated && trust == Trust::Pending {
                 // The stack only passes these on once the link is
                 // encrypted, so pairing is about to complete.
-                trust = settle(guard, stack, store, gatt.raw(), &taken).await;
+                trust = settle(
+                    guard,
+                    stack,
+                    store,
+                    gatt.raw(),
+                    &taken,
+                    &checking,
+                    &slot.window,
+                )
+                .await;
             }
             if trust == Trust::Failed {
                 break;
@@ -1635,13 +1752,17 @@ async fn serve<'a>(
             }
             let trusted = trust == Trust::Trusted;
             if trusted && !up.get() {
-                if guard.fresh() {
-                    // A host that just paired starts without any.
+                let fresh = guard.fresh();
+                if fresh {
+                    // A host that just paired starts without any, and its
+                    // pairing window is done.
                     *subscribed = 0;
+                    slot.private.set(None);
+                    slot.window.set(None);
                 }
                 restore_subscriptions(server, &gatt, *subscribed);
                 // A profile that just got its host is no longer open.
-                slot.sync(guard);
+                hosts.sync(index, guard);
                 hosts.adv_wake.signal(());
                 // The coordinator sends its current report once it sees
                 // the link; anything older is stale.
@@ -1649,6 +1770,9 @@ async fn serve<'a>(
                 slot.release_pending.set(false);
                 up.set(true);
                 diag::host_trusted();
+                if fresh {
+                    bus::EVENTS.send(Event::Paired(index)).await;
+                }
                 bus::EVENTS.send(Event::Host(index, true)).await;
                 went_up.signal(());
                 remember_privacy(ctx, index, gatt.raw().peer_address()).await;
@@ -2058,14 +2182,27 @@ async fn serve<'a>(
         }
     };
 
-    // `Some` is a command, `None` a pairing whose profile was deselected.
+    // A command taken from `slot.cmd`, kept here so that it is carried out
+    // however the link ends.
+    let cmd = Cell::new(None);
+    // Ends the link for a command, or for a pairing whose profile was
+    // deselected or whose window closed. Either waits for a check in
+    // progress.
     let stop = async {
         loop {
-            if pairing && !up.get() && !slot.active.get() {
-                break None;
+            if !checking.busy.get()
+                && (cmd.get().is_some()
+                    || pairing
+                        && !up.get()
+                        && (!slot.active.get() || !admission.wanted(slot.window.get())))
+            {
+                break;
             }
-            if let Either::First(cmd) = select(slot.cmd.wait(), slot.stop_wake.wait()).await {
-                break Some(cmd);
+            let woken = select3(slot.cmd.wait(), slot.stop_wake.wait(), checking.done.wait());
+            if let Either3::First(next) = woken.await
+                && cmd.get() != Some(SlotCmd::Clear)
+            {
+                cmd.set(Some(next));
             }
         }
     };
@@ -2098,20 +2235,26 @@ async fn serve<'a>(
     let usable = up.replace(false);
     slot.hid.clear();
     close(gatt.raw()).await;
+    if pairing && !usable {
+        // The link ended before a bond it made was saved.
+        guard.discard(stack, gatt.raw());
+    }
     diag::host_down(index);
     if usable {
         bus::EVENTS.send(Event::Host(index, false)).await;
     }
+    if cmd.get() == Some(SlotCmd::Clear) {
+        // While the link still holds its subscriptions, so that the stack
+        // forgets them along with the bond.
+        guard.revoke(stack, store).await;
+        *subscribed = 0;
+    }
+    // A pairing that ended because its window closed is no fault of the
+    // peer: the bonded host may come back at once.
+    let abandoned = pairing && !usable && !admission.wanted(slot.window.get());
     match ended {
-        Either4::Fourth(cmd) => {
-            if cmd == Some(SlotCmd::Clear) {
-                // While the link still holds its subscriptions, so that the
-                // stack forgets them along with the bond.
-                guard.revoke(stack, store).await;
-                *subscribed = 0;
-            }
-            End::Stopped
-        }
+        Either4::Fourth(()) => End::Stopped,
+        _ if cmd.get().is_some() || abandoned => End::Stopped,
         _ => End::Dropped { usable },
     }
 }

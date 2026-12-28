@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_sync::{
     blocking_mutex::raw::ThreadModeRawMutex as M, channel::Channel, signal::Signal, watch::Watch,
 };
-use wren_core::{AdvMode, DebounceEvent, HidReport, ScanMode};
+use wren_core::{AdvMode, DebounceEvent, HidReport, ProfileChoice, ScanMode};
 use wren_protocol::PowerState;
 use wren_protocol::{
     MAX_RPC_PAYLOAD, RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
@@ -24,7 +24,7 @@ pub static BATTERY: State<u8> = State::new_with(255);
 /// A BLE host is told 0 once that half disconnects, as ZMK does.
 pub static PERIPHERAL_BATTERY: State<u8> = State::new_with(255);
 /// Selected HID destination; changing it does not disconnect the other hosts.
-pub static PROFILE: State<u8> = State::new_with(0);
+pub static PROFILE: State<ProfileChoice> = State::new_with(ProfileChoice::START);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HostCmd {
     /// Disconnect the host in this slot and revoke its bond and saved CCCDs.
@@ -95,6 +95,9 @@ pub enum Event {
     Local(DebounceEvent),
     /// Host profile slot and whether that link is connected and trusted.
     Host(u8, bool),
+    /// Host profile slot that has just paired a computer, sent before its
+    /// `Host(slot, true)`.
+    Paired(u8),
     Split(u8, bool),
     Remote(u8, SplitPeripheralEvent),
     Command(SplitCentralCommand),
@@ -144,4 +147,36 @@ pub fn reply(transport: Transport, token: u32, response: &RpcResponse, bootloade
             bootloader,
         },
     ));
+}
+
+/// Between the coordinator, which knows what the keyboard is doing, and the
+/// screen task, which shows it. Neither ever waits for the other: only the
+/// newest state counts, and a full command queue drops the touch.
+#[cfg(feature = "screen")]
+pub mod screen {
+    use super::{M, Queue, Signal};
+
+    /// What to show. The coordinator signals it whenever it changes.
+    pub static MODEL: Signal<M, wren_ui::Model> = Signal::new();
+    /// Which design to show and how bright, at boot and when changed.
+    pub static LOOK: Signal<M, Look> = Signal::new();
+    /// What the person asked for by touch, for the coordinator to do.
+    pub static COMMANDS: Queue<wren_ui::Command, 8> = Queue::new();
+    /// Host slots with a bond, bit `n` for slot `n`, whenever that changes.
+    pub static BONDS: Signal<M, u8> = Signal::new();
+    /// The pairing window open, in which a new host may pair in place of
+    /// the bonded one, or `None`. Only the latest value counts, so it is
+    /// never lost to a full queue; each opening has its own id, so a window
+    /// closed and opened again is never mistaken for the same one.
+    pub static PAIRING: Signal<M, Option<wren_core::OpenWindow>> = Signal::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Look {
+        /// Index into `wren_ui::SCREENS`.
+        pub screen: u8,
+        /// Backlight in percent.
+        pub brightness: u8,
+        /// Idle minutes until the backlight turns off; 0 keeps it on.
+        pub off_after_min: u8,
+    }
 }
