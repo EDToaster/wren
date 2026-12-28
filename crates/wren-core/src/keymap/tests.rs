@@ -991,6 +991,41 @@ fn lock_layer_keeps_held_layers_and_keys() {
 }
 
 #[test]
+fn a_toggle_key_switches_a_locked_layer_off() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, Q, Action::ToggleLayer(2));
+    rig.set_key(2, Q, Action::ToggleLayer(2));
+    rig.engine.lock_layer(2);
+    let _ = rig.tap(Q, 0);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+    assert_eq!(rig.engine.locked_layer(), 0);
+}
+
+#[test]
+fn a_layer_toggled_by_key_shows_as_locked() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, Q, Action::ToggleLayer(2));
+    let _ = rig.tap(Q, 0);
+    assert_eq!(rig.engine.locked_layer(), 2);
+}
+
+#[test]
+fn releasing_all_but_layer_keys_keeps_the_layer_and_empties_the_report() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(MO_NAV, 0);
+    let _ = rig.press(W, 10);
+    assert_eq!(rig.engine.layer_keys(), mask(&[MO_NAV]));
+
+    let others = rig.engine.pressed_keys() & !rig.engine.layer_keys();
+    assert_eq!(others, mask(&[W]));
+    let out = rig.release(W, 20);
+    assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+    assert_eq!(rig.engine.active_layer_mask(), 0b011, "nav is still held");
+    // The physical release that follows later changes nothing.
+    assert!(rig.release(W, 30).reports.is_empty());
+}
+
+#[test]
 fn combos_see_the_locked_layer() {
     let mut rig = Rig::corne();
     rig.set_combo(0, &[Q, W], COMBO_ACTION);

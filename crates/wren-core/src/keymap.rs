@@ -294,10 +294,9 @@ pub struct KeymapEngine {
     /// Bit `i` set: physical key `i` is down.
     down: u64,
     held: [Held; SLOT_COUNT],
-    /// Layers switched on by [`Action::ToggleLayer`].
+    /// Layers switched on by [`Action::ToggleLayer`] or
+    /// [`KeymapEngine::lock_layer`].
     toggled_layers: u8,
-    /// Layer set by [`KeymapEngine::lock_layer`]; 0 for none.
-    locked_layer: u8,
     /// Active layers: bit 0, the locked layer, toggled layers and held
     /// momentary layers.
     layer_mask: u8,
@@ -329,7 +328,6 @@ impl KeymapEngine {
             down: 0,
             held: [Held::Nothing; SLOT_COUNT],
             toggled_layers: 0,
-            locked_layer: 0,
             layer_mask: 1,
             press_order: 0,
             undecided: None,
@@ -404,24 +402,39 @@ impl KeymapEngine {
         self.layer_mask
     }
 
-    /// Keeps `layer` active until another call; 0 unlocks and returns to the
-    /// base layer. Indices of [`MAX_LAYERS`] and above are ignored.
-    ///
-    /// It replaces any toggled layers, so the result is the same however the
-    /// layers were switched before. Held momentary layers stay active on top
-    /// as usual, and keys already down keep their action: a release undoes
-    /// what its press did.
+    /// Leaves `layer` as the only toggled layer, or none for 0, so the
+    /// result is the same however the layers were switched before. A key
+    /// that toggles it switches it off again. Held momentary layers stay
+    /// active on top as usual, and keys already down keep their action: a
+    /// release undoes what its press did. Indices of [`MAX_LAYERS`] and above
+    /// are ignored.
     pub fn lock_layer(&mut self, layer: u8) {
         if usize::from(layer) < MAX_LAYERS {
-            self.locked_layer = layer;
-            self.toggled_layers = 0;
+            self.toggled_layers = (1u8 << layer) & !1;
             self.update_layers();
         }
     }
 
-    /// The layer set by [`KeymapEngine::lock_layer`], or 0 for none.
+    /// The highest toggled layer, whether by key or by
+    /// [`KeymapEngine::lock_layer`], or 0 for none.
     pub const fn locked_layer(&self) -> u8 {
-        self.locked_layer
+        (u8::BITS - 1 - (self.toggled_layers | 1).leading_zeros()) as u8
+    }
+
+    /// Physical keys down that hold a layer active.
+    ///
+    /// Before switching computers, release every other key in
+    /// [`KeymapEngine::pressed_keys`], so nothing stays held on the computer
+    /// left behind or reaches the next one, while the layer that led to the
+    /// switch stays.
+    pub fn layer_keys(&self) -> u64 {
+        self.held
+            .iter()
+            .take(MAX_KEYS)
+            .enumerate()
+            .filter(|(_, held)| matches!(held, Held::Layer(_)))
+            .fold(0, |mask, (position, _)| mask | 1 << position)
+            & self.down
     }
 
     /// Index of the highest active layer.
@@ -892,7 +905,7 @@ impl KeymapEngine {
 
     /// Layers active whatever keys are held.
     const fn base_mask(&self) -> u8 {
-        1 | 1 << self.locked_layer | self.toggled_layers
+        1 | self.toggled_layers
     }
 
     fn update_layers(&mut self) {
