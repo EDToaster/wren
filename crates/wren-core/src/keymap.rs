@@ -316,6 +316,10 @@ pub struct KeymapEngine {
     /// Bit `i` set: physical key `i` was let go by
     /// [`KeymapEngine::leave_host`] and is ignored until it is seen released.
     left_behind: u64,
+    /// Bit `i` set: physical key `i` was let go by
+    /// [`KeymapEngine::drop_key`] and not seen since, so it may still be
+    /// held.
+    lost: u64,
 }
 
 impl Default for KeymapEngine {
@@ -341,6 +345,7 @@ impl KeymapEngine {
             combos: ComboState::new(),
             report: HidReport::EMPTY,
             left_behind: 0,
+            lost: 0,
         }
     }
 
@@ -364,6 +369,9 @@ impl KeymapEngine {
         self.run_timers(now_ms, config, &mut out);
 
         let known = key_index < config.key_count && usize::from(key_index) < MAX_KEYS;
+        if known {
+            self.lost &= !(1 << key_index);
+        }
         if known && self.left_behind >> key_index & 1 == 1 {
             if !pressed {
                 self.left_behind &= !(1 << key_index);
@@ -434,8 +442,9 @@ impl KeymapEngine {
     ///
     /// Keys holding a layer, alone or as a combo, stay down: the layer that
     /// led to the switch must not drop under the finger. Every other key
-    /// down is let go and stays up, its presses ignored, until it is seen
-    /// released, so nothing held reaches the next computer, not even when a
+    /// down is let go, and with them the keys whose link dropped
+    /// ([`KeymapEngine::drop_key`]). They stay up, their presses ignored,
+    /// until they are seen released, so nothing held reaches the next computer, not even when a
     /// split half that reconnects repeats its held keys as presses. What is
     /// still undecided, a hold-tap and the keys behind it or a combo not yet
     /// complete, is dropped without typing anything.
@@ -460,7 +469,8 @@ impl KeymapEngine {
                 kept |= 1 << position;
             }
         }
-        self.left_behind |= self.down & !kept;
+        self.left_behind |= self.down & !kept | self.lost;
+        self.lost = 0;
         self.down &= kept;
         self.update_layers();
         let mut out = EngineOutputs::new();
@@ -474,6 +484,29 @@ impl KeymapEngine {
     /// with the link.
     pub fn keys_up(&mut self, keys: u64) {
         self.left_behind &= !keys;
+        self.lost &= !keys;
+    }
+
+    /// Releases physical key `key_index`, if it is down, because the link
+    /// that carried it dropped while it may still be held.
+    ///
+    /// The release is an ordinary one, but the key is remembered: if it is
+    /// still held when the link returns, its repeated press takes it again,
+    /// unless [`KeymapEngine::leave_host`] ran in between. Then it stays
+    /// let go like the keys held at the switch, so that nothing held for one
+    /// computer reaches the next.
+    pub fn drop_key(
+        &mut self,
+        key_index: u8,
+        now_ms: u64,
+        config: &DynamicConfig,
+    ) -> EngineOutputs {
+        let down = usize::from(key_index) < MAX_KEYS && self.is_down(key_index);
+        let out = self.handle_key_event(key_index, false, now_ms, config);
+        if down {
+            self.lost |= 1 << key_index;
+        }
+        out
     }
 
     /// Index of the highest active layer.

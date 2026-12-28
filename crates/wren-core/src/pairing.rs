@@ -6,28 +6,57 @@
 //! it. Starting and stopping are separate requests, so one that arrives late,
 //! after the window closed some other way, cannot reopen it. [`bond_verdict`] keeps any bond
 //! already in that place until a new one replaces it, so closing never loses
-//! one.
+//! one, and an [`Admission`] refuses to save a bond from a window that has
+//! closed.
 
 /// How long a place waits for a new computer.
 pub const PAIRING_WINDOW_MS: u64 = 60_000;
 
+/// One opening of a pairing window. A window closed and opened again on the
+/// same place is a different one, so a pairing let in under the first
+/// cannot complete in the second.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpenWindow {
+    /// The Bluetooth place.
+    pub slot: u8,
+    /// Which opening this is.
+    pub id: u16,
+}
+
 /// The open pairing window, if any.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PairingWindow {
-    /// The Bluetooth place and the time the window closes.
-    open: Option<(u8, u64)>,
+    /// The window and the time it closes.
+    open: Option<(OpenWindow, u64)>,
+    /// The id of the last window opened.
+    last: u16,
 }
 
 impl PairingWindow {
-    /// The Bluetooth place waiting for a new computer.
-    pub fn slot(&self) -> Option<u8> {
-        self.open.map(|(slot, _)| slot)
+    /// The window open now.
+    pub fn current(&self) -> Option<OpenWindow> {
+        self.open.map(|(window, _)| window)
     }
 
-    /// Opens the window on `slot`, closing any other. If it was already
-    /// open there, its time starts again.
+    /// The Bluetooth place waiting for a new computer.
+    pub fn slot(&self) -> Option<u8> {
+        self.current().map(|w| w.slot)
+    }
+
+    /// Opens a window on `slot`, closing any other. If one is already open
+    /// there, its time starts again and it stays the same window.
     pub fn start(&mut self, slot: u8, now_ms: u64) {
-        self.open = Some((slot, now_ms.saturating_add(PAIRING_WINDOW_MS)));
+        let window = match self.current() {
+            Some(open) if open.slot == slot => open,
+            _ => {
+                self.last = self.last.wrapping_add(1);
+                OpenWindow {
+                    slot,
+                    id: self.last,
+                }
+            }
+        };
+        self.open = Some((window, now_ms.saturating_add(PAIRING_WINDOW_MS)));
     }
 
     /// Closes the window, if one is open.
@@ -61,6 +90,45 @@ impl PairingWindow {
         if self.open.is_some_and(|(_, until)| now_ms >= until) {
             self.open = None;
         }
+    }
+}
+
+/// A pairing on one link of a bond slot, from the window it was let in
+/// under to its bond being saved.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Admission {
+    /// The slot pairs only in a window; see [`slot_open`].
+    windowed: bool,
+    /// The [`OpenWindow::id`] open on the slot when the link began.
+    window: Option<u16>,
+    /// The bond is being saved.
+    saving: bool,
+}
+
+impl Admission {
+    /// A link that began while window `window` was open on its slot, which
+    /// pairs only in a window if `windowed`.
+    pub fn new(windowed: bool, window: Option<u16>) -> Self {
+        Self {
+            windowed,
+            window,
+            saving: false,
+        }
+    }
+
+    /// Whether the pairing may go on, `now` being the window open on the
+    /// slot now: the window it came in under is still open, or saving its
+    /// bond has started. A pairing from a window that closed, even one
+    /// opened again since, is not what the person asked for any more.
+    pub fn wanted(&self, now: Option<u16>) -> bool {
+        self.saving || !self.windowed || self.window.is_some() && self.window == now
+    }
+
+    /// Asks, right before the bond is saved, whether to save it. Once this
+    /// has said yes, the pairing counts whatever the window does next.
+    pub fn start_save(&mut self, now: Option<u16>) -> bool {
+        self.saving = self.wanted(now);
+        self.saving
     }
 }
 
@@ -214,8 +282,9 @@ mod tests {
     #[test]
     fn a_second_start_on_the_same_place_restarts_the_time() {
         let mut w = opened(2);
+        let first = w.current();
         w.start(2, 2_000);
-        assert_eq!(w.slot(), Some(2));
+        assert_eq!(w.current(), first, "the same window, still open");
         assert_eq!(w.next_deadline_ms(), Some(2_000 + PAIRING_WINDOW_MS));
         w.stop();
         assert_eq!(w.slot(), None);
@@ -280,5 +349,89 @@ mod tests {
         assert_eq!(w.slot(), Some(1));
         w.connected(1);
         assert_eq!(w.slot(), None);
+    }
+
+    /// The id of the window open now.
+    fn id(w: &PairingWindow) -> Option<u16> {
+        w.current().map(|open| open.id)
+    }
+
+    /// A computer let in by `w`, on a place that has a bond or a screen.
+    fn admitted(w: &PairingWindow) -> Admission {
+        Admission::new(true, id(w))
+    }
+
+    #[test]
+    fn a_window_stopped_and_started_again_is_a_new_one() {
+        // Both before the radio sees either change: all it can compare is
+        // the window, and a pairing from the first must not save.
+        let mut w = opened(2);
+        let mut pairing = admitted(&w);
+        w.stop();
+        w.start(2, 2_000);
+        assert_eq!(w.slot(), Some(2));
+        assert!(!pairing.wanted(id(&w)));
+        assert!(!pairing.start_save(id(&w)));
+        // A computer let in by the new window may.
+        assert!(admitted(&w).start_save(id(&w)));
+    }
+
+    #[test]
+    fn a_window_that_closes_before_the_save_refuses_it() {
+        let mut w = opened(0);
+        let mut pairing = admitted(&w);
+        w.stop();
+        assert!(!pairing.start_save(id(&w)));
+    }
+
+    #[test]
+    fn a_window_that_closes_once_the_save_started_lets_it_finish() {
+        let mut w = opened(0);
+        let mut pairing = admitted(&w);
+        assert!(pairing.start_save(id(&w)));
+        w.stop();
+        assert!(pairing.wanted(id(&w)), "the new computer is kept");
+    }
+
+    #[test]
+    fn a_window_that_times_out_before_the_save_refuses_it() {
+        let mut w = opened(0);
+        let mut pairing = admitted(&w);
+        w.tick(1_000 + PAIRING_WINDOW_MS);
+        assert!(!pairing.start_save(id(&w)));
+    }
+
+    #[test]
+    fn a_window_that_times_out_once_the_save_started_lets_it_finish() {
+        let mut w = opened(0);
+        let mut pairing = admitted(&w);
+        assert!(pairing.start_save(id(&w)));
+        w.tick(1_000 + PAIRING_WINDOW_MS);
+        assert!(pairing.wanted(id(&w)));
+    }
+
+    #[test]
+    fn an_empty_place_without_a_screen_pairs_without_a_window() {
+        let mut pairing = Admission::new(false, None);
+        assert!(pairing.start_save(None));
+    }
+
+    #[test]
+    fn the_old_computer_comes_back_as_soon_as_the_window_closes() {
+        // Place 1 holds the old computer's bond; a screen dongle.
+        let stored = Some(true);
+        let open = |w: &PairingWindow| slot_open(true, w.slot() == Some(1), true);
+        for close in [PairingWindow::stop as fn(&mut PairingWindow), |w| {
+            w.tick(1_000 + PAIRING_WINDOW_MS)
+        }] {
+            let mut w = opened(1);
+            assert!(!bond_admits(stored, open(&w)), "turned away while pairing");
+            close(&mut w);
+            assert!(bond_admits(stored, open(&w)));
+            assert_eq!(
+                bond_verdict(stored, true, open(&w), true),
+                BondVerdict::Trusted
+            );
+        }
     }
 }

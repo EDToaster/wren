@@ -136,6 +136,14 @@ pub fn reconcile_key_batch(
     out
 }
 
+/// The edges [`reconcile_key_batch`] returned, cut into batches of up to
+/// eight to hand on. There is always at least one: its `pressed_mask` tells
+/// which keys are up even when no key changed, as when a half comes back
+/// holding nothing.
+pub fn key_batches(edges: &[SplitKeyEdge]) -> impl Iterator<Item = &[SplitKeyEdge]> {
+    edges.chunks(8).chain(edges.is_empty().then_some(edges))
+}
+
 /// Every position of a four-row, six-column half.
 const HALF_MASK: u32 = 0x00FF_FFFF;
 
@@ -317,6 +325,22 @@ mod tests {
         assert_eq!(held, 0);
         // Seen in sequence after the real release, it changes nothing.
         assert!(reconcile_key_batch(&mut held, false, 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_half_back_with_nothing_held_still_makes_a_batch() {
+        let mut held = 0;
+        let out = reconcile_key_batch(&mut held, false, 0, &[]);
+        assert!(out.is_empty());
+        assert_eq!(key_batches(&out).collect::<std::vec::Vec<_>>(), [&[][..]]);
+    }
+
+    #[test]
+    fn edges_are_cut_into_batches_of_eight() {
+        let mut held = 0;
+        let out = reconcile_key_batch(&mut held, false, 0x3FF, &[]);
+        let sizes: std::vec::Vec<_> = key_batches(&out).map(<[_]>::len).collect();
+        assert_eq!(sizes, [8, 2]);
     }
 
     #[test]
