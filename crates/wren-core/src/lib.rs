@@ -49,6 +49,7 @@ pub mod corne;
 pub mod debounce;
 pub mod hid;
 pub mod keymap;
+pub mod pairing;
 pub mod power;
 pub mod reconnect;
 pub mod rpc_handler;
@@ -60,6 +61,7 @@ pub use config::{ConfigError, DynamicConfig, Layers};
 pub use corne::{CorneMatrixMap, SplitHalf};
 pub use debounce::{DebounceEvent, DebounceEvents, Debouncer};
 pub use keymap::{EngineOutputs, HidReport, KeymapEngine, ReportKind, ReportsEnabled, SystemEvent};
+pub use pairing::{PAIRING_WINDOW_MS, PairingWindow};
 pub use power::{
     ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerResidency, PowerRole,
     ScanMode, resolve_output_target, sleep_ack_grace_ms,
