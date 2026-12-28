@@ -465,6 +465,10 @@ impl Guard {
             {
                 let _ = stack.remove_bond_information(old.identity);
             }
+            // Only now, so that a failure above leaves the old host its
+            // subscriptions. A power cut first leaves them to the new one,
+            // until it writes its own.
+            store.lock().await.forget_host(self.slot).await;
             self.stored = Some(marked);
             self.fresh = true;
             self.window = false;
