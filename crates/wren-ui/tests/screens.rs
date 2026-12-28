@@ -136,6 +136,24 @@ fn a_dark_screen_does_nothing_and_a_touch_only_wakes_it() {
 }
 
 #[test]
+fn cancelling_a_contact_does_not_commit_it_or_leave_a_hold_pending() {
+    screens(|_, i| {
+        let mut rig = Rig::new(i, &typical());
+        let hosts = target(&rig, |t| *t == Target::Hosts);
+        rig.press(hosts.x + hosts.w / 2, hosts.y + hosts.h / 2);
+        rig.ui.cancel_touch();
+        rig.run(1_000);
+        rig.lift();
+        assert_eq!(rig.ui.view(), View::Home);
+        assert_eq!(rig.ui.next_command(), None);
+        rig.drag(-90, 0);
+        rig.ui.cancel_touch();
+        rig.lift();
+        assert_eq!(rig.ui.next_command(), None);
+    });
+}
+
+#[test]
 fn swiping_sideways_changes_the_computer() {
     screens(|_, i| {
         let mut rig = Rig::new(i, &typical());

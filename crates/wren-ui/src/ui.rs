@@ -328,6 +328,12 @@ impl Ui {
         self.press_slot = slot;
     }
 
+    /// Forget a contact after an input error. Unlike a lift this cannot
+    /// commit a tap or swipe, and a missing report cannot become a hold.
+    pub fn cancel_touch(&mut self) {
+        self.finger = None;
+    }
+
     /// Takes in the finger's position, or `None` once it is lifted. Call it
     /// for every report of the touch chip.
     pub fn touch(&mut self, at: Option<(i16, i16)>, now: u64) {
