@@ -301,6 +301,20 @@ fn an_unknown_design_falls_back() {
 }
 
 #[test]
+fn the_layer_in_use_shows_even_above_the_layers_with_keys() {
+    screens(|name, i| {
+        let mut m = typical();
+        m.layer = 6;
+        m.layer_names[6] = "Fn".try_into().unwrap_or_default();
+        let rig = Rig::new(i, &m);
+        assert!(
+            rig.ui.scene().texts().any(|(_, t)| t == "Fn"),
+            "{name}: shows another layer"
+        );
+    });
+}
+
+#[test]
 fn choosing_the_same_design_keeps_the_switcher_page() {
     screens(|name, i| {
         let mut rig = Rig::new(i, &typical());

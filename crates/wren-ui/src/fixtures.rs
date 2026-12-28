@@ -143,6 +143,9 @@ pub static STATES: &[(&str, Setup)] = &[
         with(s, |m| (m.layer, m.layer_count) = (7, 8))
     }),
     ("one-layer", |s| with(s, |m| m.layer_count = 1)),
+    ("layer-without-keys", |s| {
+        with(s, |m| (m.layer, m.layer_count) = (6, 4))
+    }),
     ("bluetooth", |s| with(s, |m| m.host = 1)),
     ("connecting", |s| {
         with(s, |m| {
