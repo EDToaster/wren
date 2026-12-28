@@ -889,3 +889,89 @@ fn a_swipe_that_wakes_the_screen_never_switches() {
         assert_eq!(commands(&mut rig), [Command::Wake], "{name}: after a key");
     });
 }
+
+/// How long the panel takes to wake and paint before its light comes on.
+const LIGHT_MS: u64 = 200;
+
+/// Wakes a dark screen with a key as the firmware does: the frame is drawn
+/// at once and the light comes on `LIGHT_MS` later. Touch reports that
+/// queue meanwhile keep their own, earlier times. Returns when it lit.
+fn wake_with_a_key(name: &str, rig: &mut Rig, m: &mut Model) -> u64 {
+    go_dark(name, rig);
+    type_a_key(m);
+    rig.ui.set_model(m, rig.now);
+    rig.ui.refresh(rig.now);
+    assert_ne!(
+        rig.ui.backlight(rig.now),
+        0,
+        "{name}: a key did not wake it"
+    );
+    rig.ui.light_on(rig.now + LIGHT_MS);
+    rig.now + LIGHT_MS
+}
+
+#[test]
+fn a_touch_that_lands_before_the_light_comes_on_only_wakes() {
+    screens(|name, i| {
+        for gesture in ["swipe", "tap", "hold the layer", "hold the computer"] {
+            let mut m = typical();
+            let mut rig = Rig::new(i, &m);
+            let on = wake_with_a_key(name, &mut rig, &mut m);
+            rig.now = on - 50;
+            let layer = target(&rig, nav);
+            let computer = target(&rig, |t| *t == Target::Hosts);
+            match gesture {
+                "swipe" => rig.swipe(-90, 0),
+                "tap" => rig.tap_in(layer),
+                "hold the layer" => hold_in(&mut rig, layer),
+                _ => hold_in(&mut rig, computer),
+            }
+            rig.lift();
+            assert!(rig.now > on, "{name}: {gesture} ended in the dark");
+            assert_eq!(commands(&mut rig), [Command::Wake], "{name}: {gesture}");
+            assert_eq!(rig.ui.view(), View::Home, "{name}: {gesture}");
+            assert_eq!(rig.ui.screen(), i, "{name}: {gesture}");
+        }
+    });
+}
+
+#[test]
+fn a_touch_after_the_light_comes_on_works() {
+    screens(|name, i| {
+        let mut m = typical();
+        let mut rig = Rig::new(i, &m);
+        let on = wake_with_a_key(name, &mut rig, &mut m);
+        rig.now = on + 10;
+        rig.swipe(-90, 0);
+        assert_eq!(commands(&mut rig), [Command::SelectHost(1)], "{name}");
+
+        // A repaint of a lit screen does not move the time it lit.
+        let t = rig.now;
+        type_a_key(&mut m);
+        rig.ui.set_model(&m, t);
+        rig.ui.refresh(t);
+        rig.ui.light_on(t + LIGHT_MS);
+        rig.now = t + 10;
+        rig.swipe(-90, 0);
+        assert_eq!(
+            commands(&mut rig),
+            [Command::SelectHost(1)],
+            "{name}: during a repaint"
+        );
+    });
+}
+
+#[test]
+fn a_touch_that_wakes_the_screen_only_wakes_it() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        go_dark(name, &mut rig);
+        let t = rig.now;
+        rig.ui.touch(Some((WIDTH / 2 + 45, HEIGHT / 2)), t);
+        rig.ui.refresh(t);
+        rig.ui.light_on(t + LIGHT_MS);
+        rig.now = t + LIGHT_MS + 10;
+        rig.swipe(-90, 0);
+        assert_eq!(commands(&mut rig), [Command::Wake], "{name}");
+    });
+}

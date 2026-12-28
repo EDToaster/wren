@@ -116,6 +116,9 @@ async fn display(panel: &mut Panel, banks: &mut [panel::Bank; 2]) -> Result<(), 
         yield_now().await;
         let brightness = ui.backlight(now);
         panel.draw(&mut ui, banks, brightness).await?;
+        if brightness != 0 {
+            ui.light_on(Instant::now().as_millis());
+        }
     }
 }
 

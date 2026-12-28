@@ -282,7 +282,7 @@ fn topic(alert: Option<Alert>) -> Option<(Side, AlertKind)> {
 /// The screen of one dongle: feed it the model and touches, then paint.
 ///
 /// ```text
-/// set_model / touch -> refresh -> next_area -> paint_row ... -> wait
+/// set_model / touch -> refresh -> next_area -> paint_row ... -> light_on -> wait
 /// ```
 pub struct Ui {
     model: Model,
@@ -293,9 +293,10 @@ pub struct Ui {
     /// The finger that touched the dark screen may still be down, though a
     /// cancelled report made us forget it.
     waking: bool,
-    /// The model the panel was last drawn from, and whether it was lit.
+    /// The model the panel was last drawn from.
     drawn: Model,
-    lit: bool,
+    /// When the backlight came on; `None` while it is off.
+    lit_at: Option<u64>,
     /// `Pair` was sent from the list, which may not show pairing yet.
     asked_to_pair: bool,
     opened_at: u64,
@@ -340,7 +341,7 @@ impl Ui {
             finger: None,
             waking: false,
             drawn: Model::default(),
-            lit: false,
+            lit_at: None,
             asked_to_pair: false,
             opened_at: 0,
             peek_until: 0,
@@ -451,8 +452,8 @@ impl Ui {
     /// Takes in the finger's position, or `None` once it is lifted. Call it
     /// for every report of the touch chip.
     pub fn touch(&mut self, at: Option<(i16, i16)>, now: u64) {
-        // What showed then, not what the latest model would light.
-        let dark = !self.lit;
+        // The glass may still have been black when the finger landed.
+        let dark = self.lit_at.is_none_or(|t| now < t);
         self.active_at = now;
         let Some(at) = at else {
             self.waking = false;
@@ -754,6 +755,12 @@ impl Ui {
         }
     }
 
+    /// Call once the panel shows a frame with the backlight on. A touch
+    /// that began before the first such call only wakes the screen.
+    pub fn light_on(&mut self, now: u64) {
+        self.lit_at.get_or_insert(now);
+    }
+
     /// Backlight in percent. It is off while the computer sleeps, while
     /// nothing has happened for a while, and never during a touch.
     pub fn backlight(&self, now: u64) -> u8 {
@@ -788,8 +795,8 @@ impl Ui {
             }
         }
         self.shown_alert = alert;
-        self.lit = self.backlight(now) != 0;
-        if !self.lit {
+        if self.backlight(now) == 0 {
+            self.lit_at = None;
             // Nobody can see it: no redraws until something happens, or a
             // lost half is due a warning.
             let due = self.halves.iter().filter(|w| !w.lost_dismissed);

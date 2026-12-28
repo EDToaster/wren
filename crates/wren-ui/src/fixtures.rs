@@ -46,6 +46,9 @@ impl Rig {
             }
             self.painted += area.w as usize * area.h as usize;
         }
+        if self.ui.backlight(self.now) != 0 {
+            self.ui.light_on(self.now);
+        }
         wake
     }
     /// Lets `ms` pass, waking only when the screen asks to. Returns how many

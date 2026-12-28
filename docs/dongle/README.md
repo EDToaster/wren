@@ -19,7 +19,7 @@ Two designs are built in, **Hedgerow** and **Pocket Bot**. Both show the active 
 | Hold a computer in the list | Pair a new computer in its place. The old one stays until the new one has paired |
 | Hold the computer for a second | Change design |
 
-Computers only find the dongle while a place is pairing. A touch on a dark screen only wakes it. Any touch also has the dongle look again for halves that are away, in case it stopped looking. Names, brightness and the time until the screen turns off are on the configurator's **Screen** tab.
+Computers only find the dongle while a place is pairing. A touch that starts while the screen is dark only wakes it, even if a key is already waking it. Any touch also has the dongle look again for halves that are away, in case it stopped looking. Names, brightness and the time until the screen turns off are on the configurator's **Screen** tab.
 
 To add your own design, follow [Add a dongle screen](screens.md).
 
