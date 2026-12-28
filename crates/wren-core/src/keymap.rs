@@ -320,6 +320,9 @@ pub struct KeymapEngine {
     /// [`KeymapEngine::drop_key`] and not seen since, so it may still be
     /// held.
     lost: u64,
+    /// Bit `i` set: physical key `i` was held when
+    /// [`KeymapEngine::mark_held`] ran and has not been seen released since.
+    marked: u64,
 }
 
 impl Default for KeymapEngine {
@@ -346,6 +349,7 @@ impl KeymapEngine {
             report: HidReport::EMPTY,
             left_behind: 0,
             lost: 0,
+            marked: 0,
         }
     }
 
@@ -371,6 +375,9 @@ impl KeymapEngine {
         let known = key_index < config.key_count && usize::from(key_index) < MAX_KEYS;
         if known {
             self.lost &= !(1 << key_index);
+            if !pressed {
+                self.marked &= !(1 << key_index);
+            }
         }
         if known && self.left_behind >> key_index & 1 == 1 {
             if !pressed {
@@ -450,33 +457,65 @@ impl KeymapEngine {
     /// still undecided, a hold-tap and the keys behind it or a combo not yet
     /// complete, is dropped without typing anything.
     pub fn leave_host(&mut self) -> Option<HidReport> {
-        self.undecided = None;
-        self.captured.clear();
-        self.observed = 0;
+        self.leave_keys(u64::MAX)
+    }
+
+    /// [`KeymapEngine::leave_host`] for the physical keys in `keys` only,
+    /// and for what was pressed with them: a combo or an undecided
+    /// hold-tap they are part of. The other keys stay as they are.
+    pub fn leave_keys(&mut self, keys: u64) -> Option<HidReport> {
+        let ours = |position: u8| usize::from(position) >= MAX_KEYS || keys >> position & 1 == 1;
+        if self.undecided.is_some_and(|u| ours(u.position))
+            || self.captured.iter().any(|e| e.keys & keys != 0)
+        {
+            self.undecided = None;
+            self.captured.clear();
+            self.observed = 0;
+        }
         let held = &self.held;
-        let mut kept = self.combos.keep_layer_combos(|id| {
+        let mut kept = self.combos.leave(keys, |id| {
             matches!(held[usize::from(COMBO_POSITION_BASE + id)], Held::Layer(_))
         });
         for (position, held) in self.held.iter_mut().enumerate() {
             // A layer whose release was dropped above is let go here.
-            let owner = matches!(held, Held::Layer(_))
-                && match position.checked_sub(MAX_KEYS) {
-                    None => self.down >> position & 1 == 1,
-                    Some(id) => self.combos.is_active(id as u8),
-                };
-            if !owner {
+            let stays = match position.checked_sub(MAX_KEYS) {
+                None => {
+                    keys >> position & 1 == 0
+                        || matches!(held, Held::Layer(_)) && self.down >> position & 1 == 1
+                }
+                Some(id) => self.combos.is_active(id as u8),
+            };
+            if !stays {
                 *held = Held::Nothing;
             } else if position < MAX_KEYS {
                 kept |= 1 << position;
             }
         }
-        self.left_behind |= self.down & !kept | self.lost;
-        self.lost = 0;
+        self.left_behind |= (self.down | self.lost) & !kept;
+        self.lost &= kept;
         self.down &= kept;
         self.update_layers();
         let mut out = EngineOutputs::new();
         self.emit_report(&mut out);
         out.reports.last().copied()
+    }
+
+    /// The physical keys down, and those [`KeymapEngine::drop_key`] let go
+    /// that may still be held.
+    pub const fn keys_held(&self) -> u64 {
+        self.down | self.lost
+    }
+
+    /// Notes the [keys held](KeymapEngine::keys_held) now, so that
+    /// [`KeymapEngine::marked`] tells them from keys pressed later.
+    pub const fn mark_held(&mut self) {
+        self.marked = self.keys_held();
+    }
+
+    /// The keys noted by [`KeymapEngine::mark_held`] that have not been
+    /// released since, even if pressed again by a split half that returns.
+    pub const fn marked(&self) -> u64 {
+        self.marked
     }
 
     /// Notes that the physical keys in `keys` are up, as a split half
@@ -486,6 +525,7 @@ impl KeymapEngine {
     pub fn keys_up(&mut self, keys: u64) {
         self.left_behind &= !keys;
         self.lost &= !keys;
+        self.marked &= !keys;
     }
 
     /// Releases physical key `key_index`, if it is down, because the link
@@ -503,7 +543,10 @@ impl KeymapEngine {
         config: &DynamicConfig,
     ) -> EngineOutputs {
         let down = usize::from(key_index) < MAX_KEYS && self.is_down(key_index);
+        // Not seen released: it may still be held.
+        let marked = self.marked;
         let out = self.handle_key_event(key_index, false, now_ms, config);
+        self.marked = marked;
         if down {
             self.lost |= 1 << key_index;
         }

@@ -29,6 +29,8 @@ struct Desk {
     config: DynamicConfig,
     mode: OutputMode,
     usb: bool,
+    /// Whether the active profile's computer is connected.
+    ble: bool,
     profile: u8,
     /// Keys each half physically holds, as a `pressed_mask`.
     physical: [u32; 2],
@@ -43,16 +45,17 @@ struct Desk {
 impl Desk {
     /// A dongle, typing to Bluetooth profile 0 with both halves linked.
     fn dongle() -> Self {
-        Self::new(OutputMode::Ble, false)
+        Self::new(OutputMode::Ble, false, true)
     }
 
-    fn new(mode: OutputMode, usb: bool) -> Self {
+    fn new(mode: OutputMode, usb: bool, ble: bool) -> Self {
         let mut desk = Self {
             engine: KeymapEngine::new(),
             target: KeyTarget::new(),
             config: DynamicConfig::corne_default(),
             mode,
             usb,
+            ble,
             profile: 0,
             physical: [0; 2],
             linked: [Some(0); 2],
@@ -63,10 +66,20 @@ impl Desk {
         desk
     }
 
-    fn port(&self) -> Port {
-        match self.target.chosen(self.mode, self.usb, self.profile) {
+    /// Where reports go, if anywhere.
+    fn port(&self) -> Option<Port> {
+        let chosen = self
+            .target
+            .chosen(self.mode, self.usb, self.ble, self.profile);
+        chosen.map(|c| match c {
             Computer::Usb => Port::Usb,
             Computer::Bluetooth { profile, .. } => Port::Bt(profile),
+        })
+    }
+
+    fn send(&mut self, port: Option<Port>, report: HidReport) {
+        if let Some(port) = port {
+            self.sent.push((port, report));
         }
     }
 
@@ -76,21 +89,27 @@ impl Desk {
     fn change(&mut self, f: impl FnOnce(&mut Self)) {
         let from = self.port();
         f(self);
-        let left = self
-            .target
-            .follow(&mut self.engine, self.mode, self.usb, self.profile);
+        let left = self.target.follow(
+            &mut self.engine,
+            self.mode,
+            self.usb,
+            self.ble,
+            self.profile,
+        );
         if let Some(report) = left {
-            self.sent.push((from, report));
+            self.send(from, report);
         }
         let to = self.port();
         if to != from {
-            self.sent.push((to, self.engine.current_report()));
+            self.send(to, self.engine.current_report());
         }
     }
 
     fn deliver(&mut self, out: EngineOutputs) {
         let port = self.port();
-        self.sent.extend(out.reports.iter().map(|r| (port, *r)));
+        for report in out.reports {
+            self.send(port, report);
+        }
     }
 
     fn select(&mut self, mode: OutputMode, profile: u8) {
@@ -99,6 +118,11 @@ impl Desk {
 
     fn set_usb(&mut self, usb: bool) {
         self.change(|desk| desk.usb = usb);
+    }
+
+    /// The active profile's computer connects or goes away.
+    fn set_ble(&mut self, ble: bool) {
+        self.change(|desk| desk.ble = ble);
     }
 
     /// The screen's `Pair` on `profile`, or a host link reporting a fresh
@@ -302,7 +326,7 @@ fn replacing_another_profile_keeps_the_keys_held() {
 #[test]
 fn a_profile_switch_while_typing_over_usb_keeps_the_keys_held() {
     for mode in [OutputMode::Usb, OutputMode::Auto] {
-        let mut desk = Desk::new(mode, true);
+        let mut desk = Desk::new(mode, true, true);
         desk.key(CTRL, true);
         desk.select(mode, 1);
         desk.key(C, true);
@@ -313,13 +337,13 @@ fn a_profile_switch_while_typing_over_usb_keeps_the_keys_held() {
 
 #[test]
 fn auto_moving_between_usb_and_bluetooth_lets_go_of_the_keys() {
-    let mut desk = Desk::new(OutputMode::Auto, true);
+    let mut desk = Desk::new(OutputMode::Auto, true, true);
     desk.key(CTRL, true);
     desk.set_usb(false);
     assert!(!ctrl(&desk.last(Port::Usb)));
     assert!(!desk.got_ctrl(Port::Bt(0), 0));
 
-    let mut desk = Desk::new(OutputMode::Auto, false);
+    let mut desk = Desk::new(OutputMode::Auto, false, true);
     desk.key(CTRL, true);
     desk.set_usb(true);
     assert!(!ctrl(&desk.last(Port::Bt(0))));
@@ -329,7 +353,7 @@ fn auto_moving_between_usb_and_bluetooth_lets_go_of_the_keys() {
 #[test]
 fn usb_coming_or_going_in_a_fixed_mode_keeps_the_keys_held() {
     for (mode, port) in [(OutputMode::Usb, Port::Usb), (OutputMode::Ble, Port::Bt(0))] {
-        let mut desk = Desk::new(mode, true);
+        let mut desk = Desk::new(mode, true, true);
         desk.key(CTRL, true);
         desk.set_usb(false);
         desk.set_usb(true);
@@ -354,4 +378,151 @@ fn choosing_the_computer_already_chosen_keeps_the_keys() {
     desk.key(CTRL, true);
     desk.select(OutputMode::Ble, 0);
     assert!(ctrl(&desk.last(Port::Bt(0))));
+}
+
+// ---------------------------------------------------------------------
+// Auto with no computer connected for a while
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_usb_reset_keeps_the_keys_held_for_the_same_computer() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.set_usb(false);
+    desk.set_usb(true);
+    assert!(ctrl(&desk.last(Port::Usb)), "Ctrl is held again");
+    desk.key(C, true);
+    let report = desk.last(Port::Usb);
+    assert!(ctrl(&report) && has(&report, KeyCode::C));
+}
+
+#[test]
+fn a_key_held_before_the_first_computer_connects_reaches_it() {
+    let mut desk = Desk::new(OutputMode::Auto, false, false);
+    desk.key(CTRL, true);
+    desk.set_usb(true);
+    desk.key(C, true);
+    let report = desk.last(Port::Usb);
+    assert!(ctrl(&report) && has(&report, KeyCode::C));
+}
+
+#[test]
+fn after_usb_goes_bluetooth_gets_only_the_keys_pressed_since() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.set_usb(false);
+    desk.key(W, true);
+    desk.set_ble(true);
+    assert!(
+        has(&desk.last(Port::Bt(0)), KeyCode::W),
+        "pressed in between"
+    );
+    desk.key(C, true);
+    assert!(!desk.got_ctrl(Port::Bt(0), 0), "Ctrl was for USB");
+}
+
+#[test]
+fn keys_let_go_while_usb_is_away_are_up_when_it_returns() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.key(C, true);
+    desk.set_usb(false);
+    desk.key(C, false);
+    desk.set_usb(true);
+    let report = desk.last(Port::Usb);
+    assert!(ctrl(&report) && !has(&report, KeyCode::C));
+    desk.key(CTRL, false);
+    desk.set_usb(false);
+    desk.set_usb(true);
+    assert_eq!(desk.last(Port::Usb), HidReport::EMPTY);
+}
+
+#[test]
+fn a_bluetooth_computer_that_returns_keeps_the_keys_held() {
+    let mut desk = Desk::new(OutputMode::Auto, false, true);
+    desk.key(CTRL, true);
+    desk.set_ble(false);
+    desk.set_ble(true);
+    desk.key(C, true);
+    let report = desk.last(Port::Bt(0));
+    assert!(ctrl(&report) && has(&report, KeyCode::C));
+}
+
+#[test]
+fn a_key_held_on_bluetooth_stays_off_usb_after_a_gap() {
+    let mut desk = Desk::new(OutputMode::Auto, false, true);
+    desk.key(CTRL, true);
+    desk.set_ble(false);
+    desk.key(W, true);
+    desk.set_usb(true);
+    assert!(has(&desk.last(Port::Usb), KeyCode::W));
+    assert!(!desk.got_ctrl(Port::Usb, 0));
+}
+
+#[test]
+fn a_key_pressed_again_in_a_gap_goes_to_the_next_computer() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.set_usb(false);
+    desk.key(CTRL, false);
+    desk.key(CTRL, true);
+    desk.set_ble(true);
+    assert!(ctrl(&desk.last(Port::Bt(0))));
+}
+
+#[test]
+fn a_key_repeated_by_a_returning_half_in_a_gap_stays_off_the_next_computer() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.set_usb(false);
+    desk.drop_half(SplitHalf::Left);
+    desk.return_half(SplitHalf::Left);
+    desk.set_ble(true);
+    desk.key(C, true);
+    assert!(!desk.got_ctrl(Port::Bt(0), 0));
+}
+
+#[test]
+fn a_key_let_go_while_its_half_was_away_in_a_gap_goes_to_the_next_computer() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.set_usb(false);
+    desk.drop_half(SplitHalf::Left);
+    desk.physical[0] = 0;
+    desk.return_half(SplitHalf::Left);
+    desk.key(CTRL, true);
+    desk.set_ble(true);
+    assert!(ctrl(&desk.last(Port::Bt(0))));
+}
+
+#[test]
+fn a_profile_switch_in_a_gap_on_bluetooth_lets_go_at_once() {
+    let mut desk = Desk::new(OutputMode::Auto, false, true);
+    desk.key(CTRL, true);
+    desk.set_ble(false);
+    desk.key(W, true);
+    desk.select(OutputMode::Auto, 1);
+    assert!(!ctrl(&desk.engine.current_report()));
+    // Profile 1's computer connects: it gets what was pressed in the gap.
+    desk.set_ble(true);
+    let report = desk.last(Port::Bt(1));
+    assert!(has(&report, KeyCode::W) && !ctrl(&report));
+}
+
+#[test]
+fn a_profile_switch_in_a_gap_after_usb_keeps_the_keys_for_usb() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.set_usb(false);
+    desk.select(OutputMode::Auto, 1);
+    desk.set_usb(true);
+    assert!(ctrl(&desk.last(Port::Usb)));
+
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.set_usb(false);
+    desk.select(OutputMode::Auto, 1);
+    desk.set_ble(true);
+    desk.key(C, true);
+    assert!(!desk.got_ctrl(Port::Bt(1), 0));
 }

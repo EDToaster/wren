@@ -253,6 +253,7 @@ impl Central<'_> {
             &mut self.engine,
             self.power.output_mode(),
             self.power.usb_connected(),
+            self.power.ble_connected(),
             self.rpc.status.active_bt_profile,
         ) {
             send_report(self.route, report);
