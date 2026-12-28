@@ -444,8 +444,9 @@ impl KeymapEngine {
     /// led to the switch must not drop under the finger. Every other key
     /// down is let go, and with them the keys whose link dropped
     /// ([`KeymapEngine::drop_key`]). They stay up, their presses ignored,
-    /// until they are seen released, so nothing held reaches the next computer, not even when a
-    /// split half that reconnects repeats its held keys as presses. What is
+    /// until they are seen released, so nothing held reaches the next
+    /// computer, not even when a split half that reconnects repeats its held
+    /// keys as presses. What is
     /// still undecided, a hold-tap and the keys behind it or a combo not yet
     /// complete, is dropped without typing anything.
     pub fn leave_host(&mut self) -> Option<HidReport> {
