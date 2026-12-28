@@ -1,0 +1,12 @@
+[package]
+name = "wren-ui-sim"
+description = "Runs the dongle's screens on a computer: PNG sheets of every state, and a WebAssembly build for the configurator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+png = "0.18"
+wren-ui = { path = "../../crates/wren-ui", features = ["fixtures"] }

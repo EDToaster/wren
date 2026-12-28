@@ -1,0 +1,271 @@
+//! Runs every screen in the registry through every fixture. A new design is
+//! covered as soon as it is listed in `SCREENS`.
+#![cfg(feature = "fixtures")]
+
+use wren_ui::{
+    Command, HEIGHT, Half, HostLink, Model, Rect, SCREENS, Target, Ui, View, WIDTH,
+    fixtures::{Rig, STATES, typical},
+};
+
+/// The smallest side a finger hits reliably on this panel: about 7 mm.
+const FINGER: i16 = 56;
+
+fn each(mut f: impl FnMut(&str, Rig)) {
+    for (i, screen) in SCREENS.iter().enumerate() {
+        for (state, make) in STATES {
+            f(&format!("{} / {state}", screen.name()), make(i as u8));
+        }
+    }
+}
+
+fn screens(mut f: impl FnMut(&str, u8)) {
+    for (i, screen) in SCREENS.iter().enumerate() {
+        f(screen.name(), i as u8);
+    }
+}
+
+fn find(rig: &Rig, want: impl Fn(&Target) -> bool) -> Option<Rect> {
+    rig.ui
+        .scene()
+        .targets()
+        .iter()
+        .find(|(_, t)| want(t))
+        .map(|(r, _)| *r)
+}
+
+fn target(rig: &Rig, want: impl Fn(&Target) -> bool) -> Rect {
+    find(rig, want).expect("target missing")
+}
+
+#[test]
+fn scenes_fit_their_lists() {
+    each(|name, rig| {
+        assert!(
+            !rig.ui.scene().overflowed(),
+            "{name}: too many items, targets or letters"
+        );
+    });
+}
+
+#[test]
+fn touch_targets_are_finger_sized_and_on_the_panel() {
+    each(|name, rig| {
+        assert!(
+            !rig.ui.scene().targets().is_empty(),
+            "{name}: nothing to touch"
+        );
+        for (r, t) in rig.ui.scene().targets() {
+            assert!(
+                r.w >= FINGER && r.h >= FINGER,
+                "{name}: {t:?} is {}x{}",
+                r.w,
+                r.h
+            );
+            assert_eq!(*r, r.clip(Rect::FULL), "{name}: {t:?} leaves the panel");
+        }
+    });
+}
+
+#[test]
+fn text_stays_on_the_panel_and_apart() {
+    each(|name, rig| {
+        if name.contains("swipe-") {
+            return; // Things slide past each other on purpose.
+        }
+        let texts: Vec<_> = rig.ui.scene().texts().collect();
+        for (i, (r, t)) in texts.iter().enumerate() {
+            assert_eq!(*r, r.clip(Rect::FULL), "{name}: {t:?} leaves the panel");
+            for (x, y) in [
+                (r.x, r.y),
+                (r.right(), r.y),
+                (r.x, r.bottom()),
+                (r.right(), r.bottom()),
+            ] {
+                assert!(!in_corner(x, y), "{name}: {t:?} is cut by a rounded corner");
+            }
+            for (o, u) in &texts[i + 1..] {
+                assert!(r.clip(*o).is_empty(), "{name}: {t:?} touches {u:?}");
+            }
+        }
+    });
+}
+
+fn in_corner(x: i16, y: i16) -> bool {
+    let c = wren_ui::CORNER;
+    let (dx, dy) = ((c - x).max(x - (WIDTH - c)), (c - y).max(y - (HEIGHT - c)));
+    dx > 0 && dy > 0 && i32::from(dx).pow(2) + i32::from(dy).pow(2) > i32::from(c).pow(2)
+}
+
+/// Painting only what changed has to look the same as painting everything.
+#[test]
+fn partial_and_full_repaints_agree() {
+    each(|name, mut rig| {
+        let partial = rig.panel.clone();
+        rig.ui.invalidate();
+        rig.settle();
+        assert!(rig.panel == partial, "{name}: stale pixels");
+    });
+}
+
+#[test]
+fn an_idle_screen_rests() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        rig.take_painted();
+        let wakes = rig.run(60_000);
+        assert!(wakes <= 90, "{name}: woke {wakes} times in a quiet minute");
+        assert!(
+            rig.take_painted() < 400_000,
+            "{name}: painted too much in a quiet minute"
+        );
+    });
+}
+
+#[test]
+fn a_dark_screen_does_nothing_and_a_touch_only_wakes_it() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        rig.run(11 * 60_000);
+        assert_eq!(rig.ui.backlight(rig.now), 0);
+        assert_eq!(rig.run(600_000), 0, "{name}: woke in the dark");
+        rig.tap(WIDTH / 2, HEIGHT / 2);
+        assert!(rig.ui.backlight(rig.now) > 0);
+        assert_eq!(rig.ui.next_command(), None);
+        assert_eq!(rig.ui.view(), View::Home);
+    });
+}
+
+#[test]
+fn swiping_sideways_changes_the_computer() {
+    screens(|_, i| {
+        let mut rig = Rig::new(i, &typical());
+        rig.swipe(-90, 0);
+        assert_eq!(rig.ui.next_command(), Some(Command::SelectHost(1)));
+        rig.swipe(90, 0);
+        assert_eq!(
+            rig.ui.next_command(),
+            Some(Command::SelectHost(3)),
+            "skips the empty place"
+        );
+        rig.swipe(-30, 0);
+        assert_eq!(rig.ui.next_command(), None, "too short");
+    });
+}
+
+#[test]
+fn every_computer_can_be_reached_in_the_switcher() {
+    screens(|name, i| {
+        for h in 0..5u8 {
+            let mut m = typical();
+            m.host = if h == 2 { 0 } else { 2 };
+            let mut rig = Rig::new(i, &m);
+            let hosts = target(&rig, |t| *t == Target::Hosts);
+            rig.tap_in(hosts);
+            assert_eq!(rig.ui.view(), View::Switcher);
+            for _ in 0..SCREENS[usize::from(i)].switcher_pages() {
+                if find(&rig, |t| *t == Target::Host(h)).is_some() {
+                    break;
+                }
+                rig.swipe(-90, 0);
+            }
+            let row = target(&rig, |t| *t == Target::Host(h));
+            rig.tap_in(row);
+            let want = if h == 4 {
+                Command::Pair(4)
+            } else {
+                Command::SelectHost(h)
+            };
+            assert_eq!(rig.ui.next_command(), Some(want), "{name}");
+        }
+    });
+}
+
+#[test]
+fn the_switcher_closes_by_itself_but_not_while_pairing() {
+    screens(|_, i| {
+        let mut rig = Rig::new(i, &typical());
+        rig.swipe(0, -90);
+        rig.run(8_000);
+        assert_eq!(rig.ui.view(), View::Switcher);
+        let mut m = typical();
+        m.hosts[4].link = HostLink::Pairing;
+        rig.set(&m);
+        rig.run(40_000);
+        assert_eq!(rig.ui.view(), View::Switcher);
+        m.hosts[4].link = HostLink::Ready;
+        rig.set(&m);
+        rig.run(10_000);
+        assert_eq!(rig.ui.view(), View::Home);
+        assert_eq!(rig.ui.next_command(), None);
+    });
+}
+
+#[test]
+fn layers_lock_by_touch_and_hold_returns_to_base() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        let nav = |t: &Target| matches!(t, Target::Layer | Target::Lock(1));
+        let area = target(&rig, nav);
+        rig.tap_in(area);
+        assert_eq!(rig.ui.next_command(), Some(Command::LockLayer(1)), "{name}");
+        let mut m = typical();
+        (m.layer, m.locked) = (1, 1);
+        rig.set(&m);
+        rig.run(1_000);
+        let area = target(&rig, nav);
+        rig.press(area.x + area.w / 2, area.y + area.h / 2);
+        rig.run(600);
+        assert_eq!(rig.ui.next_command(), Some(Command::LockLayer(0)));
+        rig.lift();
+        assert_eq!(
+            rig.ui.next_command(),
+            None,
+            "letting go of a hold is not a tap"
+        );
+    });
+}
+
+#[test]
+fn holding_the_computer_changes_the_design() {
+    let n = SCREENS.len() as u8;
+    let mut rig = Rig::new(0, &typical());
+    for want in (0..n).map(|i| (i + 1) % n) {
+        let area = target(&rig, |t| *t == Target::Hosts);
+        rig.press(area.x + area.w / 2, area.y + area.h / 2);
+        rig.run(1_000);
+        rig.lift();
+        assert_eq!(rig.ui.next_command(), Some(Command::SaveScreen(want)));
+        assert_eq!(rig.ui.screen(), want);
+        assert_eq!(rig.ui.view(), View::Home);
+    }
+}
+
+#[test]
+fn a_short_dropout_is_no_warning_and_a_new_one_warns_again() {
+    screens(|name, i| {
+        let alert = |r: &Rig| find(r, |t| *t == Target::Alert);
+        let mut rig = Rig::new(i, &typical());
+        let mut lost = typical();
+        lost.halves[1] = Half::Lost;
+        rig.set(&lost);
+        rig.run(2_000);
+        assert_eq!(alert(&rig), None);
+        rig.run(3_000);
+        let area = alert(&rig).unwrap_or_else(|| panic!("{name}: no warning"));
+        rig.tap_in(area);
+        assert_eq!(alert(&rig), None, "{name}: tapping dismisses it");
+        rig.set(&typical());
+        rig.set(&lost);
+        rig.run(5_000);
+        assert!(alert(&rig).is_some());
+    });
+}
+
+#[test]
+fn an_unknown_design_falls_back() {
+    let mut ui = Ui::new();
+    ui.set_screen(200);
+    ui.set_model(&Model::default(), 1);
+    ui.refresh(1);
+    assert_eq!(ui.screen(), 0);
+}

@@ -145,3 +145,28 @@ pub fn reply(transport: Transport, token: u32, response: &RpcResponse, bootloade
         },
     ));
 }
+
+/// Between the coordinator, which knows what the keyboard is doing, and the
+/// screen task, which shows it. Neither ever waits for the other: only the
+/// newest state counts, and a full command queue drops the touch.
+#[cfg(feature = "screen")]
+pub mod screen {
+    use super::{M, Queue, Signal};
+
+    /// What to show. The coordinator signals it whenever it changes.
+    pub static MODEL: Signal<M, wren_ui::Model> = Signal::new();
+    /// Which design to show and how bright, at boot and when changed.
+    pub static LOOK: Signal<M, Look> = Signal::new();
+    /// What the person asked for by touch, for the coordinator to do.
+    pub static COMMANDS: Queue<wren_ui::Command, 8> = Queue::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Look {
+        /// Index into `wren_ui::SCREENS`.
+        pub screen: u8,
+        /// Backlight in percent.
+        pub brightness: u8,
+        /// Idle minutes until the backlight turns off; 0 keeps it on.
+        pub off_after_min: u8,
+    }
+}

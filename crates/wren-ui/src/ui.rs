@@ -1,0 +1,702 @@
+//! [`Ui`]: gestures, timers, alerts and the switcher, shared by all screens.
+
+use core::cell::Cell;
+
+use crate::{
+    Battery, Color, Half, HostLink, LAYERS, Model, Rect, SCREENS, Scene, Side, Target,
+    model::HOSTS, scene::Shown,
+};
+
+/// Finger movement that turns a touch into a swipe, in pixels.
+const SWIPE_START: i16 = 9;
+/// Movement at which letting go acts on the swipe.
+const SWIPE_COMMIT: i16 = 44;
+const HOLD_MS: u64 = 520;
+/// Longer than [`HOLD_MS`]: it changes the whole look of the screen.
+const HOLD_SCREEN_MS: u64 = 900;
+const SWITCHER_MS: u64 = 9_000;
+const PEEK_MS: u64 = 3_200;
+/// A tapped key stays lit at least this long, so quick taps are seen.
+const KEY_MS: u64 = 90;
+/// A half that drops out briefly is not worth a warning.
+const LOST_MS: u64 = 4_000;
+/// Between animation frames.
+const FRAME_MS: u64 = 33;
+/// Typing speed is averaged over this many half seconds.
+const WPM_SLOTS: usize = 10;
+
+/// Something the firmware has to do.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Command {
+    /// Type to this computer: 0 for USB, 1 to 4 for Bluetooth.
+    SelectHost(u8),
+    /// Start or, if it is already waiting, stop pairing in this place.
+    Pair(u8),
+    /// Lock this layer; 0 returns to the base layer.
+    LockLayer(u8),
+    /// The person picked this screen design; remember it.
+    SaveScreen(u8),
+}
+
+/// Which of the two views is open.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum View {
+    /// Layer, computer and batteries.
+    Home,
+    /// The list of computers.
+    Switcher,
+}
+
+/// Where a swipe is heading.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Dir {
+    /// Next.
+    Left,
+    /// Previous.
+    Right,
+    /// Open the switcher.
+    Up,
+    /// Show the batteries, or close the switcher.
+    Down,
+}
+
+/// A swipe in progress.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Drag {
+    /// Where it is heading.
+    pub dir: Dir,
+    /// Finger movement along that axis in pixels, signed.
+    pub by: i16,
+    /// Letting go now acts on it.
+    pub armed: bool,
+    /// The computer a sideways swipe on [`View::Home`] switches to.
+    pub host: Option<u8>,
+}
+
+/// Why a warning is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AlertKind {
+    /// The battery is at this many percent.
+    Low(u8),
+    /// The half stopped answering.
+    Lost,
+}
+
+/// A warning about one half.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Alert {
+    /// Which half.
+    pub side: Side,
+    /// What is wrong.
+    pub kind: AlertKind,
+}
+
+/// Everything a screen may look at while drawing.
+pub struct Cx<'a> {
+    /// The keyboard.
+    pub model: &'a Model,
+    /// Which view to draw.
+    pub view: View,
+    /// Page of the switcher, below [`Screen::switcher_pages`](crate::Screen::switcher_pages).
+    pub page: u8,
+    /// The target under the finger, for touch feedback.
+    pub pressed: Option<Target>,
+    /// The finger, for art that looks at it.
+    pub finger: Option<(i16, i16)>,
+    /// The swipe in progress.
+    pub drag: Option<Drag>,
+    /// Battery levels were asked for.
+    pub peek: bool,
+    /// The warning to show.
+    pub alert: Option<Alert>,
+    /// Keys to light: held now or tapped a moment ago.
+    pub keys: u64,
+    /// Typing speed in words a minute.
+    pub wpm: u8,
+    /// The layer before the current one, for transitions.
+    pub last_layer: u8,
+    /// Milliseconds since the layer changed.
+    pub layer_age: u64,
+    /// Milliseconds since the computer changed.
+    pub host_age: u64,
+    /// Milliseconds since the finger last went down.
+    pub touch_age: u64,
+    now: u64,
+    wake: Cell<u64>,
+}
+
+impl Cx<'_> {
+    fn wake_in(&self, ms: u64) {
+        self.wake.set(self.wake.get().min(self.now + ms));
+    }
+
+    /// Progress of an animation that began `age` ms ago and runs for `ms`:
+    /// 0 to 255 with a soft landing, or `None` once it is over. Asks for the
+    /// next frame by itself.
+    pub fn tween(&self, age: u64, ms: u64) -> Option<i32> {
+        if age >= ms {
+            return None;
+        }
+        self.wake_in(FRAME_MS.min(ms - age));
+        let left = 256 - (age * 256 / ms) as i32;
+        Some(255 - ((left * left * left) >> 16).min(255))
+    }
+
+    /// Alternates every `ms`: `false`, `true`, `false`, and so on. Only call
+    /// it while the blinking thing is visible; each change costs a redraw.
+    pub fn blink(&self, ms: u64) -> bool {
+        self.wake_in(ms - self.now % ms);
+        self.now / ms % 2 == 1
+    }
+
+    /// `true` for `on` ms once every `every` ms.
+    pub fn pulse(&self, every: u64, on: u64) -> bool {
+        let t = self.now % every;
+        self.wake_in(if t < on { on - t } else { every - t });
+        t < on
+    }
+
+    /// The layer is locked from the screen rather than held on a key.
+    pub fn is_locked(&self) -> bool {
+        self.model.locked != 0 && self.model.locked == self.model.layer
+    }
+}
+
+struct Finger {
+    start: (i16, i16),
+    now: (i16, i16),
+    at: u64,
+    target: Option<Target>,
+    sideways: Option<bool>,
+    /// Already acted on as a hold, or only woke the screen.
+    spent: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HalfWatch {
+    lost_at: Option<u64>,
+    dismissed: bool,
+}
+
+/// The screen of one dongle: feed it the model and touches, then paint.
+///
+/// ```text
+/// set_model / touch -> refresh -> next_area -> paint_row ... -> wait
+/// ```
+pub struct Ui {
+    model: Model,
+    screen: u8,
+    view: View,
+    page: u8,
+    finger: Option<Finger>,
+    opened_at: u64,
+    peek_until: u64,
+    halves: [HalfWatch; 2],
+    flash: (u64, u64),
+    presses: [u8; WPM_SLOTS],
+    press_slot: u64,
+    last_layer: u8,
+    layer_at: u64,
+    host_at: u64,
+    touch_at: u64,
+    active_at: u64,
+    /// Backlight in percent, and minutes idle before it turns off (0: never).
+    brightness: u8,
+    off_after_min: u8,
+    commands: heapless::Deque<Command, 8>,
+    scene: Scene,
+    shown: Shown,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ui {
+    /// A screen showing an empty keyboard, with everything to be painted.
+    pub fn new() -> Self {
+        let mut shown = Shown::new();
+        shown.invalidate();
+        Self {
+            model: Model::default(),
+            screen: 0,
+            view: View::Home,
+            page: 0,
+            finger: None,
+            opened_at: 0,
+            peek_until: 0,
+            halves: [HalfWatch::default(); 2],
+            flash: (0, 0),
+            presses: [0; WPM_SLOTS],
+            press_slot: 0,
+            last_layer: 0,
+            // Far enough back that nothing animates at boot.
+            layer_at: 0,
+            host_at: 0,
+            touch_at: 0,
+            active_at: 0,
+            brightness: 80,
+            off_after_min: 10,
+            commands: heapless::Deque::new(),
+            scene: Scene::new(),
+            shown,
+        }
+    }
+
+    /// Picks the design by index into [`SCREENS`]; out of range means 0.
+    pub fn set_screen(&mut self, screen: u8) {
+        self.screen = if usize::from(screen) < SCREENS.len() {
+            screen
+        } else {
+            0
+        };
+        self.page = 0;
+    }
+
+    /// The design in use, as an index into [`SCREENS`].
+    pub fn screen(&self) -> u8 {
+        self.screen
+    }
+
+    /// Backlight in percent, and how many idle minutes until it turns off;
+    /// 0 keeps it on.
+    pub fn set_backlight(&mut self, percent: u8, off_after_min: u8) {
+        self.brightness = percent.min(100);
+        self.off_after_min = off_after_min;
+    }
+
+    /// Takes in what the keyboard is doing now.
+    pub fn set_model(&mut self, model: &Model, now: u64) {
+        let old = &self.model;
+        let pressed = model.keys & !old.keys;
+        if pressed != 0 {
+            self.flash = (
+                if now < self.flash.1 { self.flash.0 } else { 0 } | pressed,
+                now + KEY_MS,
+            );
+            self.count_presses(pressed.count_ones() as u8, now);
+        }
+        let old = &self.model;
+        if model.layer != old.layer {
+            self.last_layer = old.layer;
+            self.layer_at = now;
+        }
+        if model.host != old.host {
+            self.host_at = now;
+        }
+        if model.keys != old.keys
+            || model.layer != old.layer
+            || model.host != old.host
+            || model.suspended != old.suspended
+        {
+            self.active_at = now;
+        }
+        for (i, watch) in self.halves.iter_mut().enumerate() {
+            let (was, is) = (self.model.halves[i], model.halves[i]);
+            if is == Half::Lost {
+                watch.lost_at.get_or_insert(now);
+            } else {
+                watch.lost_at = None;
+            }
+            // A new problem, or the end of one, warns afresh.
+            let bad = |h: Half| {
+                matches!(h, Half::Lost) as u8 + 2 * matches!(h.battery(), Battery::Low(_)) as u8
+            };
+            if bad(was) != bad(is) {
+                watch.dismissed = false;
+                if bad(is) != 0 {
+                    self.active_at = now;
+                }
+            }
+        }
+        self.model.clone_from(model);
+    }
+
+    fn count_presses(&mut self, n: u8, now: u64) {
+        self.age_presses(now);
+        let slot = &mut self.presses[(self.press_slot % WPM_SLOTS as u64) as usize];
+        *slot = slot.saturating_add(n);
+    }
+
+    fn age_presses(&mut self, now: u64) {
+        let slot = now / 500;
+        for s in (self.press_slot + 1..=slot).take(WPM_SLOTS) {
+            self.presses[(s % WPM_SLOTS as u64) as usize] = 0;
+        }
+        self.press_slot = slot;
+    }
+
+    /// Takes in the finger's position, or `None` once it is lifted. Call it
+    /// for every report of the touch chip.
+    pub fn touch(&mut self, at: Option<(i16, i16)>, now: u64) {
+        let dark = self.backlight(now) == 0;
+        self.active_at = now;
+        let Some(at) = at else {
+            if let Some(f) = self.finger.take() {
+                self.lift(&f);
+            }
+            if self.view == View::Switcher {
+                self.opened_at = now;
+            }
+            return;
+        };
+        if self.finger.is_none() {
+            self.touch_at = now;
+            self.finger = Some(Finger {
+                start: at,
+                now: at,
+                at: now,
+                target: self.scene.hit(at.0, at.1),
+                sideways: None,
+                spent: dark,
+            });
+        }
+        if let Some(f) = &mut self.finger {
+            f.now = at;
+            let (dx, dy) = ((at.0 - f.start.0).abs(), (at.1 - f.start.1).abs());
+            if f.sideways.is_none() && dx.max(dy) >= SWIPE_START && !f.spent {
+                f.sideways = Some(dx > dy);
+            }
+        }
+        self.check_hold(now);
+    }
+
+    /// When holding still on `target` does something, and how soon.
+    fn hold(&self, target: Option<Target>) -> Option<(u64, Command)> {
+        match (self.view, target?) {
+            (View::Home, Target::Layer | Target::Lock(_)) => Some((HOLD_MS, Command::LockLayer(0))),
+            (View::Home, Target::Hosts) if SCREENS.len() > 1 => Some((
+                HOLD_SCREEN_MS,
+                Command::SaveScreen((self.screen + 1) % SCREENS.len() as u8),
+            )),
+            _ => None,
+        }
+    }
+
+    fn hold_due(&self) -> Option<(u64, Command)> {
+        let f = self
+            .finger
+            .as_ref()
+            .filter(|f| !f.spent && f.sideways.is_none())?;
+        self.hold(f.target).map(|(ms, c)| (f.at + ms, c))
+    }
+
+    fn check_hold(&mut self, now: u64) {
+        if let Some((due, command)) = self.hold_due()
+            && now >= due
+        {
+            if let Some(f) = &mut self.finger {
+                f.spent = true;
+            }
+            if let Command::SaveScreen(n) = command {
+                self.set_screen(n);
+            }
+            self.send(command);
+        }
+    }
+
+    fn send(&mut self, command: Command) {
+        if self.commands.is_full() {
+            self.commands.pop_front();
+        }
+        let _ = self.commands.push_back(command);
+    }
+
+    /// The next thing for the firmware to do.
+    pub fn next_command(&mut self) -> Option<Command> {
+        self.commands.pop_front()
+    }
+
+    fn drag(&self) -> Option<Drag> {
+        let f = self.finger.as_ref().filter(|f| !f.spent)?;
+        let by = if f.sideways? {
+            f.now.0 - f.start.0
+        } else {
+            f.now.1 - f.start.1
+        };
+        let dir = match (f.sideways?, by < 0) {
+            (true, true) => Dir::Left,
+            (true, false) => Dir::Right,
+            (false, true) => Dir::Up,
+            (false, false) => Dir::Down,
+        };
+        let host = match dir {
+            _ if self.view != View::Home => None,
+            Dir::Left => Some(self.model.neighbour(1)),
+            Dir::Right => Some(self.model.neighbour(-1)),
+            _ => None,
+        }
+        .filter(|h| *h != self.model.host);
+        Some(Drag {
+            dir,
+            by,
+            armed: by.abs() >= SWIPE_COMMIT,
+            host,
+        })
+    }
+
+    fn lift(&mut self, f: &Finger) {
+        if f.spent {
+            return;
+        }
+        if f.sideways.is_some() {
+            // `drag` reads the finger that was just taken out.
+            let sideways = f.sideways == Some(true);
+            let by = if sideways {
+                f.now.0 - f.start.0
+            } else {
+                f.now.1 - f.start.1
+            };
+            if by.abs() >= SWIPE_COMMIT {
+                self.swipe(sideways, by < 0);
+            }
+        } else if f.target.is_some() && self.scene.hit(f.now.0, f.now.1) == f.target {
+            self.tap(f.target);
+        }
+    }
+
+    fn close(&mut self) {
+        self.view = View::Home;
+        self.page = 0;
+        // Leaving the switcher ends an unfinished pairing.
+        if let Some(i) = self
+            .model
+            .hosts
+            .iter()
+            .position(|h| h.link == HostLink::Pairing)
+        {
+            self.send(Command::Pair(i as u8));
+        }
+    }
+
+    fn open(&mut self) {
+        self.view = View::Switcher;
+        self.page = 0;
+        self.peek_until = 0;
+        self.opened_at = self.active_at;
+    }
+
+    fn swipe(&mut self, sideways: bool, back: bool) {
+        let pages = SCREENS[usize::from(self.screen)].switcher_pages();
+        match (self.view, sideways, back) {
+            (View::Home, true, _) => {
+                let host = self.model.neighbour(if back { 1 } else { -1 });
+                if host != self.model.host {
+                    self.send(Command::SelectHost(host));
+                }
+            }
+            (View::Home, false, true) => self.open(),
+            (View::Home, false, false) => self.peek_until = self.active_at + PEEK_MS,
+            (View::Switcher, true, true) => {
+                self.page = (self.page + 1).min(pages.saturating_sub(1))
+            }
+            (View::Switcher, true, false) if self.page > 0 => self.page -= 1,
+            (View::Switcher, false, true) => {}
+            (View::Switcher, _, false) => self.close(),
+        }
+    }
+
+    fn tap(&mut self, target: Option<Target>) {
+        match target {
+            Some(Target::Hosts) => self.open(),
+            Some(Target::Home) => self.close(),
+            Some(Target::Page(p)) => {
+                self.page = p.min(
+                    SCREENS[usize::from(self.screen)]
+                        .switcher_pages()
+                        .saturating_sub(1),
+                )
+            }
+            Some(Target::Layer) => {
+                let next = (self.model.locked + 1) % self.model.layer_count.clamp(1, LAYERS as u8);
+                self.send(Command::LockLayer(next));
+            }
+            Some(Target::Lock(n)) => self.send(Command::LockLayer(if n == self.model.locked {
+                0
+            } else {
+                n
+            })),
+            Some(Target::Host(h)) if usize::from(h) < HOSTS => {
+                match self.model.hosts[usize::from(h)].link {
+                    HostLink::Empty | HostLink::Pairing if h != 0 => self.send(Command::Pair(h)),
+                    _ => {
+                        if h != self.model.host {
+                            self.send(Command::SelectHost(h));
+                        }
+                        self.close();
+                    }
+                }
+            }
+            Some(Target::Host(_)) | None => {}
+            Some(Target::Alert) => {
+                if let Some(a) = self.alert(self.active_at) {
+                    self.halves[a.side as usize].dismissed = true;
+                }
+            }
+            Some(Target::Send(c)) => self.send(c),
+        }
+    }
+
+    fn alert(&self, now: u64) -> Option<Alert> {
+        let sides = [Side::Left, Side::Right];
+        let find = |want_lost: bool| {
+            sides.into_iter().find_map(|side| {
+                let (half, watch) = (self.model.halves[side as usize], self.halves[side as usize]);
+                let kind = match (half, half.battery()) {
+                    (Half::Lost, _)
+                        if want_lost && watch.lost_at.is_some_and(|t| now >= t + LOST_MS) =>
+                    {
+                        AlertKind::Lost
+                    }
+                    (_, Battery::Low(p)) if !want_lost => AlertKind::Low(p),
+                    _ => return None,
+                };
+                (!watch.dismissed).then_some(Alert { side, kind })
+            })
+        };
+        find(true).or_else(|| find(false))
+    }
+
+    /// Backlight in percent. It is off while the computer sleeps, while
+    /// nothing has happened for a while, and never during a touch.
+    pub fn backlight(&self, now: u64) -> u8 {
+        let idle = now.saturating_sub(self.active_at);
+        let off = self.off_after_min != 0 && idle >= u64::from(self.off_after_min) * 60_000;
+        if self.finger.is_none() && (off || (self.model.suspended && idle >= 10_000)) {
+            0
+        } else {
+            self.brightness
+        }
+    }
+
+    /// Runs timers, draws the scene again and works out what changed.
+    /// Returns when to call it next if nothing else happens.
+    pub fn refresh(&mut self, now: u64) -> Option<u64> {
+        self.check_hold(now);
+        // Pairing takes a while on the computer's side, so wait for it.
+        let pairing = self.model.hosts.iter().any(|h| h.link == HostLink::Pairing);
+        if pairing {
+            self.opened_at = now;
+        }
+        if self.view == View::Switcher
+            && self.finger.is_none()
+            && now >= self.opened_at + SWITCHER_MS
+        {
+            self.close();
+        }
+        if self.backlight(now) == 0 {
+            // Nobody can see it: no redraws until something happens.
+            return None;
+        }
+        self.age_presses(now);
+        let typed: u32 = self.presses.iter().map(|n| u32::from(*n)).sum();
+        let peek = now < self.peek_until;
+        let cx = Cx {
+            model: &self.model,
+            view: self.view,
+            page: self.page,
+            pressed: self
+                .finger
+                .as_ref()
+                .filter(|f| !f.spent && f.sideways.is_none())
+                .and_then(|f| f.target),
+            finger: self.finger.as_ref().map(|f| f.now),
+            drag: self.drag(),
+            peek,
+            alert: self.alert(now),
+            keys: self.model.keys | if now < self.flash.1 { self.flash.0 } else { 0 },
+            // Five keys to a word, over five seconds; a stray key is not typing.
+            wpm: if typed < 3 {
+                0
+            } else {
+                (typed * 12 / 5).min(250) as u8
+            },
+            last_layer: self.last_layer,
+            layer_age: since(now, self.layer_at),
+            host_age: since(now, self.host_at),
+            touch_age: since(now, self.touch_at),
+            now,
+            wake: Cell::new(u64::MAX),
+        };
+        self.scene.clear();
+        SCREENS[usize::from(self.screen)].draw(&cx, &mut self.scene);
+        let mut wake = cx.wake.get();
+        self.shown.update(&self.scene);
+
+        let mut at = |t: u64| {
+            if t > now {
+                wake = wake.min(t);
+            }
+        };
+        at(self.flash.1);
+        at(self.peek_until);
+        if typed != 0 {
+            at((now / 500 + 1) * 500);
+        }
+        if self.view == View::Switcher && !pairing {
+            at(self.opened_at + SWITCHER_MS);
+        }
+        if let Some((due, _)) = self.hold_due() {
+            at(due);
+        }
+        for w in &self.halves {
+            if let Some(t) = w.lost_at {
+                at(t + LOST_MS);
+            }
+        }
+        if self.off_after_min != 0 {
+            at(self.active_at + u64::from(self.off_after_min) * 60_000);
+        }
+        if self.model.suspended {
+            at(self.active_at + 10_000);
+        }
+        (wake != u64::MAX).then_some(wake)
+    }
+
+    /// Forgets what the panel shows, so all of it is painted again.
+    pub fn invalidate(&mut self) {
+        self.shown.invalidate();
+    }
+
+    /// Takes the next rectangle to paint, at most `pixels` large (but at
+    /// least one row). Paint every row of it with [`Ui::paint_row`].
+    pub fn next_area(&mut self, pixels: usize) -> Option<Rect> {
+        self.shown.take(pixels)
+    }
+
+    /// Whether the panel is up to date.
+    pub fn is_clean(&self) -> bool {
+        self.shown.is_clean()
+    }
+
+    /// Paints one row of `area` into `out`, `area.w` pixels long.
+    pub fn paint_row(&self, area: Rect, y: i16, out: &mut [Color]) {
+        self.scene.row(area, y, out);
+    }
+
+    /// The scene as last drawn, for tests and tools.
+    pub fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// The keyboard as last reported.
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// The view that is open.
+    pub fn view(&self) -> View {
+        self.view
+    }
+}
+
+/// Age of an event, or "long ago" for one that never happened.
+fn since(now: u64, at: u64) -> u64 {
+    if at == 0 {
+        u64::MAX / 2
+    } else {
+        now.saturating_sub(at)
+    }
+}

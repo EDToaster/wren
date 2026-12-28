@@ -12,7 +12,7 @@ Wren is a greenfield Rust (Embassy) wireless split keyboard firmware + WebHID/We
 ## Verification Commands
 
 - Host crates: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings`
-- `no_std` target check: `cargo check --workspace --target thumbv7em-none-eabihf`
+- `no_std` target check: `cargo check --workspace --exclude wren-ui-sim --target thumbv7em-none-eabihf`
 - Firmware builds: `cargo build --manifest-path firmware/Cargo.toml --release --bins` and with `--features rc-clock`
 - UF2 conversion + bounds check: `python3 tools/elf2uf2.py <elf> <out.uf2>`
 - Web configurator: `cd web && npm test && npm run build`
