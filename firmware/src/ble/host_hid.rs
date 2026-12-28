@@ -76,7 +76,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use trouble_host::prelude::*;
-use wren_core::{AdvMode, HidReport, ReportKind, ReportsEnabled};
+use wren_core::{AdvMode, HidReport, ProfileChoice, ReportKind, ReportsEnabled};
 use wren_protocol::framing::{self, BLE_MAX_CHUNK_SIZE, FrameReassembler};
 use wren_protocol::{
     DirectedOutcome, MAX_BT_PROFILES, MAX_RPC_PAYLOAD, ParamTuneState, PowerState, ReconnectPath,
@@ -737,6 +737,8 @@ struct Hosts<'a> {
     slots: [HostSlot<'a>; HOST_SLOTS],
     /// The active profile; its slot has `active` set.
     active: Cell<u8>,
+    /// The latest choice of profile acted on.
+    seen: Cell<ProfileChoice>,
     /// Transmit power of every host link.
     tx_dbm: Cell<i8>,
     /// Last valid battery level, if there was one.
@@ -763,7 +765,8 @@ impl<'a> Hosts<'a> {
     ///
     /// `place` is never dropped. Nothing in `Hosts` needs to be: a link left
     /// in a slot's `link` signal is closed by the controller with the stack.
-    fn init(place: &mut MaybeUninit<Self>, active: u8, tx_dbm: i8) -> &Self {
+    fn init(place: &mut MaybeUninit<Self>, choice: ProfileChoice, tx_dbm: i8) -> &Self {
+        let active = choice.slot();
         let p = place.as_mut_ptr();
         // SAFETY: `p` comes from a live `MaybeUninit<Self>`, and every field
         // is written exactly once before the reference is formed.
@@ -772,6 +775,7 @@ impl<'a> Hosts<'a> {
                 (&raw mut (*p).slots[i]).write(HostSlot::new());
             }
             (&raw mut (*p).active).write(Cell::new(active));
+            (&raw mut (*p).seen).write(Cell::new(choice));
             (&raw mut (*p).tx_dbm).write(Cell::new(tx_dbm));
             (&raw mut (*p).battery).write(Cell::new(None));
             (&raw mut (*p).peripheral_battery).write(Cell::new(None));
@@ -790,15 +794,21 @@ impl<'a> Hosts<'a> {
         &self.slots[usize::from(self.active.get())]
     }
 
-    /// Switches to profile `next`. Nothing is disconnected: the hosts only
-    /// trade places.
-    fn select(&self, next: u8) {
-        let current = self.active.get();
-        if usize::from(next) >= HOST_SLOTS || next == current {
+    /// Switches to the profile `choice` names. Nothing is disconnected: the
+    /// hosts only trade places.
+    fn select(&self, choice: ProfileChoice) {
+        // Every host switched away from, even one switched back to since,
+        // is told that every key was released.
+        let left = choice.left_since(&self.seen.replace(choice));
+        let next = choice.slot();
+        if left == 0 {
             return;
         }
-        // The outgoing host is told that every key was released.
-        self.slots[usize::from(current)].activate(false);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if left & 1 << i != 0 {
+                slot.activate(false);
+            }
+        }
         self.active.set(next);
         self.slots[usize::from(next)].activate(true);
         // Its host is likely in reach and about to be used.
@@ -960,12 +970,9 @@ pub async fn run(stack: &BleStack<'static>, store: &SharedStore) {
     for (slot, private) in (0..).zip(&mut private) {
         *private = store.lock().await.load_host_private(slot).await;
     }
-    let active = profile
-        .try_get()
-        .filter(|slot| usize::from(*slot) < HOST_SLOTS)
-        .unwrap_or(0);
+    let choice = profile.try_get().unwrap_or(ProfileChoice::START);
     let mut place = MaybeUninit::uninit();
-    let hosts = Hosts::init(&mut place, active, tx_power.try_get().unwrap_or(0));
+    let hosts = Hosts::init(&mut place, choice, tx_power.try_get().unwrap_or(0));
     for (slot, private) in hosts.slots.iter().zip(private) {
         slot.private.set(private);
     }
@@ -1016,7 +1023,7 @@ async fn stored_subscriptions(store: &SharedStore, slot: u8) -> u8 {
 
 /// Bus inputs that concern more than one link. Each receiver is taken once.
 struct Inputs {
-    profile: StateRx<u8>,
+    profile: StateRx<ProfileChoice>,
     tx_power: StateRx<i8>,
     battery: StateRx<u8>,
     peripheral_battery: StateRx<u8>,

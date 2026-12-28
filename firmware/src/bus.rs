@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_sync::{
     blocking_mutex::raw::ThreadModeRawMutex as M, channel::Channel, signal::Signal, watch::Watch,
 };
-use wren_core::{AdvMode, DebounceEvent, HidReport, ScanMode};
+use wren_core::{AdvMode, DebounceEvent, HidReport, ProfileChoice, ScanMode};
 use wren_protocol::PowerState;
 use wren_protocol::{
     MAX_RPC_PAYLOAD, RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
@@ -24,7 +24,7 @@ pub static BATTERY: State<u8> = State::new_with(255);
 /// A BLE host is told 0 once that half disconnects, as ZMK does.
 pub static PERIPHERAL_BATTERY: State<u8> = State::new_with(255);
 /// Selected HID destination; changing it does not disconnect the other hosts.
-pub static PROFILE: State<u8> = State::new_with(0);
+pub static PROFILE: State<ProfileChoice> = State::new_with(ProfileChoice::START);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HostCmd {
     /// Disconnect the host in this slot and revoke its bond and saved CCCDs.

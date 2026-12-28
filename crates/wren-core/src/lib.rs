@@ -51,6 +51,7 @@ pub mod hid;
 pub mod keymap;
 pub mod pairing;
 pub mod power;
+pub mod profile;
 pub mod reconnect;
 pub mod rpc_handler;
 
@@ -66,6 +67,7 @@ pub use power::{
     ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerResidency, PowerRole,
     ScanMode, resolve_output_target, sleep_ack_grace_ms,
 };
+pub use profile::ProfileChoice;
 pub use rpc_handler::{
     RpcRuntimeState, RpcSideEffect, encode_response_or_error, handle_rpc_payload,
     handle_rpc_request,

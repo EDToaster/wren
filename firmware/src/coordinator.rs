@@ -11,8 +11,8 @@ use embassy_time::{Instant, Timer};
 use heapless::Vec;
 use wren_core::{
     ActiveTransport, CorneMatrixMap as Map, DynamicConfig, EngineOutputs, HidReport, KeymapEngine,
-    PowerCommand, PowerCommands, PowerManager, PowerResidency, RpcRuntimeState, RpcSideEffect,
-    ScanMode, SplitHalf, SystemEvent,
+    PowerCommand, PowerCommands, PowerManager, PowerResidency, ProfileChoice, RpcRuntimeState,
+    RpcSideEffect, ScanMode, SplitHalf, SystemEvent,
 };
 use wren_protocol::{
     Component, Components, MAX_BT_PROFILES, PowerPolicy, PowerState, RpcRequest, RpcResponse,
@@ -196,6 +196,9 @@ struct Central<'a> {
     links: [bool; 2],
     ack: [bool; 2],
     route: ActiveTransport,
+    /// The profile that gets the keys; `rpc.status.active_bt_profile`
+    /// follows it.
+    profile: ProfileChoice,
     host_links: [bool; MAX_BT_PROFILES],
     manual_disconnect: [bool; MAX_BT_PROFILES],
     // In dongle mode the main manager tracks whether ANY split link is up
@@ -295,12 +298,12 @@ impl Central<'_> {
         let policy = &self.config.power_policy;
         self.manual_disconnect[usize::from(slot)] = false;
         // Selecting a profile asks for its host now: burst, as after a wake.
-        if slot == self.rpc.status.active_bt_profile {
+        if !self.profile.select(slot) {
             return apply(self.power.burst_advertising(t, policy), self.links);
         }
         self.rpc.status.active_bt_profile = slot;
         BLE_HID.clear();
-        PROFILE.sender().send(slot);
+        PROFILE.sender().send(self.profile);
         let ble = self.active_ble_connected();
         let usb = self.power.usb_connected();
         if apply(
@@ -763,6 +766,7 @@ pub async fn central(
         links: [false; 2],
         ack: [false; 2],
         route: ActiveTransport::None,
+        profile: ProfileChoice::START,
         host_links: [false; MAX_BT_PROFILES],
         manual_disconnect: [false; MAX_BT_PROFILES],
         #[cfg(feature = "screen")]
