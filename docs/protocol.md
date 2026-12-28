@@ -95,9 +95,9 @@ Standard USB HID Usage Page `0x07` keyboard usages (`0x0000..=0x00E7`), plus Con
 4. `ToggleLayer(u8)` — toggles layer on press (`&tog`)
 5. `HoldTap { profile_id: u8, hold_code: KeyCode, hold_mods: Modifiers, tap_code: KeyCode, tap_mods: Modifiers }` — references a dynamic `HoldTapProfile` by `profile_id`
 6. `LayerTap { profile_id: u8, layer: u8, tap_code: KeyCode, tap_mods: Modifiers }` — momentary layer on hold, key on tap
-7. `BtSelect(u8)` — switch active BLE host profile (`0..4`) without dropping other connected BLE hosts
+7. `BtSelect(u8)` — switch active BLE host profile (`0..4`) without dropping other connected BLE hosts; on a dongle it also makes Bluetooth the output
 8. `BtClear` — disconnect the active BLE host profile and erase its bond
-9. `OutputToggle` — toggle USB vs BLE host output preference
+9. `OutputToggle` — toggle USB vs BLE host output preference; on a dongle, between USB and the active profile
 10. `Bootloader` — reboot the board running the keymap (the dongle, or the left half without one) into the Adafruit UF2 bootloader (GPREGRET = `0x57`). Kept so keymaps already in flash decode; assign `BootloaderOn` instead
 11. `SleepNow` — trigger immediate coordinated deep sleep
 12. `BtDisconnect(u8)` — disconnect one BLE host profile slot (`0..4`) without erasing its bond
@@ -307,10 +307,10 @@ ReconnectDiagnostics
 10. `SetPowerPolicy(PowerPolicy)`
 11. `SaveConfig` — persist active `DynamicConfig` to internal flash
 12. `ResetDefaults` — restore factory Corne defaults (RAM + flash)
-13. `SetOutputMode(OutputMode)`
+13. `SetOutputMode(OutputMode)` — a dongle answers `Unsupported` to `Auto`, because it types only to the computer chosen. On a dongle, held keys are let go on the computer it leaves
 14. `EnterBootloader(Component)` — reboot one board into its UF2 bootloader. `NotConnected` if it cannot be reached; nothing reboots then. The board answering replies before it reboots. Firmware built before the target was added takes no payload and rejects this with `CodecError`
 15. `GetDiagnostics` — optional; existing firmware can reject this with `CodecError` or `Unsupported`. Do not change the v1 status or identity layouts.
-16. `GetReconnectDiagnostics` — optional in the same way: firmware without it answers `CodecError`, and the dongle (no host radio) answers `Unsupported`. Reading it is not activity.
+16. `GetReconnectDiagnostics` — optional in the same way: firmware without it answers `CodecError`, and a dongle built before it had Bluetooth computers answers `Unsupported`. Reading it is not activity.
 17. `GetStatusWithBattery` — optional read of cached measurements. Use this instead of polling twice. On `CodecError` or `Unsupported`, use `GetStatus` for the rest of the connection.
 18. `GetComponents` — read which boards are connected
 19. `GetDisplay` — read the display settings; answered with `Display`
