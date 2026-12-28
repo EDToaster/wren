@@ -272,7 +272,8 @@ fn bird(cx: &Cx<'_>, s: &mut Scene, bays: &Bays) {
             _ => flip,
         };
     }
-    if cx.model.link() == HostLink::Connecting && cx.blink(160) {
+    // It flutters when a connection starts, then waits quietly.
+    if cx.model.link() == HostLink::Connecting && cx.fresh(cx.link_age) && cx.blink(160) {
         y -= FLUTTER;
     }
     if cx.keys != 0 {
@@ -394,7 +395,7 @@ fn host_line(cx: &Cx<'_>, s: &mut Scene, host: u8, x: i16, bright: bool) {
             t,
         );
     } else if link == HostLink::Connecting {
-        parts::dots(cx, s, (at + GAP, ROUTE_BASE), CREAM, MOSS);
+        parts::dots(cx, s, (at + GAP, ROUTE_BASE), (CREAM, MOSS), link);
     }
 }
 

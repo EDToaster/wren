@@ -23,6 +23,9 @@ const LOST_MS: u64 = 4_000;
 /// A low battery warning ends only above this level, so it does not
 /// flicker at the threshold.
 const RECOVERED: u8 = Battery::LOW + 5;
+/// How long a lasting state (connecting, a warning) may animate before it
+/// holds still.
+const FRESH_MS: u64 = 3_000;
 /// Between animation frames.
 const FRAME_MS: u64 = 33;
 /// Typing speed is averaged over this many half seconds.
@@ -126,6 +129,10 @@ pub struct Cx<'a> {
     pub host_age: u64,
     /// Milliseconds since the finger last went down.
     pub touch_age: u64,
+    /// Milliseconds since the computer, or the link of any computer, changed.
+    pub link_age: u64,
+    /// Milliseconds since `alert` changed.
+    pub alert_age: u64,
     now: u64,
     wake: Cell<u64>,
 }
@@ -167,6 +174,17 @@ impl Cx<'_> {
         let t = self.now % every;
         self.wake_in(if t < on { on - t } else { every - t });
         t < on
+    }
+
+    /// Whether a state that began `age` ms ago, such as `link_age` or
+    /// `alert_age`, is new enough to animate. Asks for a frame when it stops
+    /// being so, for the still picture.
+    pub fn fresh(&self, age: u64) -> bool {
+        if age >= FRESH_MS {
+            return false;
+        }
+        self.wake_in(FRESH_MS - age);
+        true
     }
 
     /// The layer is locked from the screen rather than held on a key.
@@ -251,14 +269,16 @@ pub struct Ui {
     opened_at: u64,
     peek_until: u64,
     halves: [HalfWatch; 2],
-    /// The warning last drawn.
+    /// The warning last drawn, and when it changed.
     shown_alert: Option<Alert>,
+    alert_at: u64,
     flash: (u64, u64),
     presses: [u8; WPM_SLOTS],
     press_slot: u64,
     last_layer: u8,
     layer_at: u64,
     host_at: u64,
+    link_at: u64,
     touch_at: u64,
     active_at: u64,
     /// Backlight in percent, and minutes idle before it turns off (0: never).
@@ -290,6 +310,7 @@ impl Ui {
             peek_until: 0,
             halves: [HalfWatch::default(); 2],
             shown_alert: None,
+            alert_at: 0,
             flash: (0, 0),
             presses: [0; WPM_SLOTS],
             press_slot: 0,
@@ -297,6 +318,7 @@ impl Ui {
             // Far enough back that nothing animates at boot.
             layer_at: 0,
             host_at: 0,
+            link_at: 0,
             touch_at: 0,
             active_at: 0,
             brightness: 80,
@@ -350,6 +372,11 @@ impl Ui {
         }
         if model.host != old.host {
             self.host_at = now;
+        }
+        if model.host != old.host
+            || (model.hosts.iter().zip(&old.hosts)).any(|(a, b)| a.link != b.link)
+        {
+            self.link_at = now;
         }
         if model.keys != old.keys
             || model.layer != old.layer
@@ -663,8 +690,11 @@ impl Ui {
             self.close();
         }
         let alert = self.alert(now);
-        if topic(alert) != topic(self.shown_alert) && alert.is_some() {
-            self.active_at = now;
+        if topic(alert) != topic(self.shown_alert) {
+            self.alert_at = now;
+            if alert.is_some() {
+                self.active_at = now;
+            }
         }
         self.shown_alert = alert;
         if self.backlight(now) == 0 {
@@ -704,6 +734,8 @@ impl Ui {
             layer_age: since(now, self.layer_at),
             host_age: since(now, self.host_at),
             touch_age: since(now, self.touch_at),
+            link_age: since(now, self.link_at),
+            alert_age: since(now, self.alert_at),
             now,
             wake: Cell::new(u64::MAX),
         };
@@ -808,6 +840,8 @@ mod tests {
             layer_age: 0,
             host_age: 0,
             touch_age: 0,
+            link_age: 0,
+            alert_age: 0,
             now,
             wake: Cell::new(u64::MAX),
         }
@@ -821,5 +855,16 @@ mod tests {
         assert!(!cx.pulse(0, 10));
         assert!(!cx.pulse(100, 0));
         assert_eq!(cx.wake.get(), u64::MAX);
+    }
+
+    #[test]
+    fn a_fresh_state_asks_for_the_frame_where_it_stops() {
+        let model = Model::default();
+        let soon = cx(&model, 10_000);
+        assert!(soon.fresh(FRESH_MS - 500));
+        assert_eq!(soon.wake.get(), 10_500);
+        let later = cx(&model, 10_000);
+        assert!(!later.fresh(FRESH_MS));
+        assert_eq!(later.wake.get(), u64::MAX);
     }
 }

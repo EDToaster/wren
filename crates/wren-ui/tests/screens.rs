@@ -107,16 +107,24 @@ fn partial_and_full_repaints_agree() {
     });
 }
 
+/// Wakes and repainted pixels allowed in a minute at rest.
+const REST: (usize, usize) = (90, 400_000);
+/// The same while pairing, which ends within a minute and has someone
+/// watching.
+const PAIRING: (usize, usize) = (150, 1_000_000);
+
 #[test]
-fn an_idle_screen_rests() {
-    screens(|name, i| {
-        let mut rig = Rig::new(i, &typical());
+fn every_state_rests() {
+    each(|name, mut rig| {
+        let model = rig.ui.model();
+        let pairing = model.hosts.iter().any(|h| h.link == HostLink::Pairing);
+        let (most_wakes, most_pixels) = if pairing { PAIRING } else { REST };
         rig.take_painted();
         let wakes = rig.run(60_000);
-        assert!(wakes <= 90, "{name}: woke {wakes} times in a quiet minute");
+        let pixels = rig.take_painted();
         assert!(
-            rig.take_painted() < 400_000,
-            "{name}: painted too much in a quiet minute"
+            wakes <= most_wakes && pixels < most_pixels,
+            "{name}: woke {wakes} times and painted {pixels} px in a quiet minute"
         );
     });
 }

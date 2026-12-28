@@ -14,6 +14,9 @@ const INK: Color = Color::hex(0x141210);
 const PAPER: Color = Color::hex(0xf6f1e3);
 const MINT: Color = Color::hex(0x67d59c);
 const GOLD: Color = Color::hex(0xf4a838);
+/// Pairing lasts a minute at most, with someone watching, so it may keep
+/// blinking, slowly.
+const PAIR_BLINK: u64 = 500;
 const RED: Color = Color::hex(0xff6861);
 const DARK_RED: Color = Color::hex(0xb31616);
 const CREAM: Color = Color::hex(0xfff0c4);

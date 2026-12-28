@@ -34,11 +34,14 @@ Open the printed address, choose **Demo mode → Screen**, then pick the picture
 - `cx.blink(ms: u64) -> bool`: `false` for `ms`, then `true` for `ms`, and so on. It wakes the screen at each change. `blink(0)` is always `false`.
 - `cx.pulse(every: u64, on: u64) -> bool`: `true` for the first `on` ms of every `every` ms, such as an eye that blinks now and then. It wakes the screen twice each `every`. `pulse(0, _)` and `pulse(_, 0)` are always `false`.
 
+Some states last for hours: a computer that is connecting, or a warning about a half. Animate them only while `cx.fresh(age)` is `true`, for the first 3 seconds, then show a still picture that says the same thing, such as lit dots or a gold light. Pass `cx.link_age` (since the computer or any computer's link changed) or `cx.alert_age` (since `cx.alert` changed). `fresh` asks for a frame when it turns `false`.
+
+Pairing ends within a minute and someone is watching, so it may keep a slow animation, changing at most twice a second.
 
 ## Stay within the limits
 
-The panel is 280 × 240 with 43 px corners. Use at most 128 drawing items, 16 targets and 20 ASCII bytes per text item. Keep touch areas at least 56 × 56 px. Use `cx.tween` for a short transition; only call `blink` or `pulse` while needed. At rest, allow at most 90 wakes and fewer than 400,000 repainted pixels per minute. A dark panel must stay asleep until input.
+The panel is 280 × 240 with 43 px corners. Use at most 128 drawing items, 16 targets and 20 ASCII bytes per text item. Keep touch areas at least 56 × 56 px. At rest, in every state, allow at most 90 wakes and fewer than 400,000 repainted pixels per minute. While a computer is pairing, allow at most 150 wakes and fewer than 1,000,000 pixels per minute. A dark panel must stay asleep until input or a new warning.
 
-The [shared tests](../../crates/wren-ui/tests/screens.rs) check these limits, text collisions and corner clipping, partial versus full painting, taps, holds, swipes, pairing, warnings and wake-up. Inspect the pictures for legibility too.
+The [shared tests](../../crates/wren-ui/tests/screens.rs) check these limits in every state, text collisions and corner clipping, partial versus full painting, taps, holds, swipes, pairing, warnings and wake-up. Inspect the pictures for legibility too.
 
 To use your design on the keyboard, build and flash the dongle firmware with your new entry. Hold the computer area for about a second to cycle designs, or use **Screen → Apply to keyboard → Save to Flash** in the matching configurator.
