@@ -63,6 +63,7 @@ Get the UF2 files from the `wren-corne-uf2` artifact of a CI run on `main`, or b
 | Dongle | `xiao_dongle_screen.uf2` |
 | Left half | `xiao_left_satellite.uf2`, or `corne_left_satellite.uf2` on a nice!nano |
 | Right half | `xiao_right.uf2`, or `corne_right.uf2` on a nice!nano |
+| Either half, once, to clear old pairings | `xiao_forget_split_bonds.uf2`, or `forget_split_bonds.uf2` on a nice!nano |
 
 ```sh
 cd firmware
@@ -72,9 +73,12 @@ python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/releas
 # Left half on a XIAO
 cargo build --release --features xiao-ble,left-satellite --bin corne_right
 python3 ../tools/elf2uf2.py --board xiao-ble target/thumbv7em-none-eabihf/release/corne_right ../dist/xiao_left_satellite.uf2
+# Left half on a nice!nano; add rc-clock to the features if the board needs it
+cargo build --release --features left-satellite --bin corne_right
+python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_right ../dist/corne_left_satellite.uf2
 ```
 
 1. The dongle starts with the factory keymap, and there is no export or import yet. If you changed yours, note it down from the configurator before flashing the half that holds it.
-2. Halves that were paired with each other remember it. Clear that on both first; see [Replace a bonded split peer](../../firmware/BRINGUP.md#replace-a-bonded-split-peer).
+2. Halves that were paired with each other remember it. On each half, flash the image that clears old pairings and wait for the board to return to its bootloader drive. It keeps the keymap and the computers; see [Replace a bonded split peer](../../firmware/BRINGUP.md#replace-a-bonded-split-peer).
 3. Double-tap reset on each board and copy its UF2 to the drive that appears.
 4. Plug in the dongle and turn on both halves. Set the keymap and the names in the configurator, then **Save to Flash**.
