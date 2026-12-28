@@ -678,12 +678,21 @@ describe("MockWrenTransport end-to-end", () => {
     expect(woken.split.subrate_factor).toBe(1);
   });
 
+  it("allows only explicit outputs on the dongle", async () => {
+    const { c } = await connect();
+    await c.setOutputMode("Ble");
+    await expect(c.setOutputMode("Auto")).rejects.toMatchObject({ error: "Unsupported" });
+    expect((await c.status()).output_mode).toBe("Ble");
+    await c.setOutputMode("Usb");
+    expect((await c.status()).output_mode).toBe("Usb");
+  });
+
   it("answers EnterBootloader then drops the link", async () => {
     const t = new MockWrenTransport({ simulatePower: false });
     await t.connect();
     const reasons: string[] = [];
     t.onDisconnect((r) => reasons.push(r));
-    await new WrenClient(t).enterBootloader("Left");
+    await new WrenClient(t).enterBootloader("Dongle");
     await new Promise((r) => setTimeout(r, 0));
     expect(t.connected).toBe(false);
     expect(reasons).toHaveLength(1);
@@ -693,14 +702,16 @@ describe("MockWrenTransport end-to-end", () => {
     const t = new MockWrenTransport({ simulatePower: false });
     await t.connect();
     const c = new WrenClient(t);
-    expect(await c.components()).toEqual({ local: "Left", left: true, right: true });
+    expect(await c.components()).toEqual({ local: "Dongle", left: true, right: true });
     await c.enterBootloader("Right");
     await new Promise((r) => setTimeout(r, 0));
     expect(t.connected).toBe(true);
-    expect((await c.status()).split_connected).toBe(false);
-    expect(await c.components()).toEqual({ local: "Left", left: true, right: false });
+    expect(await c.status()).toMatchObject({ split_connected: true, central_battery_mv: 4103, peripheral_battery_mv: 0, peripheral_battery_pct: 255 });
+    expect(await c.components()).toEqual({ local: "Dongle", left: true, right: false });
     await expect(c.enterBootloader("Right")).rejects.toMatchObject({ error: "NotConnected" });
-    await expect(c.enterBootloader("Dongle")).rejects.toMatchObject({ error: "NotConnected" });
+    await c.enterBootloader("Left");
+    expect(await c.status()).toMatchObject({ split_connected: false, central_battery_mv: 0, central_battery_pct: 255 });
+    expect((await c.getDiagnostics())?.split.connected).toBe(false);
     expect(t.connected).toBe(true);
   });
 });

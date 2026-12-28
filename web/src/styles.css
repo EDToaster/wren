@@ -295,6 +295,16 @@ h2,
   color: var(--text);
 }
 
+.pending-screen {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: middle;
+}
+
 .tab.active {
   color: var(--text);
   font-weight: 600;

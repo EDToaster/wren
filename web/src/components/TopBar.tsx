@@ -19,26 +19,29 @@ const POWER_LABEL: Record<PowerState, string> = {
   CoordinatedSleep: "Sleeping",
 };
 
-function Battery({ label, pct, mv = 0 }: { label: string; pct: number; mv?: number }) {
+function Battery({ side, pct, mv = 0 }: { side: "Left" | "Right"; pct: number; mv?: number }) {
   const unknown = pct === BATTERY_UNKNOWN || pct > 100;
   const tone = unknown ? "neutral" : pct <= 15 ? "bad" : pct <= 35 ? "warn" : "good";
   const title = mv > 0
-    ? `${label} half · Last measured voltage. USB power can affect this reading.`
-    : `${label} half battery`;
+    ? `${side} half · Last measured voltage. USB power can affect this reading.`
+    : `${side} half battery${unknown ? " · No reading" : ""}`;
   const level = unknown ? (mv > 0 ? "" : "—") : `${pct}%`;
   return (
     <Badge tone={tone} title={title}>
       <span className="batt" aria-hidden="true">
         <span className="batt-fill" style={{ width: unknown ? 0 : `${pct}%` }} />
       </span>
-      {label} {level}
+      {side[0]} {level}
       {mv > 0 && <span className="battery-mv">{unknown ? "" : "· "}{mv} mV</span>}
     </Badge>
   );
 }
 
 function StatusBadges({ status }: { status: DeviceStatus }) {
-  const { setOutputMode } = useDevice();
+  const { config, setOutputMode } = useDevice();
+  const dongle = config?.local === "Dongle";
+  // A dongle reports whether ANY satellite is up, and the lowest connected subrate.
+  const offline = dongle ? "Both halves offline" : "Right offline";
   const subrateMs = SPLIT_BASE_INTERVAL_MS * Math.max(1, status.split_subrate_factor);
   return (
     <div className="status-badges">
@@ -51,22 +54,18 @@ function StatusBadges({ status }: { status: DeviceStatus }) {
         onChange={(m) => void setOutputMode(m)}
         ariaLabel="Output mode"
         options={[
-          { value: "Auto", label: "Auto", title: "USB when VBUS is present, otherwise BLE" },
+          ...(dongle ? [] : [{ value: "Auto" as const, label: "Auto", title: "USB when VBUS is present, otherwise BLE" }]),
           { value: "Usb", label: "USB" },
-          { value: "Ble", label: `BLE${status.output_mode === "Ble" || status.ble_connected ? ` ${status.active_bt_profile}` : ""}` },
+          { value: "Ble", label: `BLE${status.output_mode === "Ble" || status.ble_connected ? ` ${status.active_bt_profile + 1}` : ""}` },
         ]}
       />
-      <Battery label="L" pct={status.central_battery_pct} mv={status.central_battery_mv} />
-      <Battery
-        label="R"
-        pct={status.split_connected ? status.peripheral_battery_pct : BATTERY_UNKNOWN}
-        mv={status.split_connected ? status.peripheral_battery_mv : 0}
-      />
+      <Battery side="Left" pct={status.central_battery_pct} mv={status.central_battery_mv} />
+      <Battery side="Right" pct={status.peripheral_battery_pct} mv={status.peripheral_battery_mv} />
       <Badge
         tone={status.split_connected ? "neutral" : "bad"}
-        title={status.split_connected ? `Split link subrate factor ${status.split_subrate_factor} → ${subrateMs.toFixed(1)} ms effective interval` : "Peripheral half not connected"}
+        title={!status.split_connected ? offline : dongle ? "At least one half connected. Fastest connected split link." : "Right half connected"}
       >
-        {status.split_connected ? `Split ×${status.split_subrate_factor} · ${subrateMs.toFixed(1)} ms` : "Split offline"}
+        {status.split_connected ? `${dongle ? "Fastest split" : "Split"} ×${status.split_subrate_factor} · ${subrateMs.toFixed(1)} ms` : offline}
       </Badge>
     </div>
   );
@@ -80,7 +79,7 @@ export function TopBar() {
   const dirty = !!status?.config_dirty;
   const [components, setComponents] = useState<Components | null>(null);
 
-  // Read when the menu opens rather than on the status poll: nothing else needs it.
+  // Which halves are connected can change since the initial read.
   const onMenuToggle = async (open: boolean) => setComponents(open ? await readComponents() : null);
 
   const rebootToBootloader = (button: HTMLElement, component: Component, local: boolean) => {
