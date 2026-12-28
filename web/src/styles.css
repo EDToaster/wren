@@ -1660,6 +1660,8 @@ input[type="range"] {
   margin: 8px auto;
   box-shadow: 0 0 0 6px var(--ink), 0 9px 0 rgb(30 26 23 / 0.15);
   touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
   user-select: none;
   cursor: pointer;
   outline-offset: 9px;

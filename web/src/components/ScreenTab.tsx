@@ -46,7 +46,7 @@ export function ScreenTab({ display, layers }: { display: DeviceConfig["display"
         <section className="subcard screen-preview">
           <div className="field-head">
             <h3>Preview</h3>
-            <select className="select" aria-label="Preview state" value={preset} disabled={!sim}
+            <select className="select" aria-label="Preview state" value={preset} disabled={!sim || !screens[draft.screen]}
               onChange={(e) => setPreset(Number(e.target.value))}>
               {PRESETS.map((name, i) => <option key={name} value={i}>{name}</option>)}
             </select>
