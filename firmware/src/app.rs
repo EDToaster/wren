@@ -65,6 +65,8 @@ async fn disconnect(stack: &BleStack<'_>) {
 
 /// No await after releasing MPSL: its executor task cannot run again.
 async fn shutdown(stack: BleStack<'static>, mut pins: MatrixPins) -> ! {
+    #[cfg(feature = "screen")]
+    crate::screen::shutdown().await;
     drop(stack); // SoftdeviceController::drop calls sdc_disable()
     // For an explicit SleepNow key, arming HIGH before release would reset
     // immediately in a loop. Wait on PORT (not polling) with the radio off.

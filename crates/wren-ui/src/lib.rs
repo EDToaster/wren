@@ -15,6 +15,7 @@ mod color;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod model;
+pub mod panel;
 mod scene;
 pub mod screens;
 mod ui;
