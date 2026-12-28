@@ -300,6 +300,113 @@ fn an_unknown_design_falls_back() {
     assert_eq!(ui.screen(), 0);
 }
 
+fn go_dark(name: &str, rig: &mut Rig) {
+    rig.run(11 * 60_000);
+    assert_eq!(rig.ui.backlight(rig.now), 0, "{name}: still lit");
+}
+
+#[test]
+fn a_dismissed_low_battery_stays_dismissed_until_it_recovers() {
+    screens(|name, i| {
+        let alert = |r: &Rig| find(r, |t| *t == Target::Alert);
+        let mut m = typical();
+        m.halves[0] = Half::Linked(Some(15));
+        let mut rig = Rig::new(i, &m);
+        let area = alert(&rig).unwrap_or_else(|| panic!("{name}: no warning"));
+        rig.tap_in(area);
+        go_dark(name, &mut rig);
+        for half in [
+            Half::Linked(Some(16)),
+            Half::Linked(Some(15)),
+            Half::Asleep,
+            Half::Linked(None),
+            Half::Linked(Some(14)),
+        ] {
+            m.halves[0] = half;
+            rig.set(&m);
+            rig.run(5_000);
+            assert_eq!(
+                rig.ui.backlight(rig.now),
+                0,
+                "{name}: {half:?} lit the screen"
+            );
+        }
+        m.halves[0] = Half::Linked(Some(60));
+        rig.set(&m);
+        m.halves[0] = Half::Linked(Some(15));
+        rig.set(&m);
+        assert!(
+            rig.ui.backlight(rig.now) > 0,
+            "{name}: a new low did not wake it"
+        );
+        assert!(alert(&rig).is_some(), "{name}: a new low did not warn");
+    });
+}
+
+#[test]
+fn a_low_battery_warning_does_not_flicker_at_the_threshold() {
+    screens(|name, i| {
+        let alert = |r: &Rig| find(r, |t| *t == Target::Alert);
+        let mut m = typical();
+        m.halves[1] = Half::Linked(Some(15));
+        let mut rig = Rig::new(i, &m);
+        for p in [16, 15, 16, 20] {
+            m.halves[1] = Half::Linked(Some(p));
+            rig.set(&m);
+            assert!(alert(&rig).is_some(), "{name}: gone at {p}%");
+        }
+        m.halves[1] = Half::Linked(Some(30));
+        rig.set(&m);
+        assert_eq!(alert(&rig), None, "{name}: still there after charging");
+    });
+}
+
+#[test]
+fn a_dark_screen_lights_only_for_a_warning_it_shows() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        go_dark(name, &mut rig);
+        let mut lost = typical();
+        lost.halves[1] = Half::Lost;
+        rig.set(&lost);
+        rig.run(1_000);
+        rig.set(&typical());
+        rig.run(10_000);
+        assert_eq!(rig.ui.backlight(rig.now), 0, "{name}: a dropout lit it");
+        rig.set(&lost);
+        rig.run(3_000);
+        assert_eq!(
+            rig.ui.backlight(rig.now),
+            0,
+            "{name}: lit before the warning"
+        );
+        rig.run(2_000);
+        assert!(
+            rig.ui.backlight(rig.now) > 0,
+            "{name}: the warning stayed dark"
+        );
+        assert!(find(&rig, |t| *t == Target::Alert).is_some(), "{name}");
+    });
+}
+
+#[test]
+fn a_dismissed_lost_half_stays_dismissed_until_it_links() {
+    screens(|name, i| {
+        let alert = |r: &Rig| find(r, |t| *t == Target::Alert);
+        let mut m = typical();
+        m.halves[0] = Half::Lost;
+        let mut rig = Rig::new(i, &m);
+        let area = alert(&rig).unwrap_or_else(|| panic!("{name}: no warning"));
+        rig.tap_in(area);
+        for half in [Half::Searching, Half::Asleep, Half::Lost] {
+            m.halves[0] = half;
+            rig.set(&m);
+            rig.run(5_000);
+            assert_eq!(alert(&rig), None, "{name}: back after {half:?}");
+        }
+    });
+}
+
 #[test]
 fn the_layer_in_use_shows_even_above_the_layers_with_keys() {
     screens(|name, i| {

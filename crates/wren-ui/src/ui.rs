@@ -20,6 +20,9 @@ const PEEK_MS: u64 = 3_200;
 const KEY_MS: u64 = 90;
 /// A half that drops out briefly is not worth a warning.
 const LOST_MS: u64 = 4_000;
+/// A low battery warning ends only above this level, so it does not
+/// flicker at the threshold.
+const RECOVERED: u8 = Battery::LOW + 5;
 /// Between animation frames.
 const FRAME_MS: u64 = 33;
 /// Typing speed is averaged over this many half seconds.
@@ -182,10 +185,56 @@ struct Finger {
     spent: bool,
 }
 
+/// Warnings about one half.
 #[derive(Clone, Copy, Default)]
 struct HalfWatch {
     lost_at: Option<u64>,
-    dismissed: bool,
+    /// The warning about losing it was dismissed; until it links again.
+    lost_dismissed: bool,
+    /// Last known level while the battery is low, until it recovers.
+    low: Option<u8>,
+    /// The low battery warning was dismissed; until it recovers.
+    low_dismissed: bool,
+}
+
+impl HalfWatch {
+    fn update(&mut self, half: Half, now: u64) {
+        if half == Half::Lost {
+            self.lost_at.get_or_insert(now);
+        } else {
+            self.lost_at = None;
+        }
+        if let Half::Linked(level) = half {
+            self.lost_dismissed = false;
+            match level {
+                Some(p) if p <= Battery::LOW || (self.low.is_some() && p <= RECOVERED) => {
+                    self.low = Some(p);
+                }
+                Some(_) => {
+                    self.low = None;
+                    self.low_dismissed = false;
+                }
+                // Asleep, searching or an unknown level changes nothing.
+                None => {}
+            }
+        }
+    }
+
+    fn lost(&self, now: u64) -> bool {
+        !self.lost_dismissed && self.lost_at.is_some_and(|t| now >= t + LOST_MS)
+    }
+
+    fn low(&self) -> Option<u8> {
+        self.low.filter(|_| !self.low_dismissed)
+    }
+}
+
+/// What a warning is about, whatever the level.
+fn topic(alert: Option<Alert>) -> Option<(Side, AlertKind)> {
+    alert.map(|a| match a.kind {
+        AlertKind::Low(_) => (a.side, AlertKind::Low(0)),
+        kind => (a.side, kind),
+    })
 }
 
 /// The screen of one dongle: feed it the model and touches, then paint.
@@ -202,6 +251,8 @@ pub struct Ui {
     opened_at: u64,
     peek_until: u64,
     halves: [HalfWatch; 2],
+    /// The warning last drawn.
+    shown_alert: Option<Alert>,
     flash: (u64, u64),
     presses: [u8; WPM_SLOTS],
     press_slot: u64,
@@ -238,6 +289,7 @@ impl Ui {
             opened_at: 0,
             peek_until: 0,
             halves: [HalfWatch::default(); 2],
+            shown_alert: None,
             flash: (0, 0),
             presses: [0; WPM_SLOTS],
             press_slot: 0,
@@ -306,23 +358,8 @@ impl Ui {
         {
             self.active_at = now;
         }
-        for (i, watch) in self.halves.iter_mut().enumerate() {
-            let (was, is) = (self.model.halves[i], model.halves[i]);
-            if is == Half::Lost {
-                watch.lost_at.get_or_insert(now);
-            } else {
-                watch.lost_at = None;
-            }
-            // A new problem, or the end of one, warns afresh.
-            let bad = |h: Half| {
-                matches!(h, Half::Lost) as u8 + 2 * matches!(h.battery(), Battery::Low(_)) as u8
-            };
-            if bad(was) != bad(is) {
-                watch.dismissed = false;
-                if bad(is) != 0 {
-                    self.active_at = now;
-                }
-            }
+        for (watch, half) in self.halves.iter_mut().zip(model.halves) {
+            watch.update(half, now);
         }
         self.model.clone_from(model);
     }
@@ -549,49 +586,53 @@ impl Ui {
                 }
             }
             Some(Target::Host(_)) | None => {}
-            Some(Target::Alert) => {
-                if let Some(a) = self.alert(self.active_at) {
-                    self.halves[a.side as usize].dismissed = true;
-                    if a.kind == AlertKind::BothLost {
-                        self.halves = self.halves.map(|w| HalfWatch {
-                            dismissed: true,
-                            ..w
-                        });
-                    }
-                }
-            }
+            Some(Target::Alert) => self.dismiss(),
             Some(Target::Send(c)) => self.send(c),
         }
     }
 
+    /// The warning to show: a lost half first, then a low battery.
     fn alert(&self, now: u64) -> Option<Alert> {
         let sides = [Side::Left, Side::Right];
-        let find = |want_lost: bool| {
-            sides.into_iter().find_map(|side| {
-                let (half, watch) = (self.model.halves[side as usize], self.halves[side as usize]);
-                let kind = match (half, half.battery()) {
-                    (Half::Lost, _)
-                        if want_lost && watch.lost_at.is_some_and(|t| now >= t + LOST_MS) =>
-                    {
-                        AlertKind::Lost
-                    }
-                    (_, Battery::Low(p)) if !want_lost => AlertKind::Low(p),
-                    _ => return None,
-                };
-                (!watch.dismissed).then_some(Alert { side, kind })
-            })
-        };
-        let lost = find(true).map(|a| Alert {
-            kind: if (self.halves.iter())
-                .all(|w| !w.dismissed && w.lost_at.is_some_and(|t| now >= t + LOST_MS))
-            {
-                AlertKind::BothLost
-            } else {
-                a.kind
-            },
-            ..a
+        if self.halves.iter().all(|w| w.lost(now)) {
+            return Some(Alert {
+                side: Side::Left,
+                kind: AlertKind::BothLost,
+            });
+        }
+        let lost = sides
+            .into_iter()
+            .find(|s| self.halves[*s as usize].lost(now));
+        let lost = lost.map(|side| Alert {
+            side,
+            kind: AlertKind::Lost,
         });
-        lost.or_else(|| find(false))
+        lost.or_else(|| {
+            sides.into_iter().find_map(|side| {
+                let p = self.halves[side as usize].low()?;
+                (self.model.halves[side as usize] != Half::Lost).then_some(Alert {
+                    side,
+                    kind: AlertKind::Low(p),
+                })
+            })
+        })
+    }
+
+    /// Hides the warning on show until its problem ends.
+    fn dismiss(&mut self) {
+        let Some(a) = self.alert(self.active_at) else {
+            return;
+        };
+        let watch = &mut self.halves[a.side as usize];
+        match a.kind {
+            AlertKind::Low(_) => watch.low_dismissed = true,
+            AlertKind::Lost => watch.lost_dismissed = true,
+            AlertKind::BothLost => {
+                for w in &mut self.halves {
+                    w.lost_dismissed = true;
+                }
+            }
+        }
     }
 
     /// Backlight in percent. It is off while the computer sleeps, while
@@ -621,9 +662,20 @@ impl Ui {
         {
             self.close();
         }
+        let alert = self.alert(now);
+        if topic(alert) != topic(self.shown_alert) && alert.is_some() {
+            self.active_at = now;
+        }
+        self.shown_alert = alert;
         if self.backlight(now) == 0 {
-            // Nobody can see it: no redraws until something happens.
-            return None;
+            // Nobody can see it: no redraws until something happens, or a
+            // lost half is due a warning.
+            let due = self.halves.iter().filter(|w| !w.lost_dismissed);
+            return due
+                .filter_map(|w| w.lost_at)
+                .map(|t| t + LOST_MS)
+                .filter(|t| *t > now)
+                .min();
         }
         self.age_presses(now);
         let typed: u32 = self.presses.iter().map(|n| u32::from(*n)).sum();
@@ -640,7 +692,7 @@ impl Ui {
             finger: self.finger.as_ref().map(|f| f.now),
             drag: self.drag(),
             peek,
-            alert: self.alert(now),
+            alert,
             keys: self.model.keys | if now < self.flash.1 { self.flash.0 } else { 0 },
             // Five keys to a word, over five seconds; a stray key is not typing.
             wpm: if typed < 3 {
