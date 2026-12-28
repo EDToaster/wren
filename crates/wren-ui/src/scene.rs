@@ -532,23 +532,42 @@ impl Scene {
         color: Color,
         text: &str,
     ) -> i16 {
+        self.text_fit_with(fonts, max, at, align, color, text, 0, 1)
+    }
+
+    /// [`Scene::text_fit`] with the spacing and scale of [`Scene::text_with`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_fit_with(
+        &mut self,
+        fonts: &[&'static Font],
+        max: i16,
+        at: (i16, i16),
+        align: Align,
+        color: Color,
+        text: &str,
+        spacing: i8,
+        scale: u8,
+    ) -> i16 {
         let Some(&last) = fonts.last() else { return 0 };
-        if let Some(font) = fonts.iter().find(|f| f.width(text, 0, 1) <= max) {
-            return self.text(font, at, align, color, text);
+        if let Some(font) = fonts.iter().find(|f| f.width(text, spacing, scale) <= max) {
+            return self.text_with(font, at, align, color, text, spacing, scale);
+        }
+        if last.width("..", spacing, scale) > max {
+            return 0;
         }
         let mut cut = heapless::String::<MAX_TEXT>::new();
         for c in text.chars() {
             let mut next = cut.clone();
             if next.push(c).is_err()
                 || next.push_str("..").is_err()
-                || last.width(&next, 0, 1) > max
+                || last.width(&next, spacing, scale) > max
             {
                 break;
             }
             let _ = cut.push(c);
         }
         let _ = cut.push_str("..");
-        self.text(last, at, align, color, &cut)
+        self.text_with(last, at, align, color, &cut, spacing, scale)
     }
 
     /// Soft-edged art in one colour, optionally mirrored.
@@ -728,5 +747,35 @@ impl Shown {
 
     pub(crate) fn is_clean(&self) -> bool {
         self.dirty.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitted_pixel_text_leaves_room_for_both_dots_at_the_drawn_scale() {
+        const DOT: Glyph = Glyph {
+            offset: 0,
+            w: 1,
+            h: 1,
+            x: 0,
+            top: 1,
+            advance: 32,
+        };
+        static FONT: Font = Font {
+            chars: b".A",
+            glyphs: &[DOT, DOT],
+            bits: &[0x80],
+            mono: true,
+            cap: 1,
+        };
+        let mut scene = Scene::new();
+        // At 3x, four advances of 6 px with three 2 px gaps just fit.
+        let width =
+            scene.text_fit_with(&[&FONT], 30, (0, 3), Align::Left, Color(1), "AAAAAA", 2, 3);
+        assert_eq!(width, 30);
+        assert_eq!(scene.texts().next(), Some((Rect::new(0, 0, 27, 3), "AA..")));
     }
 }
