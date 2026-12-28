@@ -33,7 +33,7 @@ use embassy_sync::watch::Receiver;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::Vec;
 use trouble_host::prelude::*;
-use wren_core::{AdvMode, ScanMode};
+use wren_core::{AdvMode, BondVerdict, ScanMode, bond_admits, bond_verdict};
 use wren_protocol::{
     SplitCentralCommand, SplitPeripheralEvent, decode_split_command, decode_split_event,
     encode_split_command, encode_split_event, reconcile_key_batch, uuid,
@@ -364,9 +364,12 @@ impl Guard {
         if self.locked {
             return false;
         }
-        if let Some(stored) = &self.stored
-            && stored.identity.match_identity(&conn.peer_identity()) == self.replacing
-        {
+        let peer = conn.peer_identity();
+        let stored = self
+            .stored
+            .as_ref()
+            .map(|s| s.identity.match_identity(&peer));
+        if !bond_admits(stored, self.replacing) {
             return false;
         }
         // Only an open slot creates bonds.
@@ -393,31 +396,28 @@ impl Guard {
                 .find(|bond| bond.identity.match_identity(&peer))
                 .cloned()
         });
-        match (self.stored.clone(), held) {
-            // The stored peer, while a new one is awaited.
-            (Some(stored), Some(held)) if stored == held && self.replacing => Trust::Failed,
-            (Some(stored), Some(held)) if stored == held => {
-                // Same identity and key as persisted. Without the marker
-                // level the link was encrypted by a pairing that left no
-                // bond behind, i.e. by someone borrowing the peer's address.
-                if self.fresh || level == SecurityLevel::EncryptedAuthenticated {
-                    Trust::Trusted
-                } else {
-                    Trust::Failed
+        let stored = self.stored.as_ref().map(|s| Some(s) == held.as_ref());
+        // Without the marker level, the stored identity and key were
+        // reached by a pairing that left no bond behind, i.e. by someone
+        // borrowing the peer's address.
+        let proven = self.fresh || level == SecurityLevel::EncryptedAuthenticated;
+        match bond_verdict(stored, held.is_some(), self.replacing, proven) {
+            BondVerdict::Pending => Trust::Pending,
+            BondVerdict::Trusted => Trust::Trusted,
+            BondVerdict::Adopt => match held {
+                Some(held) => self.adopt(stack, store, held).await,
+                None => Trust::Failed,
+            },
+            BondVerdict::Failed => {
+                // A new bond made here without a window: keep the stored one.
+                if let (Some(stored), Some(held)) = (&self.stored, held)
+                    && *stored != held
+                {
+                    let _ = stack.remove_bond_information(held.identity);
+                    let _ = stack.add_bond_information(stored.clone());
                 }
-            }
-            (Some(_), Some(held)) if self.replacing => self.adopt(stack, store, held).await,
-            (Some(stored), Some(held)) => {
-                // The peer paired again. Keep the persisted bond.
-                let _ = stack.remove_bond_information(held.identity);
-                let _ = stack.add_bond_information(stored);
                 Trust::Failed
             }
-            (Some(_), None) if self.replacing => Trust::Pending,
-            (Some(_), None) => Trust::Failed,
-            // Keys are still being distributed, or the peer refused to bond.
-            (None, None) => Trust::Pending,
-            (None, Some(held)) => self.adopt(stack, store, held).await,
         }
     }
 
