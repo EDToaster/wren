@@ -5,7 +5,8 @@
 use std::vec::Vec;
 
 use wren_protocol::{
-    KeyCode, Modifiers, OutputMode, SplitKeyEdge, key_batches, pressed_bit, reconcile_key_batch,
+    Action, ComboDef, ComboKeys, KeyCode, Modifiers, OutputMode, SplitKeyEdge, key_batches,
+    pressed_bit, reconcile_key_batch,
 };
 
 use super::*;
@@ -14,6 +15,11 @@ use crate::{CorneMatrixMap as Map, DynamicConfig, EngineOutputs, SplitHalf};
 const CTRL: u8 = 24;
 const C: u8 = 27;
 const W: u8 = 2;
+const Q: u8 = 1;
+const F: u8 = 16;
+const Z: u8 = 25;
+const X: u8 = 26;
+const MO_NUM: u8 = 37;
 
 /// Where reports go: the USB host or a Bluetooth profile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,6 +137,12 @@ impl Desk {
         self.change(|desk| desk.target.replace(profile));
     }
 
+    /// Whether `key` is physically held, linked or not.
+    fn holds(&self, key: u8) -> bool {
+        let (half, row, col) = Map::matrix_position(key).unwrap();
+        self.physical[Self::side(half)] & pressed_bit(row, col) != 0
+    }
+
     fn side(half: SplitHalf) -> usize {
         match half {
             SplitHalf::Left => 0,
@@ -189,6 +201,30 @@ impl Desk {
     fn return_half(&mut self, half: SplitHalf) {
         self.linked[Self::side(half)] = Some(0);
         self.batch(half, &[]);
+    }
+
+    /// Time passes and the engine's timers run.
+    fn tick(&mut self, ms: u64) {
+        self.now += ms;
+        let out = self.engine.tick(self.now, &self.config);
+        self.deliver(out);
+    }
+
+    fn combo(&mut self, id: u8, keys: &[u8], action: Action) {
+        let combo = ComboDef {
+            id,
+            enabled: true,
+            layer_mask: ComboDef::ALL_LAYERS,
+            timeout_ms: 50,
+            keys: ComboKeys::from_slice(keys).unwrap(),
+            action,
+        };
+        self.config.set_combo(combo).unwrap();
+    }
+
+    /// Whether `port` was ever sent `code`.
+    fn got(&self, port: Port, code: KeyCode) -> bool {
+        self.sent.iter().any(|(p, r)| *p == port && has(r, code))
     }
 
     /// The last report `port` was sent.
@@ -496,17 +532,37 @@ fn a_key_let_go_while_its_half_was_away_in_a_gap_goes_to_the_next_computer() {
 }
 
 #[test]
-fn a_profile_switch_in_a_gap_on_bluetooth_lets_go_at_once() {
+fn a_key_let_go_while_its_half_is_away_is_not_held_again_when_the_computer_returns() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.set_usb(false);
+    desk.drop_half(SplitHalf::Left);
+    desk.set_usb(true);
+    desk.key(CTRL, false);
+    desk.return_half(SplitHalf::Left);
+    assert_eq!(desk.engine.current_report(), HidReport::EMPTY);
+}
+
+#[test]
+fn a_profile_switch_in_a_gap_on_bluetooth_forgets_the_keys_held() {
     let mut desk = Desk::new(OutputMode::Auto, false, true);
     desk.key(CTRL, true);
     desk.set_ble(false);
     desk.key(W, true);
     desk.select(OutputMode::Auto, 1);
-    assert!(!ctrl(&desk.engine.current_report()));
     // Profile 1's computer connects: it gets what was pressed in the gap.
     desk.set_ble(true);
     let report = desk.last(Port::Bt(1));
     assert!(has(&report, KeyCode::W) && !ctrl(&report));
+
+    let mut desk = Desk::new(OutputMode::Auto, false, true);
+    desk.key(CTRL, true);
+    desk.set_ble(false);
+    desk.select(OutputMode::Auto, 1);
+    desk.select(OutputMode::Auto, 0);
+    desk.set_ble(true);
+    desk.key(C, true);
+    assert!(!ctrl(&desk.last(Port::Bt(0))), "Ctrl stays let go");
 }
 
 #[test]
@@ -537,4 +593,324 @@ fn a_pairing_given_up_lets_go_of_the_keys_pressed_while_waiting() {
     desk.replace(0);
     desk.key(C, true);
     assert!(!desk.got_ctrl(Port::Bt(0), since));
+}
+
+#[test]
+fn a_key_released_in_a_gap_behind_an_undecided_hold_tap_is_not_stuck() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(CTRL, true);
+    desk.key(F, true);
+    desk.set_usb(false);
+    desk.key(CTRL, false);
+    desk.set_ble(true);
+    desk.key(F, false);
+    desk.tick(1_000);
+    assert_eq!(desk.engine.current_report(), HidReport::EMPTY);
+    assert_eq!(desk.last(Port::Bt(0)), HidReport::EMPTY);
+}
+
+#[test]
+fn a_layer_released_in_a_gap_behind_an_undecided_hold_tap_is_not_stuck() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(MO_NUM, true);
+    desk.key(F, true);
+    desk.set_usb(false);
+    desk.key(MO_NUM, false);
+    desk.set_ble(true);
+    desk.key(F, false);
+    desk.tick(1_000);
+    assert_eq!(desk.engine.active_layer_mask(), 1);
+}
+
+#[test]
+fn a_key_pressed_in_a_gap_behind_an_undecided_hold_tap_reaches_the_next_computer() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.key(F, true);
+    desk.set_usb(false);
+    desk.key(W, true);
+    desk.set_ble(true);
+    assert!(has(&desk.last(Port::Bt(0)), KeyCode::W));
+}
+
+#[test]
+fn a_combo_pressed_in_a_gap_reaches_the_next_computer() {
+    let mut desk = Desk::new(OutputMode::Auto, true, false);
+    desk.combo(
+        0,
+        &[Q, W],
+        Action::hold_tap(0, KeyCode::RALT, KeyCode::CAPS),
+    );
+    desk.set_usb(false);
+    desk.key(Q, true);
+    desk.key(W, true);
+    desk.set_ble(true);
+    desk.key(Q, false);
+    desk.key(W, false);
+    assert!(desk.got(Port::Bt(0), KeyCode::CAPS));
+}
+
+// ---------------------------------------------------------------------
+// Random sequences
+// ---------------------------------------------------------------------
+
+/// xorshift64*, so that a failing seed can be replayed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// What a key can put in a report: keyboard usages and modifier bits.
+#[derive(Clone, Default)]
+struct Sends {
+    usages: Vec<u16>,
+    mods: u8,
+}
+
+impl Sends {
+    fn add(&mut self, code: KeyCode, mods: Modifiers) {
+        match code.modifier_mask() {
+            Some(mask) => self.mods |= mask.bits(),
+            None => self.usages.push(code.0),
+        }
+        self.mods |= mods.bits();
+    }
+
+    /// `None` for actions this test leaves out.
+    fn of(action: Action) -> Option<Self> {
+        let mut sends = Self::default();
+        match action {
+            Action::NoOp | Action::Transparent | Action::MomentaryLayer(_) => {}
+            Action::Key { code, mods } if code.consumer_usage().is_none() => {
+                sends.add(code, mods);
+            }
+            Action::HoldTap {
+                hold_code,
+                hold_mods,
+                tap_code,
+                tap_mods,
+                ..
+            } => {
+                sends.add(hold_code, hold_mods);
+                sends.add(tap_code, tap_mods);
+            }
+            _ => return None,
+        }
+        Some(sends)
+    }
+
+    fn meets(&self, other: &Self) -> bool {
+        self.mods & other.mods != 0 || self.usages.iter().any(|u| other.usages.contains(u))
+    }
+
+    /// Whether all of `report` could come from these.
+    fn covers(&self, report: &HidReport) -> bool {
+        let overflow = (0..report.overflow.len() * 8)
+            .filter(|&u| report.overflow[u / 8] >> (u % 8) & 1 == 1)
+            .map(|u| u as u16);
+        let usages = report
+            .keys
+            .iter()
+            .filter(|&&k| k != 0)
+            .map(|&k| u16::from(k));
+        report.modifiers & !self.mods == 0
+            && usages.chain(overflow).all(|u| self.usages.contains(&u))
+    }
+
+    fn in_report(&self, report: &HidReport) -> bool {
+        report.modifiers & self.mods != 0
+            || self.usages.iter().any(|&u| {
+                report.keys.contains(&(u as u8))
+                    || report
+                        .overflow
+                        .get(usize::from(u / 8))
+                        .is_some_and(|b| b >> (u % 8) & 1 == 1)
+            })
+    }
+}
+
+/// Factory keys whose output no other of them shares, so that a report
+/// shows which key it came from, with what each can send through any
+/// layer or combo.
+fn distinct_keys(config: &DynamicConfig) -> Vec<(u8, Sends)> {
+    let mut chosen: Vec<(u8, Sends)> = Vec::new();
+    'key: for key in 0..config.key_count {
+        let mut sends = Sends::default();
+        for layer in &config.layers {
+            let Some(more) = Sends::of(layer[usize::from(key)]) else {
+                continue 'key;
+            };
+            sends.usages.extend(more.usages);
+            sends.mods |= more.mods;
+        }
+        if chosen.iter().all(|(_, other)| !sends.meets(other)) {
+            chosen.push((key, sends));
+        }
+    }
+    for combo in config.combos.iter().filter(|c| c.enabled) {
+        let extra = Sends::of(combo.action).unwrap();
+        assert!(chosen.iter().all(|(_, s)| !s.meets(&extra)));
+        for &key in combo.keys.as_slice() {
+            let (_, sends) = chosen.iter_mut().find(|(k, _)| *k == key).unwrap();
+            sends.usages.extend(&extra.usages);
+            sends.mods |= extra.mods;
+        }
+    }
+    chosen
+}
+
+/// Random typing, ticks, split dropouts and computers coming, going and
+/// being switched, in Auto between USB and two Bluetooth profiles.
+fn random_sequence(seed: u64) {
+    let mut rng = Rng(seed);
+    let mut desk = Desk::new(OutputMode::Auto, rng.below(2) == 0, rng.below(2) == 0);
+    desk.combo(
+        0,
+        &[Q, W],
+        Action::hold_tap(0, KeyCode::RALT, KeyCode::CAPS),
+    );
+    desk.combo(1, &[Z, X], Action::key(KeyCode::INSERT));
+    let keys = distinct_keys(&desk.config);
+    // A few keys each, so that undecided keys and gaps often meet.
+    let mut pool: Vec<u8> = keys.iter().map(|&(k, _)| k).collect();
+    pool.retain(|_| rng.below(4) == 0);
+    if pool.is_empty() {
+        pool.push(keys[0].0);
+    }
+    let mut ble = [desk.ble, rng.below(2) == 0];
+    // Per key held: the computer it was first sent to, `None` while it has
+    // not been sent anywhere yet.
+    let mut owner: [Option<Option<Port>>; 64] = [None; 64];
+    let mut trace = Vec::new();
+
+    let mut checked = 0;
+    for step in 0..400 {
+        let roll = rng.below(100);
+        let key = pool[rng.below(pool.len() as u64) as usize];
+        let (half, ..) = Map::matrix_position(key).unwrap();
+        let held = desk.holds(key);
+        let linked = desk.linked[Desk::side(half)].is_some();
+        let profile = rng.below(2) as u8;
+        let event = match roll {
+            0..45 => {
+                desk.key(key, !held);
+                owner[usize::from(key)] = match (held, linked) {
+                    (false, true) => Some(desk.port()),
+                    _ => None,
+                };
+                "key"
+            }
+            45..70 => {
+                desk.tick(rng.below(300));
+                "tick"
+            }
+            70..78 => {
+                desk.set_usb(!desk.usb);
+                "usb"
+            }
+            78..86 => {
+                ble[usize::from(desk.profile)] ^= true;
+                desk.set_ble(!desk.ble);
+                "ble"
+            }
+            86..92 => {
+                desk.change(|d| (d.profile, d.ble) = (profile, ble[usize::from(profile)]));
+                "profile"
+            }
+            92..96 if linked => {
+                desk.drop_half(half);
+                "drop"
+            }
+            92..96 => {
+                desk.return_half(half);
+                for &(k, _) in &keys {
+                    let (h, ..) = Map::matrix_position(k).unwrap();
+                    if h == half && desk.holds(k) && owner[usize::from(k)].is_none() {
+                        owner[usize::from(k)] = Some(desk.port());
+                    }
+                }
+                "return"
+            }
+            _ => {
+                desk.replace(profile);
+                "replace"
+            }
+        };
+        trace.push((event, key, desk.port()));
+        if let Some(port) = desk.port() {
+            for o in owner.iter_mut().filter(|o| **o == Some(None)) {
+                *o = Some(Some(port));
+            }
+        }
+        for &(port, report) in &desk.sent[checked..] {
+            for &(k, ref sends) in &keys {
+                let other = owner[usize::from(k)].flatten().is_some_and(|p| p != port);
+                assert!(
+                    !(other && sends.in_report(&report)),
+                    "seed {seed} step {step}: key {k} held for {:?} reached {port:?}\n{trace:?}",
+                    owner[usize::from(k)]
+                );
+            }
+        }
+        checked = desk.sent.len();
+        // Once nothing waits on a timeout, all that is held must be held
+        // physically.
+        if desk.engine.next_deadline_ms().is_none() {
+            let mut held = Sends::default();
+            for (_, sends) in keys.iter().filter(|(k, _)| desk.holds(*k)) {
+                held.usages.extend(&sends.usages);
+                held.mods |= sends.mods;
+            }
+            let report = desk.engine.current_report();
+            let layers = desk.engine.active_layer_mask();
+            assert!(
+                held.covers(&report) && (layers == 1 || keys.iter().any(|(k, _)| desk.holds(*k))),
+                "seed {seed} step {step}: stuck {report:?} layers {layers}\n{trace:?}"
+            );
+        }
+    }
+
+    for half in [SplitHalf::Left, SplitHalf::Right] {
+        if desk.linked[Desk::side(half)].is_none() {
+            desk.return_half(half);
+        }
+    }
+    for &(key, _) in &keys {
+        if desk.holds(key) {
+            desk.key(key, false);
+        }
+    }
+    desk.tick(10_000);
+    let stuck = |what: &str| std::format!("seed {seed}: {what}\n{trace:?}");
+    assert_eq!(
+        desk.engine.current_report(),
+        HidReport::EMPTY,
+        "{}",
+        stuck("key stuck")
+    );
+    assert_eq!(
+        desk.engine.active_layer_mask(),
+        1,
+        "{}",
+        stuck("layer stuck")
+    );
+    if let Some(port) = desk.port() {
+        assert_eq!(desk.last(port), HidReport::EMPTY, "{}", stuck("report"));
+    }
+}
+
+#[test]
+fn random_sequences_let_go_of_everything_and_keep_keys_to_their_computer() {
+    for seed in 1..=2_000 {
+        random_sequence(seed);
+    }
 }

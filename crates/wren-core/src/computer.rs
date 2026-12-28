@@ -31,9 +31,9 @@ pub enum Computer {
 pub struct KeyTarget {
     /// The computer the keys held are for.
     current: Option<Computer>,
-    /// No computer can get the keys; the keys held for `current` when that
-    /// began are [marked](KeymapEngine::mark_held).
-    gap: bool,
+    /// No computer can get the keys, and those held for `current` were let
+    /// go by [`KeymapEngine::step_away`].
+    away: bool,
     pairings: [u8; MAX_BT_PROFILES],
 }
 
@@ -42,7 +42,7 @@ impl KeyTarget {
     pub const fn new() -> Self {
         Self {
             current: None,
-            gap: false,
+            away: false,
             pairings: [0; MAX_BT_PROFILES],
         }
     }
@@ -92,9 +92,10 @@ impl KeyTarget {
     /// held and returns the empty report for the computer left, if it had
     /// anything down.
     ///
-    /// While none is chosen, the keys held stay held for the computer they
-    /// were for, in case it comes back. If another one comes instead, only
-    /// those keys are let go: keys first pressed in between are for it.
+    /// While none is chosen, in [`OutputMode::Auto`] with nothing connected,
+    /// the keys held are let go as well, but held again if the same
+    /// computer comes back ([`KeymapEngine::step_back`]). Keys first pressed
+    /// in between go to whichever computer comes.
     pub fn follow(
         &mut self,
         engine: &mut KeymapEngine,
@@ -105,25 +106,30 @@ impl KeyTarget {
     ) -> Option<HidReport> {
         let Some(next) = self.chosen(mode, usb_connected, ble_connected, profile) else {
             let current = self.current?;
-            if !self.gap {
-                self.gap = true;
-                engine.mark_held();
-            }
+            let away = core::mem::replace(&mut self.away, true);
             // Still the computer Auto would pick if it came back.
             if current == Computer::Usb || current == self.bluetooth(profile) {
-                return None;
+                return if away { None } else { engine.step_away() };
             }
             self.current = None;
-            self.gap = false;
-            return engine.leave_keys(engine.marked());
+            self.away = false;
+            engine.forget_away();
+            return if away { None } else { engine.leave_host() };
         };
-        let keys = if core::mem::take(&mut self.gap) {
-            engine.marked()
-        } else {
-            u64::MAX
-        };
-        let left = self.current.replace(next).is_some_and(|c| c != next);
-        if left { engine.leave_keys(keys) } else { None }
+        let away = core::mem::take(&mut self.away);
+        match self.current.replace(next) {
+            Some(current) if current == next => {
+                if away {
+                    engine.step_back();
+                }
+                None
+            }
+            Some(_) if !away => engine.leave_host(),
+            _ => {
+                engine.forget_away();
+                None
+            }
+        }
     }
 }
 

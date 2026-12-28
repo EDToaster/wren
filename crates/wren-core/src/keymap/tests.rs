@@ -1150,50 +1150,6 @@ fn leaving_a_host_lets_go_of_a_layer_whose_release_waited() {
 }
 
 #[test]
-fn letting_go_of_some_keys_keeps_the_others() {
-    let mut rig = Rig::corne();
-    rig.set_combo(0, &[Q, W], COMBO_ACTION);
-    let _ = rig.press(Q, 0);
-    let _ = rig.press(W, 10);
-    let _ = rig.press(E, 20);
-    assert_eq!(rig.engine.leave_keys(mask(&[E])), Some(CAPS));
-    let _ = rig.release(E, 30);
-    let _ = rig.press(R, 40);
-    assert_eq!(
-        rig.engine.leave_keys(mask(&[Q])),
-        Some(kb(NONE, &[KeyCode::R]))
-    );
-}
-
-#[test]
-fn letting_go_of_other_keys_keeps_an_undecided_hold_tap_and_combo() {
-    let mut rig = Rig::corne();
-    rig.set_combo(0, &[Q, W], COMBO_ACTION);
-    assert!(rig.press(Q, 0).is_empty());
-    assert_eq!(rig.engine.leave_keys(mask(&[E])), None);
-    assert!(!rig.press(W, 10).is_empty(), "the combo still fires");
-
-    let mut rig = Rig::corne();
-    assert!(rig.press(F, 0).is_empty());
-    assert_eq!(rig.engine.leave_keys(mask(&[W])), None);
-    assert!(!rig.tick(1_000).is_empty(), "F still becomes a hold");
-}
-
-#[test]
-fn marked_keys_are_those_not_released_since() {
-    let mut rig = Rig::corne();
-    let _ = rig.press(W, 0);
-    let _ = rig.press(Q, 10);
-    rig.engine.mark_held();
-    let _ = rig.release(W, 20);
-    let _ = rig.press(W, 30);
-    // A dropped link is not a release.
-    let _ = rig.engine.drop_key(Q, 40, &rig.config);
-    let _ = rig.press(Q, 50);
-    assert_eq!(rig.engine.marked(), mask(&[Q]));
-}
-
-#[test]
 fn combos_see_the_locked_layer() {
     let mut rig = Rig::corne();
     rig.set_combo(0, &[Q, W], COMBO_ACTION);

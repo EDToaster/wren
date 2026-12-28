@@ -320,9 +320,11 @@ pub struct KeymapEngine {
     /// [`KeymapEngine::drop_key`] and not seen since, so it may still be
     /// held.
     lost: u64,
-    /// Bit `i` set: physical key `i` was held when
-    /// [`KeymapEngine::mark_held`] ran and has not been seen released since.
-    marked: u64,
+    /// Bit `i` set: physical key `i` was down, holding `away[i]`, when
+    /// [`KeymapEngine::step_away`] ran. Only those still left behind count:
+    /// the others kept a layer or have been seen released since.
+    noted: u64,
+    away: [Held; MAX_KEYS],
 }
 
 impl Default for KeymapEngine {
@@ -349,7 +351,8 @@ impl KeymapEngine {
             report: HidReport::EMPTY,
             left_behind: 0,
             lost: 0,
-            marked: 0,
+            noted: 0,
+            away: [Held::Nothing; MAX_KEYS],
         }
     }
 
@@ -375,9 +378,6 @@ impl KeymapEngine {
         let known = key_index < config.key_count && usize::from(key_index) < MAX_KEYS;
         if known {
             self.lost &= !(1 << key_index);
-            if !pressed {
-                self.marked &= !(1 << key_index);
-            }
         }
         if known && self.left_behind >> key_index & 1 == 1 {
             if !pressed {
@@ -457,65 +457,68 @@ impl KeymapEngine {
     /// still undecided, a hold-tap and the keys behind it or a combo not yet
     /// complete, is dropped without typing anything.
     pub fn leave_host(&mut self) -> Option<HidReport> {
-        self.leave_keys(u64::MAX)
+        self.noted = 0;
+        self.let_go()
     }
 
-    /// [`KeymapEngine::leave_host`] for the physical keys in `keys` only,
-    /// and for what was pressed with them: a combo or an undecided
-    /// hold-tap they are part of. The other keys stay as they are.
-    pub fn leave_keys(&mut self, keys: u64) -> Option<HidReport> {
-        let ours = |position: u8| usize::from(position) >= MAX_KEYS || keys >> position & 1 == 1;
-        if self.undecided.is_some_and(|u| ours(u.position))
-            || self.captured.iter().any(|e| e.keys & keys != 0)
-        {
-            self.undecided = None;
-            self.captured.clear();
-            self.observed = 0;
+    /// [`KeymapEngine::leave_host`] for a computer that may come back, as
+    /// when nothing is connected for a while. Notes what the keys down
+    /// held, for [`KeymapEngine::step_back`].
+    pub fn step_away(&mut self) -> Option<HidReport> {
+        self.noted = self.down;
+        self.away.copy_from_slice(&self.held[..MAX_KEYS]);
+        self.let_go()
+    }
+
+    /// The computer [`KeymapEngine::step_away`] left is back: the keys it
+    /// noted that are still held hold their key or modifier again, without
+    /// being pressed again. A hold-tap still undecided when the computer
+    /// left, and a key held by a combo, stay up until released.
+    pub fn step_back(&mut self) {
+        let keys = core::mem::take(&mut self.noted) & self.left_behind;
+        for (position, (held, away)) in self.held.iter_mut().zip(self.away).enumerate() {
+            if keys >> position & 1 == 1 {
+                *held = away;
+            }
         }
+        self.left_behind &= !keys;
+        self.down |= keys;
+        self.emit_report(&mut EngineOutputs::new());
+    }
+
+    /// The computer [`KeymapEngine::step_away`] left will not come back.
+    pub const fn forget_away(&mut self) {
+        self.noted = 0;
+    }
+
+    fn let_go(&mut self) -> Option<HidReport> {
+        self.undecided = None;
+        self.captured.clear();
+        self.observed = 0;
         let held = &self.held;
-        let mut kept = self.combos.leave(keys, |id| {
+        let mut kept = self.combos.keep_layer_combos(|id| {
             matches!(held[usize::from(COMBO_POSITION_BASE + id)], Held::Layer(_))
         });
         for (position, held) in self.held.iter_mut().enumerate() {
             // A layer whose release was dropped above is let go here.
-            let stays = match position.checked_sub(MAX_KEYS) {
-                None => {
-                    keys >> position & 1 == 0
-                        || matches!(held, Held::Layer(_)) && self.down >> position & 1 == 1
-                }
-                Some(id) => self.combos.is_active(id as u8),
-            };
-            if !stays {
+            let owner = matches!(held, Held::Layer(_))
+                && match position.checked_sub(MAX_KEYS) {
+                    None => self.down >> position & 1 == 1,
+                    Some(id) => self.combos.is_active(id as u8),
+                };
+            if !owner {
                 *held = Held::Nothing;
             } else if position < MAX_KEYS {
                 kept |= 1 << position;
             }
         }
-        self.left_behind |= (self.down | self.lost) & !kept;
-        self.lost &= kept;
+        self.left_behind |= self.down & !kept | self.lost;
+        self.lost = 0;
         self.down &= kept;
         self.update_layers();
         let mut out = EngineOutputs::new();
         self.emit_report(&mut out);
         out.reports.last().copied()
-    }
-
-    /// The physical keys down, and those [`KeymapEngine::drop_key`] let go
-    /// that may still be held.
-    pub const fn keys_held(&self) -> u64 {
-        self.down | self.lost
-    }
-
-    /// Notes the [keys held](KeymapEngine::keys_held) now, so that
-    /// [`KeymapEngine::marked`] tells them from keys pressed later.
-    pub const fn mark_held(&mut self) {
-        self.marked = self.keys_held();
-    }
-
-    /// The keys noted by [`KeymapEngine::mark_held`] that have not been
-    /// released since, even if pressed again by a split half that returns.
-    pub const fn marked(&self) -> u64 {
-        self.marked
     }
 
     /// Notes that the physical keys in `keys` are up, as a split half
@@ -525,7 +528,6 @@ impl KeymapEngine {
     pub fn keys_up(&mut self, keys: u64) {
         self.left_behind &= !keys;
         self.lost &= !keys;
-        self.marked &= !keys;
     }
 
     /// Releases physical key `key_index`, if it is down, because the link
@@ -535,18 +537,23 @@ impl KeymapEngine {
     /// still held when the link returns, its repeated press takes it again,
     /// unless [`KeymapEngine::leave_host`] ran in between. Then it stays
     /// let go like the keys held at the switch, so that nothing held for one
-    /// computer reaches the next.
+    /// computer reaches the next. A key [`KeymapEngine::step_away`] let go
+    /// stays let go, and is no longer held again by
+    /// [`KeymapEngine::step_back`].
     pub fn drop_key(
         &mut self,
         key_index: u8,
         now_ms: u64,
         config: &DynamicConfig,
     ) -> EngineOutputs {
+        let bit = 1u64.checked_shl(key_index.into()).unwrap_or(0);
+        if self.noted & self.left_behind & bit != 0 {
+            // Its half may let go of it while away, and could not say so.
+            self.noted &= !bit;
+            return EngineOutputs::new();
+        }
         let down = usize::from(key_index) < MAX_KEYS && self.is_down(key_index);
-        // Not seen released: it may still be held.
-        let marked = self.marked;
         let out = self.handle_key_event(key_index, false, now_ms, config);
-        self.marked = marked;
         if down {
             self.lost |= 1 << key_index;
         }
@@ -568,10 +575,11 @@ impl KeymapEngine {
     /// Physical keys currently down; bit `i` set means key position `i` is
     /// down.
     ///
-    /// When the split link drops, feed a release for every peripheral key in
-    /// this mask so none of them stays stuck.
+    /// When the split link drops, feed [`KeymapEngine::drop_key`] every
+    /// peripheral key in this mask so none of them stays stuck. It includes
+    /// the keys [`KeymapEngine::step_back`] would hold again.
     pub const fn pressed_keys(&self) -> u64 {
-        self.down
+        self.down | self.noted & self.left_behind
     }
 
     /// `true` if no key is down and nothing is buffered or waiting on a

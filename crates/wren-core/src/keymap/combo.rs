@@ -121,19 +121,16 @@ impl ComboState {
         self.active.iter().any(|combo| combo.id == id)
     }
 
-    /// Drops the pending keys if one of `keys` is among them, and every
-    /// fired combo with a trigger key in `keys` but those whose action is
-    /// held and, as `holds_layer` tells by combo id, holds a layer. Returns
-    /// the trigger keys of the combos kept that are still down.
-    pub(super) fn leave(&mut self, keys: u64, holds_layer: impl Fn(u8) -> bool) -> u64 {
-        if self.pending.iter().any(|key| keys >> key.position & 1 == 1) {
-            *self = Self {
-                active: core::mem::take(&mut self.active),
-                ..Self::new()
-            };
-        }
+    /// Drops the pending keys, and every fired combo but those whose action
+    /// is held and, as `holds_layer` tells by combo id, holds a layer.
+    /// Returns the trigger keys of the combos kept that are still down.
+    pub(super) fn keep_layer_combos(&mut self, holds_layer: impl Fn(u8) -> bool) -> u64 {
+        *self = Self {
+            active: core::mem::take(&mut self.active),
+            ..Self::new()
+        };
         self.active
-            .retain(|combo| combo.key_mask & keys == 0 || combo.pressed && holds_layer(combo.id));
+            .retain(|combo| combo.pressed && holds_layer(combo.id));
         self.active.iter().fold(0, |mask, combo| {
             (0..).zip(combo.keys).fold(mask, |mask, (i, key)| {
                 if combo.held >> i & 1 == 1 {
