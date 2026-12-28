@@ -320,9 +320,12 @@ pub struct KeymapEngine {
     /// [`KeymapEngine::drop_key`] and not seen since, so it may still be
     /// held.
     lost: u64,
-    /// Bit `i` set: physical key `i` was down, holding `away[i]`, when
+    /// Bit `i` set: physical key `i` has held a layer since before the last
+    /// [`KeymapEngine::leave_host`].
+    carried: u64,
+    /// Bit `i` set: physical key `i` held the key or modifier `away[i]` when
     /// [`KeymapEngine::step_away`] ran. Only those still left behind count:
-    /// the others kept a layer or have been seen released since.
+    /// the others have been seen released since.
     noted: u64,
     away: [Held; MAX_KEYS],
 }
@@ -351,6 +354,7 @@ impl KeymapEngine {
             report: HidReport::EMPTY,
             left_behind: 0,
             lost: 0,
+            carried: 0,
             noted: 0,
             away: [Held::Nothing; MAX_KEYS],
         }
@@ -378,6 +382,9 @@ impl KeymapEngine {
         let known = key_index < config.key_count && usize::from(key_index) < MAX_KEYS;
         if known {
             self.lost &= !(1 << key_index);
+            if !pressed {
+                self.carried &= !(1 << key_index);
+            }
         }
         if known && self.left_behind >> key_index & 1 == 1 {
             if !pressed {
@@ -465,8 +472,11 @@ impl KeymapEngine {
     /// when nothing is connected for a while. Notes what the keys down
     /// held, for [`KeymapEngine::step_back`].
     pub fn step_away(&mut self) -> Option<HidReport> {
-        self.noted = self.down;
         self.away.copy_from_slice(&self.held[..MAX_KEYS]);
+        self.noted = (self.away.iter().enumerate())
+            .filter(|(_, held)| matches!(held, Held::Key { .. }))
+            .fold(0, |keys, (position, _)| keys | 1 << position)
+            & self.down;
         self.let_go()
     }
 
@@ -515,6 +525,7 @@ impl KeymapEngine {
         self.left_behind |= self.down & !kept | self.lost;
         self.lost = 0;
         self.down &= kept;
+        self.carried = self.down;
         self.update_layers();
         let mut out = EngineOutputs::new();
         self.emit_report(&mut out);
@@ -528,6 +539,7 @@ impl KeymapEngine {
     pub fn keys_up(&mut self, keys: u64) {
         self.left_behind &= !keys;
         self.lost &= !keys;
+        self.carried &= !keys;
     }
 
     /// Releases physical key `key_index`, if it is down, because the link
@@ -539,7 +551,8 @@ impl KeymapEngine {
     /// let go like the keys held at the switch, so that nothing held for one
     /// computer reaches the next. A key [`KeymapEngine::step_away`] let go
     /// stays let go, and is no longer held again by
-    /// [`KeymapEngine::step_back`].
+    /// [`KeymapEngine::step_back`]. A key that kept its layer through a
+    /// change of computer stays up too: pressed again, it could type.
     pub fn drop_key(
         &mut self,
         key_index: u8,
@@ -553,9 +566,12 @@ impl KeymapEngine {
             return EngineOutputs::new();
         }
         let down = usize::from(key_index) < MAX_KEYS && self.is_down(key_index);
+        let carried = self.carried & bit != 0;
         let out = self.handle_key_event(key_index, false, now_ms, config);
-        if down {
-            self.lost |= 1 << key_index;
+        if carried {
+            self.left_behind |= bit;
+        } else if down {
+            self.lost |= bit;
         }
         out
     }

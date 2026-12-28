@@ -2,6 +2,7 @@
 //! coordinator's use of [`KeyTarget`] and [`KeymapEngine`], down to what
 //! each computer receives.
 
+use std::vec;
 use std::vec::Vec;
 
 use wren_protocol::{
@@ -20,6 +21,9 @@ const F: u8 = 16;
 const Z: u8 = 25;
 const X: u8 = 26;
 const MO_NUM: u8 = 37;
+const K: u8 = 20;
+const L: u8 = 21;
+const TAP_LAYER: u8 = 40;
 
 /// Where reports go: the USB host or a Bluetooth profile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -543,6 +547,57 @@ fn a_key_let_go_while_its_half_is_away_is_not_held_again_when_the_computer_retur
     assert_eq!(desk.engine.current_report(), HidReport::EMPTY);
 }
 
+/// K and L together hold a layer. Their half drops after the computer went,
+/// only L is let go, and K must not reach the computer that comes next.
+#[test]
+fn a_layer_combo_split_by_a_dropout_stays_off_the_next_computer() {
+    let held = |usb| {
+        let mut desk = Desk::new(OutputMode::Auto, usb, !usb);
+        desk.combo(0, &[K, L], Action::MomentaryLayer(1));
+        desk.key(K, true);
+        desk.key(L, true);
+        desk.tick(1_000);
+        assert_ne!(desk.engine.active_layer_mask(), 1, "the combo fired");
+        desk
+    };
+    let check = |mut desk: Desk, port, how: &str| {
+        desk.tick(1_000);
+        desk.key(K, false);
+        desk.tick(1_000);
+        let typed = |desk: &Desk| {
+            let mut to = desk.sent.iter().filter(|(p, _)| *p == port);
+            to.any(|(_, r)| *r != HidReport::EMPTY)
+        };
+        assert!(!typed(&desk), "{how}: a key held before reached it");
+        assert_eq!(desk.engine.active_layer_mask(), 1, "{how}");
+        desk.key(K, true);
+        desk.tick(1_000);
+        assert!(typed(&desk), "{how}: K works once pressed again");
+    };
+
+    for back_first in [false, true] {
+        let mut desk = held(true);
+        desk.set_usb(false);
+        desk.drop_half(SplitHalf::Right);
+        desk.key(L, false);
+        if back_first {
+            desk.return_half(SplitHalf::Right);
+            desk.set_ble(true);
+        } else {
+            desk.set_ble(true);
+            desk.return_half(SplitHalf::Right);
+        }
+        check(desk, Port::Bt(0), "after a gap");
+    }
+
+    let mut desk = held(false);
+    desk.select(OutputMode::Ble, 1);
+    desk.drop_half(SplitHalf::Right);
+    desk.key(L, false);
+    desk.return_half(SplitHalf::Right);
+    check(desk, Port::Bt(1), "after a switch");
+}
+
 #[test]
 fn a_profile_switch_in_a_gap_on_bluetooth_forgets_the_keys_held() {
     let mut desk = Desk::new(OutputMode::Auto, false, true);
@@ -703,6 +758,9 @@ impl Sends {
                 sends.add(hold_code, hold_mods);
                 sends.add(tap_code, tap_mods);
             }
+            Action::LayerTap {
+                tap_code, tap_mods, ..
+            } => sends.add(tap_code, tap_mods),
             _ => return None,
         }
         Some(sends)
@@ -779,10 +837,17 @@ fn random_sequence(seed: u64) {
         Action::hold_tap(0, KeyCode::RALT, KeyCode::CAPS),
     );
     desk.combo(1, &[Z, X], Action::key(KeyCode::INSERT));
+    desk.combo(2, &[K, L], Action::MomentaryLayer(1));
+    desk.config.layers[0][usize::from(TAP_LAYER)] = Action::layer_tap(0, 1, KeyCode(0x68));
     let keys = distinct_keys(&desk.config);
     // A few keys each, so that undecided keys and gaps often meet.
     let mut pool: Vec<u8> = keys.iter().map(|&(k, _)| k).collect();
-    pool.retain(|_| rng.below(4) == 0);
+    if rng.below(4) == 0 {
+        // Keys that hold a layer, or type if taken for a new press.
+        pool = vec![K, L, TAP_LAYER];
+    } else {
+        pool.retain(|_| rng.below(4) == 0);
+    }
     if pool.is_empty() {
         pool.push(keys[0].0);
     }
@@ -910,7 +975,8 @@ fn random_sequence(seed: u64) {
 
 #[test]
 fn random_sequences_let_go_of_everything_and_keep_keys_to_their_computer() {
-    for seed in 1..=2_000 {
+    // 4911 once restored a key that a released layer combo left behind.
+    for seed in (1..=2_000).chain([4911]) {
         random_sequence(seed);
     }
 }
