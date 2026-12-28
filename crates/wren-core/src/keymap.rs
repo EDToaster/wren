@@ -296,7 +296,10 @@ pub struct KeymapEngine {
     held: [Held; SLOT_COUNT],
     /// Layers switched on by [`Action::ToggleLayer`].
     toggled_layers: u8,
-    /// Active layers: bit 0, toggled layers and held momentary layers.
+    /// Layer set by [`KeymapEngine::lock_layer`]; 0 for none.
+    locked_layer: u8,
+    /// Active layers: bit 0, the locked layer, toggled layers and held
+    /// momentary layers.
     layer_mask: u8,
     press_order: u32,
     undecided: Option<Undecided>,
@@ -326,6 +329,7 @@ impl KeymapEngine {
             down: 0,
             held: [Held::Nothing; SLOT_COUNT],
             toggled_layers: 0,
+            locked_layer: 0,
             layer_mask: 1,
             press_order: 0,
             undecided: None,
@@ -400,6 +404,26 @@ impl KeymapEngine {
         self.layer_mask
     }
 
+    /// Keeps `layer` active until another call; 0 unlocks and returns to the
+    /// base layer. Indices of [`MAX_LAYERS`] and above are ignored.
+    ///
+    /// It replaces any toggled layers, so the result is the same however the
+    /// layers were switched before. Held momentary layers stay active on top
+    /// as usual, and keys already down keep their action: a release undoes
+    /// what its press did.
+    pub fn lock_layer(&mut self, layer: u8) {
+        if usize::from(layer) < MAX_LAYERS {
+            self.locked_layer = layer;
+            self.toggled_layers = 0;
+            self.update_layers();
+        }
+    }
+
+    /// The layer set by [`KeymapEngine::lock_layer`], or 0 for none.
+    pub const fn locked_layer(&self) -> u8 {
+        self.locked_layer
+    }
+
     /// Index of the highest active layer.
     pub const fn highest_active_layer(&self) -> u8 {
         // Bit 0 is always set, so `leading_zeros` is at most 7.
@@ -432,7 +456,7 @@ impl KeymapEngine {
     }
 
     /// Releases every key and returns to the power-on state, including
-    /// toggled layers. Returns an empty report if the host still had
+    /// toggled and locked layers. Returns an empty report if the host still had
     /// something pressed.
     pub fn reset(&mut self) -> EngineOutputs {
         let mut out = EngineOutputs::new();
@@ -854,7 +878,7 @@ impl KeymapEngine {
         self.held
             .iter()
             .enumerate()
-            .fold(1 | self.toggled_layers, |mask, (position, held)| {
+            .fold(self.base_mask(), |mask, (position, held)| {
                 let released = self
                     .captured
                     .iter()
@@ -866,11 +890,16 @@ impl KeymapEngine {
             })
     }
 
+    /// Layers active whatever keys are held.
+    const fn base_mask(&self) -> u8 {
+        1 | 1 << self.locked_layer | self.toggled_layers
+    }
+
     fn update_layers(&mut self) {
         self.layer_mask = self
             .held
             .iter()
-            .fold(1 | self.toggled_layers, |mask, held| match held {
+            .fold(self.base_mask(), |mask, held| match held {
                 Held::Layer(layer) => mask | 1 << layer,
                 _ => mask,
             });

@@ -3,7 +3,8 @@
 use std::vec::Vec;
 
 use wren_protocol::{
-    Action, ComboDef, ComboKeys, Component, HoldTapFlavor, HoldTapProfile, KeyCode, Modifiers,
+    Action, ComboDef, ComboKeys, Component, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_LAYERS,
+    Modifiers,
 };
 
 use super::{EngineOutputs, HidReport, KeymapEngine, MAX_CAPTURED_EVENTS, SystemEvent};
@@ -939,6 +940,66 @@ fn base_layer_cannot_be_toggled_off_and_bad_layers_are_ignored() {
         let _ = rig.release(key, at as u64 * 100 + 50);
     }
     assert!(rig.engine.is_idle());
+}
+
+#[test]
+fn lock_layer_replaces_toggles_and_zero_returns_to_base() {
+    let mut rig = Rig::corne();
+    rig.set_key(0, Q, Action::ToggleLayer(1));
+    let _ = rig.tap(Q, 0);
+    assert_eq!(rig.engine.active_layer_mask(), 0b011);
+
+    rig.engine.lock_layer(2);
+    assert_eq!(rig.engine.locked_layer(), 2);
+    assert_eq!(rig.engine.active_layer_mask(), 0b101);
+    assert_eq!(rig.tap(W, 100)[0], kb(NONE, &[KeyCode::N2]));
+
+    rig.engine.lock_layer(MAX_LAYERS as u8);
+    assert_eq!(rig.engine.locked_layer(), 2, "a missing layer is ignored");
+
+    rig.engine.lock_layer(0);
+    assert_eq!(rig.engine.locked_layer(), 0);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+    assert_eq!(rig.tap(W, 200)[0], kb(NONE, &[KeyCode::W]));
+}
+
+#[test]
+fn lock_layer_keeps_held_layers_and_keys() {
+    let mut rig = Rig::corne();
+    let _ = rig.press(MO_NAV, 0);
+    let _ = rig.press(W, 10);
+    assert_eq!(rig.engine.current_report(), kb(NONE, &[KeyCode::F2]));
+
+    rig.engine.lock_layer(2);
+    assert_eq!(rig.engine.active_layer_mask(), 0b111, "nav is still held");
+    // W keeps the F2 its press sent.
+    let out = rig.release(W, 20);
+    assert_eq!(out.reports.as_slice(), [HidReport::EMPTY]);
+    // The higher locked layer wins over the held one.
+    assert_eq!(rig.tap(E, 30)[0], kb(NONE, &[KeyCode::N3]));
+
+    let out = rig.release(MO_NAV, 100);
+    assert_eq!(out.active_layer_mask, 0b101);
+    // Holding and releasing the locked layer's own key leaves it locked.
+    let _ = rig.press(MO_NUM, 200);
+    let out = rig.release(MO_NUM, 250);
+    assert_eq!(out.active_layer_mask, 0b101);
+
+    let _ = rig.engine.reset();
+    assert_eq!(rig.engine.locked_layer(), 0);
+    assert_eq!(rig.engine.active_layer_mask(), 0b001);
+}
+
+#[test]
+fn combos_see_the_locked_layer() {
+    let mut rig = Rig::corne();
+    rig.set_combo(0, &[Q, W], COMBO_ACTION);
+    rig.config.combos[0].layer_mask = 0b100;
+
+    rig.engine.lock_layer(2);
+    assert!(rig.press(Q, 0).is_empty());
+    let out = rig.press(W, 10);
+    assert_eq!(out.reports.as_slice(), [CAPS]);
 }
 
 // ---------------------------------------------------------------------
