@@ -73,6 +73,6 @@ pub use modifiers::Modifiers;
 pub use power::{OutputMode, PowerPolicy, PowerState};
 pub use rpc::{LayerKeys, RpcError, RpcRequest, RpcResponse};
 pub use split::{
-    MAX_RECONCILED_EDGES, SplitCentralCommand, SplitKeyEdge, SplitPeripheralEvent, pressed_bit,
-    reconcile_key_batch,
+    MAX_RECONCILED_EDGES, SplitCentralCommand, SplitKeyEdge, SplitPeripheralEvent, key_batches,
+    pressed_bit, reconcile_key_batch,
 };

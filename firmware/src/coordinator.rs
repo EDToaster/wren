@@ -493,7 +493,7 @@ impl Central<'_> {
             let held = self.engine.pressed_keys() & Map::half_mask(half(slot));
             for key in 0..Map::KEY_COUNT {
                 if held & (1u64 << key) != 0 {
-                    let out = self.engine.handle_key_event(key, false, t, self.config);
+                    let out = self.engine.drop_key(key, t, self.config);
                     if self.emit(out, t) {
                         return true;
                     }

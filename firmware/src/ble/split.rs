@@ -36,7 +36,7 @@ use trouble_host::prelude::*;
 use wren_core::{Admission, AdvMode, BondVerdict, ScanMode, bond_admits, bond_verdict, slot_open};
 use wren_protocol::{
     SplitCentralCommand, SplitPeripheralEvent, decode_split_command, decode_split_event,
-    encode_split_command, encode_split_event, reconcile_key_batch, uuid,
+    encode_split_command, encode_split_event, key_batches, reconcile_key_batch, uuid,
 };
 
 use crate::ble::{BleStack, notify_retrying, set_adv_tx_power, set_tx_power, split_interval};
@@ -1349,7 +1349,7 @@ async fn central_link(
                                 diag::split(id, |s| s.seq_gaps = s.seq_gaps.saturating_add(1));
                             }
                             let out = reconcile_key_batch(&mut held, gap, *pressed_mask, edges);
-                            for chunk in out.chunks(BATCH) {
+                            for chunk in key_batches(&out) {
                                 let edges = Vec::from_slice(chunk).unwrap_or_default();
                                 let batch = SplitPeripheralEvent::KeyBatch {
                                     seq: *seq,
