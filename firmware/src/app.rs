@@ -23,11 +23,12 @@ const CENTRAL_STACK_RESERVE: u32 = if cfg!(feature = "dongle") {
 } else {
     STACK_RESERVE_CENTRAL
 };
-// Worst cases at the time of writing: central 40.9 KB, dongle 36.6 KB,
-// peripheral 12.4 KB (the 32 KB floor already covers it). Re-run the
-// analyzer after any change to the futures in this file.
+// Worst cases at the time of writing: central 42.9 KB, dongle 45.0 KB with
+// the screen and its Bluetooth computers, peripheral 12.5 KB (the 32 KB
+// floor already covers it). Re-run the analyzer after any change to the
+// futures in this file.
 const STACK_RESERVE_CENTRAL: u32 = 64 * 1024;
-const STACK_RESERVE_DONGLE: u32 = 56 * 1024;
+const STACK_RESERVE_DONGLE: u32 = 68 * 1024;
 const STACK_RESERVE_PERIPHERAL: u32 = 32 * 1024;
 
 async fn radio(stack: &BleStack<'_>) -> ! {
