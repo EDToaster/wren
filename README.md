@@ -24,6 +24,7 @@ Battery-first split wireless keyboard firmware written in Rust on [Embassy](http
 - `tools/elf2uf2.py`: Zero-dependency ELF-to-UF2 converter with flash partition bounds checking.
 - [`tools/wren-sim`](tools/wren-sim/README.md): Deterministic host-only BLE latency and 24-hour battery model, with source data, trace assumptions and limitations.
 - `docs/architecture.md` and `docs/protocol.md`: System architecture and byte-level wire specification.
+- [`docs/dongle`](docs/dongle/README.md): Design for a touch-screen dongle on a XIAO nRF52840, with wiring. Not built yet.
 
 ## Quick Start
 
