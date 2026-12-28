@@ -249,12 +249,15 @@ impl Ui {
 
     /// Picks the design by index into [`SCREENS`]; out of range means 0.
     pub fn set_screen(&mut self, screen: u8) {
-        self.screen = if usize::from(screen) < SCREENS.len() {
+        let screen = if usize::from(screen) < SCREENS.len() {
             screen
         } else {
             0
         };
-        self.page = 0;
+        if screen != self.screen {
+            self.screen = screen;
+            self.page = 0;
+        }
     }
 
     /// The design in use, as an index into [`SCREENS`].

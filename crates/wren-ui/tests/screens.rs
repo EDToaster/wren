@@ -299,3 +299,16 @@ fn an_unknown_design_falls_back() {
     ui.refresh(1);
     assert_eq!(ui.screen(), 0);
 }
+
+#[test]
+fn choosing_the_same_design_keeps_the_switcher_page() {
+    screens(|name, i| {
+        let mut rig = Rig::new(i, &typical());
+        rig.swipe(0, -90);
+        rig.swipe(-90, 0);
+        let before = rig.panel.clone();
+        rig.ui.set_screen(i);
+        rig.settle();
+        assert!(rig.panel == before, "{name}: the page changed");
+    });
+}
