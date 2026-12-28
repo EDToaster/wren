@@ -548,10 +548,16 @@ impl Scene {
         spacing: i8,
         scale: u8,
     ) -> i16 {
-        let Some(&last) = fonts.last() else { return 0 };
-        if let Some(font) = fonts.iter().find(|f| f.width(text, spacing, scale) <= max) {
+        if let Some(font) = fonts
+            .iter()
+            .find(|f| f.has(text) && f.width(text, spacing, scale) <= max)
+        {
             return self.text_with(font, at, align, color, text, spacing, scale);
         }
+        let can = |f: &&&Font| f.has(text) && f.has("..");
+        let Some(&last) = fonts.iter().rev().find(can).or(fonts.last()) else {
+            return 0;
+        };
         if last.width("..", spacing, scale) > max {
             return 0;
         }
@@ -777,5 +783,39 @@ mod tests {
             scene.text_fit_with(&[&FONT], 30, (0, 3), Align::Left, Color(1), "AAAAAA", 2, 3);
         assert_eq!(width, 30);
         assert_eq!(scene.texts().next(), Some((Rect::new(0, 0, 27, 3), "AA..")));
+    }
+
+    #[test]
+    fn text_fit_skips_fonts_that_lack_a_character() {
+        const fn g(advance: u16) -> Glyph {
+            Glyph {
+                offset: 0,
+                w: 1,
+                h: 1,
+                x: 0,
+                top: 1,
+                advance,
+            }
+        }
+        static NARROW_LETTERS: Font = Font {
+            chars: b"ab",
+            glyphs: &[g(16), g(16)],
+            bits: &[0xf0],
+            mono: false,
+            cap: 1,
+        };
+        static WIDE_ALL: Font = Font {
+            chars: b"!.ab",
+            glyphs: &[g(64), g(64), g(64), g(64)],
+            bits: &[0xf0],
+            mono: false,
+            cap: 1,
+        };
+        let mut s = Scene::new();
+        let fonts = [&NARROW_LETTERS, &WIDE_ALL];
+        let width = s.text_fit(&fonts, 100, (0, 10), Align::Left, Color(0), "ab!");
+        assert_eq!(width, 12, "drawn in the font that has `!`");
+        let width = s.text_fit(&fonts, 100, (0, 10), Align::Left, Color(0), "ab");
+        assert_eq!(width, 2);
     }
 }
