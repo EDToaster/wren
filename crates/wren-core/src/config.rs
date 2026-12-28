@@ -19,14 +19,18 @@
 //! This blob is private to the firmware. It is not part of the wire protocol
 //! in `docs/protocol.md`; [`DynamicConfig::version`] guards it against schema
 //! changes instead.
+//!
+//! [`DynamicConfig::display`] is not in the blob: the firmware stores it
+//! under its own flash key, so the touch screen can save its screen choice
+//! without also saving unsaved keymap edits.
 
 use core::fmt;
 
 use serde::{Deserialize, Serialize};
 use wren_protocol::{
-    Action, CodecError, ComboDef, ComboKeys, HoldTapProfile, LayerKeys, MAX_BT_PROFILES,
-    MAX_COMBO_KEYS, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_KEYS, MAX_LAYERS, PROTOCOL_VERSION,
-    PowerPolicy, RpcError,
+    Action, CodecError, ComboDef, ComboKeys, DisplaySettings, HoldTapProfile, LayerKeys,
+    MAX_BT_PROFILES, MAX_COMBO_KEYS, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_KEYS, MAX_LAYERS,
+    PROTOCOL_VERSION, PowerPolicy, RpcError,
 };
 
 use crate::corne::{
@@ -106,6 +110,10 @@ pub struct DynamicConfig {
     pub combos: [ComboDef; MAX_COMBOS],
     /// Power management and debounce parameters.
     pub power_policy: PowerPolicy,
+    /// Settings of the dongle's screen; see the module docs for how they
+    /// are stored.
+    #[serde(skip)]
+    pub display: DisplaySettings,
 }
 
 impl Default for DynamicConfig {
@@ -186,6 +194,7 @@ impl DynamicConfig {
             hold_tap_profiles,
             combos,
             power_policy: PowerPolicy::DEFAULT,
+            display: DisplaySettings::default(),
         }
     }
 
@@ -400,7 +409,22 @@ impl DynamicConfig {
             }
             self.validate_combo(combo)?;
         }
-        validate_power_policy(&self.power_policy)
+        validate_power_policy(&self.power_policy)?;
+        validate_display(&self.display)
+    }
+
+    /// Number of layers in use: up to and including the highest layer with
+    /// any key that is not [`Action::Transparent`] (at least 1).
+    pub fn used_layers(&self) -> u8 {
+        let key_count = self.key_count as usize;
+        self.layers
+            .iter()
+            .rposition(|layer| {
+                layer[..key_count]
+                    .iter()
+                    .any(|action| *action != Action::Transparent)
+            })
+            .map_or(1, |highest| highest as u8 + 1)
     }
 
     /// Encodes the config for flash storage and returns the used prefix of
@@ -544,6 +568,21 @@ pub fn validate_power_policy(policy: &PowerPolicy) -> Result<(), RpcError> {
         && policy.battery_report_interval_s >= MIN_BATTERY_REPORT_INTERVAL_S;
 
     if valid {
+        Ok(())
+    } else {
+        Err(RpcError::InvalidParameter)
+    }
+}
+
+/// Checks [`DisplaySettings`] apart from the screen index, which only the
+/// firmware can check against its screen count.
+///
+/// # Errors
+///
+/// [`RpcError::InvalidParameter`] unless `brightness_pct` is `1..=100` and
+/// every name is printable ASCII.
+pub fn validate_display(settings: &DisplaySettings) -> Result<(), RpcError> {
+    if (1..=100).contains(&settings.brightness_pct) && settings.names_printable() {
         Ok(())
     } else {
         Err(RpcError::InvalidParameter)

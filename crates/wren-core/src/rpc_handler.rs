@@ -29,7 +29,7 @@ use wren_protocol::{
     RpcRequest, RpcResponse, decode_rpc_request, encode_rpc_response,
 };
 
-use crate::config::DynamicConfig;
+use crate::config::{DynamicConfig, validate_display};
 
 /// What the firmware must do after [`handle_rpc_request`] returns.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -110,6 +110,8 @@ pub struct RpcRuntimeState {
     /// Reconnect timings populated by the firmware on a reconnect diagnostics
     /// request; `None` denotes a runtime that does not record them.
     pub reconnect: Option<wren_protocol::ReconnectDiagnostics>,
+    /// Screen designs the firmware has; 0 without a screen.
+    pub screens: u8,
 }
 
 impl RpcRuntimeState {
@@ -131,6 +133,7 @@ impl RpcRuntimeState {
                 right: false,
             },
             reconnect: None,
+            screens: 0,
             status: LiveStatus {
                 power_state: PowerState::Active,
                 output_mode: OutputMode::Auto,
@@ -202,12 +205,16 @@ impl RpcRuntimeState {
 /// | `SetOutputMode(m)` | `Ok` | `SetOutputMode(m)` |
 /// | `EnterBootloader(c)` | `Ok` or `NotConnected` | `EnterBootloader(c)` |
 /// | `GetComponents` | `Components` | `None` |
+/// | `GetDisplay` | `Display` | `None` |
+/// | `SetDisplay` | `Ok` | `None` |
 ///
 /// The `Set*` config requests take effect in RAM at once and set
 /// `config_dirty`; the [`KeymapEngine`](crate::KeymapEngine) picks the
 /// change up on the next key event because it reads the config on every
 /// call. `ResetDefaults` replaces the config with
-/// [`DynamicConfig::corne_default`].
+/// [`DynamicConfig::corne_default`]. `SetDisplay` accepts a screen index
+/// below [`RpcRuntimeState::screens`], or 0 without a screen; the firmware
+/// applies the new settings when it sees `config.display` change.
 pub fn handle_rpc_request(
     req: RpcRequest,
     config: &mut DynamicConfig,
@@ -298,6 +305,19 @@ fn try_handle(
             RpcResponse::Ok
         }
         RpcRequest::GetComponents => RpcResponse::Components(state.components),
+        RpcRequest::GetDisplay => RpcResponse::Display {
+            screens: state.screens,
+            settings: config.display.clone(),
+        },
+        RpcRequest::SetDisplay(settings) => {
+            validate_display(&settings)?;
+            if settings.screen >= state.screens.max(1) {
+                return Err(RpcError::InvalidParameter);
+            }
+            config.display = settings;
+            state.status.config_dirty = true;
+            RpcResponse::Ok
+        }
     };
     Ok((response, effect))
 }

@@ -696,7 +696,7 @@ fn validate_checks_the_whole_config() {
     let valid = DynamicConfig::corne_default();
 
     type Break = fn(&mut DynamicConfig);
-    let cases: [(Break, RpcError); 10] = [
+    let cases: [(Break, RpcError); 14] = [
         (|c| c.version = 2, RpcError::InvalidParameter),
         (|c| c.key_count = 0, RpcError::InvalidParameter),
         (|c| c.key_count = 65, RpcError::InvalidParameter),
@@ -720,6 +720,19 @@ fn validate_checks_the_whole_config() {
             |c| c.power_policy.split_tx_power_dbm = 1,
             RpcError::InvalidParameter,
         ),
+        (|c| c.display.brightness_pct = 0, RpcError::InvalidParameter),
+        (
+            |c| c.display.brightness_pct = 101,
+            RpcError::InvalidParameter,
+        ),
+        (
+            |c| c.display.host_names[4] = "Tab\t".try_into().unwrap(),
+            RpcError::InvalidParameter,
+        ),
+        (
+            |c| c.display.layer_names[7] = "Caf\u{e9}".try_into().unwrap(),
+            RpcError::InvalidParameter,
+        ),
     ];
     for (n, (break_it, error)) in cases.into_iter().enumerate() {
         let mut config = valid.clone();
@@ -728,9 +741,43 @@ fn validate_checks_the_whole_config() {
     }
 }
 
+#[test]
+fn display_accepts_the_full_printable_range() {
+    let mut config = DynamicConfig::corne_default();
+    config.display.brightness_pct = 1;
+    config.display.off_after_min = 0;
+    config.display.host_names[0] = " ~Mac".try_into().unwrap();
+    assert_eq!(config.validate(), Ok(()));
+    config.display.brightness_pct = 100;
+    assert_eq!(config.validate(), Ok(()));
+}
+
+#[test]
+fn used_layers_ends_at_the_highest_layer_with_a_key() {
+    let mut config = DynamicConfig::corne_default();
+    // Positions past key_count hold NoOp and must not count.
+    assert_eq!(config.used_layers(), 3);
+    config.layers[6][41] = Action::NoOp;
+    assert_eq!(config.used_layers(), 7);
+    config.layers = [[Action::Transparent; MAX_KEYS]; MAX_LAYERS];
+    assert_eq!(config.used_layers(), 1);
+}
+
 // ---------------------------------------------------------------------
 // Flash encoding
 // ---------------------------------------------------------------------
+
+#[test]
+fn display_settings_stay_out_of_the_config_blob() {
+    let mut config = DynamicConfig::corne_default();
+    config.display.screen = 1;
+    let bytes = encode(&config);
+    assert_eq!(bytes.len(), DynamicConfig::CORNE_DEFAULT_ENCODED_LEN);
+    assert_eq!(
+        DynamicConfig::decode(&bytes).unwrap(),
+        DynamicConfig::corne_default()
+    );
+}
 
 /// The 32 KB `sequential-storage` partition.
 const FLASH_PARTITION_LEN: usize = 32 * 1024;
@@ -818,6 +865,7 @@ fn encoded_size_bounds_are_exact() {
                 debounce_press_ms: u8::MAX,
                 debounce_release_ms: u8::MAX,
             },
+            display: Default::default(),
         };
         assert_eq!(
             encode(&config).len(),

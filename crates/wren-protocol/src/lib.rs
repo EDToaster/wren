@@ -9,6 +9,7 @@
 //! - [`KeyCode`] / [`Modifiers`]: key and modifier encodings.
 //! - [`Action`], [`HoldTapProfile`], [`ComboDef`], [`PowerPolicy`], ...: the
 //!   dynamic configuration schema.
+//! - [`DisplaySettings`]: the saved settings of the dongle's screen.
 //! - [`RpcRequest`] / [`RpcResponse`]: configurator RPC messages.
 //! - [`SplitPeripheralEvent`] / [`SplitCentralCommand`]: split link PDUs.
 //! - [`framing`]: the 4-byte chunk header transport shared by USB Raw HID and
@@ -38,6 +39,7 @@ pub mod action;
 pub mod codec;
 pub mod constants;
 pub mod device;
+pub mod display;
 pub mod framing;
 pub mod keycode;
 pub mod modifiers;
@@ -61,6 +63,7 @@ pub use device::{
     LinkDiagnostics, LiveStatus, ParamTuneState, ReconnectDiagnostics, ReconnectPath,
     SplitLinkDiag,
 };
+pub use display::{DisplaySettings, HOST_NAME_LEN, HOST_PLACES, LAYER_NAME_LEN};
 pub use framing::{
     CHUNK_HEADER_SIZE, Chunk, ChunkHeader, Chunks, FrameError, FrameReassembler, HidReports,
     MAX_CHUNKS, encode_chunks, encode_hid_reports,
