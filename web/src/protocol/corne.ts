@@ -1,6 +1,6 @@
 /**
- * Howard's 42-key Corne factory defaults, transcribed 1:1 from
- * `edtoaster-zmk-keymaps/config/corne.keymap` (Base / Nav / Num layers and the
+ * Howard's 42-key Corne factory defaults, matching
+ * `crates/wren-core/src/corne.rs` (Base / Nav / Num / System layers and the
  * `hml` / `hmr` bilateral hold-tap behaviors).
  *
  * Key position numbering follows ZMK: rows 0..2 are `row * 12 + col` with the
@@ -9,7 +9,7 @@
  */
 import { CORNE_KEY_COUNT, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_LAYERS, MOD_LSHIFT, PROTOCOL_VERSION } from "./constants";
 import { kc } from "./keycodes";
-import type { Action, ComboDef, DeviceInfo, HoldTapProfile, PowerPolicy } from "./types";
+import type { Action, ComboDef, Component, DeviceInfo, HoldTapProfile, PowerPolicy } from "./types";
 
 // ---- Action shorthands -----------------------------------------------------
 export const KP = (name: string, mods = 0): Action => ({ kind: "Key", code: kc(name), mods });
@@ -19,6 +19,7 @@ export const MO = (layer: number): Action => ({ kind: "MomentaryLayer", layer })
 export const TG = (layer: number): Action => ({ kind: "ToggleLayer", layer });
 export const BT_SEL = (profile: number): Action => ({ kind: "BtSelect", profile });
 export const BT_CLR: Action = { kind: "BtClear" };
+export const BOOT = (component: Component): Action => ({ kind: "BootloaderOn", component });
 export const HT = (profile_id: number, hold: string, tap: string): Action => ({
   kind: "HoldTap",
   profile_id,
@@ -97,7 +98,7 @@ export function blankHoldTapProfile(id: number): HoldTapProfile {
 
 // ---- Layers ----------------------------------------------------------------
 
-export const CORNE_LAYER_NAMES = ["Base", "Nav", "Num"] as const;
+export const CORNE_LAYER_NAMES = ["Base", "Nav", "Num", "System"] as const;
 
 const BASE: Action[] = [
   KP("ESC"), KP("Q"), KP("W"), KP("E"), KP("R"), KP("T"),
@@ -112,12 +113,12 @@ const BASE: Action[] = [
 
 const NAV: Action[] = [
   KP("GRAVE"), KP("F1"), KP("F2"), KP("F3"), KP("F10"), BT_SEL(0),
-  BT_CLR, KP("MINUS"), KP("EQUAL"), TRANS, TRANS, TRANS,
+  TRANS, KP("MINUS"), KP("EQUAL"), TRANS, TRANS, TRANS,
   TRANS, KP("F4"), KP("F5"), KP("F6"), KP("F11"), BT_SEL(1),
   TRANS, KP("LEFT"), KP("DOWN"), KP("UP"), KP("RIGHT"), TRANS,
   TRANS, KP("F7"), KP("F8"), KP("F9"), KP("F12"), BT_SEL(2),
   TRANS, KP("N9", MOD_LSHIFT), KP("N0", MOD_LSHIFT), KP("LBKT"), KP("RBKT"), KP("C_PLAY_PAUSE"),
-  TRANS, TRANS, TRANS,
+  TRANS, MO(3), TRANS,
   TRANS, TRANS, TRANS,
 ];
 
@@ -129,12 +130,24 @@ const NUM: Action[] = [
   TRANS, KP("N7"), KP("N8"), KP("N9"), TRANS, TRANS,
   TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,
   TRANS, TRANS, TRANS,
-  KP("DEL"), TRANS, TRANS,
+  KP("DEL"), MO(3), TRANS,
 ];
 
-/** Returns fresh copies of all `MAX_LAYERS` layers (3 defined + 5 transparent). */
+/** Hold the Nav or Num layer key, then the other one. */
+const SYSTEM: Action[] = [
+  TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,
+  TRANS, TRANS, TRANS, TRANS, TRANS, BT_CLR,
+  TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,
+  TRANS, TRANS, TRANS, TRANS, TRANS, BOOT("Left"),
+  TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,
+  TRANS, TRANS, TRANS, TRANS, TRANS, BOOT("Right"),
+  TRANS, TRANS, TRANS,
+  TRANS, TRANS, TRANS,
+];
+
+/** Returns fresh copies of all `MAX_LAYERS` layers (4 defined + 4 transparent). */
 export function defaultCorneLayers(): Action[][] {
-  const defined = [BASE, NAV, NUM];
+  const defined = [BASE, NAV, NUM, SYSTEM];
   return Array.from({ length: MAX_LAYERS }, (_, i) =>
     (defined[i] ?? new Array<Action>(CORNE_KEY_COUNT).fill(TRANS)).map((a) => ({ ...a })),
   );

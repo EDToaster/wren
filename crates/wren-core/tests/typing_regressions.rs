@@ -269,10 +269,13 @@ fn full_capture_and_combo_buffers_preserve_every_chord_edge() {
 }
 
 #[test]
-fn stock_parenthesis_then_nine() {
+fn parenthesis_then_nine() {
+    // Reach num, not the system layer, with nav held.
+    let mut c = DynamicConfig::corne_default();
+    c.set_key(1, 37, Action::Transparent).unwrap();
     assert_eq!(
         replay(
-            &DynamicConfig::corne_default(),
+            &c,
             &[
                 (0, 40),
                 (10, 31),

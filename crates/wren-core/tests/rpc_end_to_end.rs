@@ -206,7 +206,7 @@ fn get_layer_returns_the_factory_keymap_over_every_transport() {
             assert_eq!(keys, factory.layers[usize::from(layer)][..42]);
         }
 
-        // Spot checks against `corne.keymap`.
+        // Spot checks of the factory layout.
         let base = session.layer(0);
         assert_eq!(base[0], Action::key(KeyCode::ESC));
         assert_eq!(base[16], Action::hold_tap(0, KeyCode::LGUI, KeyCode::F));

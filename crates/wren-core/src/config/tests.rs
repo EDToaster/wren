@@ -16,11 +16,10 @@ use super::{
 };
 
 // ---------------------------------------------------------------------
-// The factory layout against `corne.keymap`
+// The factory layout, written in ZMK notation
 // ---------------------------------------------------------------------
 
-/// `bindings` of the `def` layer, copied verbatim from
-/// `edtoaster-zmk-keymaps/config/corne.keymap`.
+/// The base layer, as in `edtoaster-zmk-keymaps/config/corne.keymap`.
 const ZMK_BASE: &str = "
 &kp ESC     &kp Q  &kp W  &kp E     &kp R            &kp T        &kp Y          &kp U            &kp I      &kp O    &kp P     &kp BACKSLASH
 &kp LSHIFT  &kp A  &kp S  &kp D     &hml LEFT_GUI F  &kp G        &kp H          &hmr LEFT_GUI J  &kp K      &kp L    &kp SEMI  &kp SINGLE_QUOTE
@@ -28,20 +27,29 @@ const ZMK_BASE: &str = "
                           &kp LALT  &mo 2            &kp SPACE    &kp BACKSPACE  &mo 1            &kp TAB
 ";
 
-/// `bindings` of the `nav` layer, copied verbatim.
+/// The nav layer.
 const ZMK_NAV: &str = "
-&kp GRAVE  &kp F1  &kp F2  &kp F3  &kp F10  &bt BT_SEL 0    &bt BT_CLR  &kp MINUS   &kp EQUAL   &trans            &trans             &trans
+&kp GRAVE  &kp F1  &kp F2  &kp F3  &kp F10  &bt BT_SEL 0    &trans      &kp MINUS   &kp EQUAL   &trans            &trans             &trans
 &trans     &kp F4  &kp F5  &kp F6  &kp F11  &bt BT_SEL 1    &trans      &kp LEFT    &kp DOWN    &kp UP            &kp RIGHT          &trans
 &trans     &kp F7  &kp F8  &kp F9  &kp F12  &bt BT_SEL 2    &trans      &kp LS(N9)  &kp LS(N0)  &kp LEFT_BRACKET  &kp RIGHT_BRACKET  &kp C_PLAY_PAUSE
-                           &trans  &trans   &trans          &trans      &trans      &trans
+                           &trans  &mo 3    &trans          &trans      &trans      &trans
 ";
 
-/// `bindings` of the `num` layer, copied verbatim.
+/// The num layer.
 const ZMK_NUM: &str = "
 &kp TAB  &kp N1  &kp N2  &kp N3  &kp N0  &trans    &trans   &trans  &trans  &trans  &trans  &trans
 &trans   &kp N4  &kp N5  &kp N6  &trans  &trans    &trans   &trans  &trans  &trans  &trans  &trans
 &trans   &kp N7  &kp N8  &kp N9  &trans  &trans    &trans   &trans  &trans  &trans  &trans  &trans
-                         &trans  &trans  &trans    &kp DEL  &trans  &trans
+                         &trans  &trans  &trans    &kp DEL  &mo 3   &trans
+";
+
+/// The system layer. `&bootloader` takes the half to reboot; ZMK's own takes
+/// no argument.
+const ZMK_SYSTEM: &str = "
+&trans  &trans  &trans  &trans  &trans  &trans    &trans  &trans  &trans  &trans  &trans  &bt BT_CLR
+&trans  &trans  &trans  &trans  &trans  &trans    &trans  &trans  &trans  &trans  &trans  &bootloader LEFT
+&trans  &trans  &trans  &trans  &trans  &trans    &trans  &trans  &trans  &trans  &trans  &bootloader RIGHT
+                        &trans  &trans  &trans    &trans  &trans  &trans
 ";
 
 /// Translates a ZMK key name to a [`KeyCode`] using the raw HID usage IDs
@@ -126,6 +134,11 @@ fn parse_zmk_bindings(bindings: &str) -> Vec<Action> {
                 "BT_CLR" => Action::BtClear,
                 other => panic!("unknown bt command {other}"),
             },
+            "&bootloader" => Action::BootloaderOn(match arg() {
+                "LEFT" => Component::Left,
+                "RIGHT" => Component::Right,
+                other => panic!("unknown half {other}"),
+            }),
             "&trans" => Action::Transparent,
             other => panic!("unknown behavior {other}"),
         };
@@ -135,9 +148,12 @@ fn parse_zmk_bindings(bindings: &str) -> Vec<Action> {
 }
 
 #[test]
-fn factory_layers_match_the_zmk_keymap_key_for_key() {
+fn factory_layers_match_key_for_key() {
     let config = DynamicConfig::corne_default();
-    for (layer, bindings) in [ZMK_BASE, ZMK_NAV, ZMK_NUM].into_iter().enumerate() {
+    for (layer, bindings) in [ZMK_BASE, ZMK_NAV, ZMK_NUM, ZMK_SYSTEM]
+        .into_iter()
+        .enumerate()
+    {
         let expected = parse_zmk_bindings(bindings);
         assert_eq!(expected.len(), 42, "layer {layer}");
         for (key, expected) in expected.iter().enumerate() {
@@ -227,8 +243,8 @@ fn factory_config_fills_the_rest_with_safe_defaults() {
     assert_eq!(config.power_policy, PowerPolicy::DEFAULT);
     assert_eq!(config.validate(), Ok(()));
 
-    // Layers 3 to 7 are transparent.
-    for layer in &config.layers[3..] {
+    // Layers 4 to 7 are transparent.
+    for layer in &config.layers[4..] {
         assert_eq!(layer[..42], [Action::Transparent; 42]);
     }
     // Positions a Corne does not have are inert on every layer.
