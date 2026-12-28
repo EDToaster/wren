@@ -3,8 +3,7 @@
 use core::cell::Cell;
 
 use crate::{
-    Battery, Color, Half, HostLink, LAYERS, Model, Rect, SCREENS, Scene, Side, Target,
-    model::HOSTS, scene::Shown,
+    Battery, Color, Half, HostLink, LAYERS, Model, Rect, SCREENS, Scene, Side, Target, scene::Shown,
 };
 
 /// Finger movement that turns a touch into a swipe, in pixels.
@@ -206,9 +205,26 @@ struct Finger {
     now: (i16, i16),
     at: u64,
     target: Option<Target>,
+    /// What the screen showed when the finger went down: a touch means that.
+    seen: Model,
+    seen_alert: Option<Alert>,
     sideways: Option<bool>,
     /// Already acted on as a hold, or only woke the screen.
     spent: bool,
+}
+
+/// What a tap, hold or swipe does, worked out from one state of the screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Open,
+    Close,
+    Peek,
+    Page(u8),
+    Send(Command),
+    /// Close the list, switching to this computer first if given.
+    Choose(Option<u8>),
+    Dismiss(Option<(Side, AlertKind)>),
+    Nothing,
 }
 
 /// Warnings about one half.
@@ -274,6 +290,10 @@ pub struct Ui {
     view: View,
     page: u8,
     finger: Option<Finger>,
+    /// The model the panel was last drawn from.
+    drawn: Model,
+    /// `Pair` was sent from the list, which may not show pairing yet.
+    asked_to_pair: bool,
     opened_at: u64,
     peek_until: u64,
     halves: [HalfWatch; 2],
@@ -314,6 +334,8 @@ impl Ui {
             view: View::Home,
             page: 0,
             finger: None,
+            drawn: Model::default(),
+            asked_to_pair: false,
             opened_at: 0,
             peek_until: 0,
             halves: [HalfWatch::default(); 2],
@@ -426,7 +448,7 @@ impl Ui {
         self.active_at = now;
         let Some(at) = at else {
             if let Some(f) = self.finger.take() {
-                self.lift(&f);
+                self.lift(&f, now);
             }
             if self.view == View::Switcher {
                 self.opened_at = now;
@@ -443,6 +465,8 @@ impl Ui {
                 now: at,
                 at: now,
                 target: self.scene.hit(at.0, at.1),
+                seen: self.drawn.clone(),
+                seen_alert: self.shown_alert,
                 sideways: None,
                 spent: dark,
             });
@@ -458,7 +482,7 @@ impl Ui {
     }
 
     /// When holding still on `target` does something, and how soon.
-    fn hold(&self, target: Option<Target>) -> Option<(u64, Command)> {
+    fn hold(&self, model: &Model, target: Option<Target>) -> Option<(u64, Command)> {
         match (self.view, target?) {
             (View::Home, Target::Layer | Target::Lock(_)) => Some((HOLD_MS, Command::LockLayer(0))),
             (View::Home, Target::Hosts) if SCREENS.len() > 1 => Some((
@@ -468,7 +492,7 @@ impl Ui {
             // A new computer may pair in the place of one already there.
             (View::Switcher, Target::Host(h))
                 if h != 0
-                    && self.model.hosts.get(usize::from(h)).is_some_and(|host| {
+                    && model.hosts.get(usize::from(h)).is_some_and(|host| {
                         !matches!(host.link, HostLink::Empty | HostLink::Pairing)
                     }) =>
             {
@@ -483,24 +507,32 @@ impl Ui {
             .finger
             .as_ref()
             .filter(|f| !f.spent && f.sideways.is_none())?;
-        self.hold(f.target).map(|(ms, c)| (f.at + ms, c))
+        self.hold(&f.seen, f.target).map(|(ms, c)| (f.at + ms, c))
     }
 
     fn check_hold(&mut self, now: u64) {
-        if let Some((due, command)) = self.hold_due()
-            && now >= due
-        {
-            if let Some(f) = &mut self.finger {
-                f.spent = true;
-            }
-            if let Command::SaveScreen(n) = command {
-                self.set_screen(n);
-            }
-            self.send(command);
+        let Some((_, command)) = self.hold_due().filter(|(due, _)| now >= *due) else {
+            return;
+        };
+        let Some(f) = &mut self.finger else {
+            return;
+        };
+        f.spent = true;
+        let target = f.target;
+        // If its meaning changed, the hold does nothing.
+        if self.hold(&self.model, target).map(|(_, c)| c) != Some(command) {
+            return;
         }
+        if let Command::SaveScreen(n) = command {
+            self.set_screen(n);
+        }
+        self.send(command);
     }
 
     fn send(&mut self, command: Command) {
+        if let Command::Pair(_) = command {
+            self.asked_to_pair = true;
+        }
         if self.commands.is_full() {
             self.commands.pop_front();
         }
@@ -540,33 +572,67 @@ impl Ui {
         })
     }
 
-    fn lift(&mut self, f: &Finger) {
+    fn lift(&mut self, f: &Finger, now: u64) {
         if f.spent {
             return;
         }
-        if f.sideways.is_some() {
+        let (then, is) = if let Some(sideways) = f.sideways {
             // `drag` reads the finger that was just taken out.
-            let sideways = f.sideways == Some(true);
             let by = if sideways {
                 f.now.0 - f.start.0
             } else {
                 f.now.1 - f.start.1
             };
-            if by.abs() >= SWIPE_COMMIT {
-                self.swipe(sideways, by < 0);
+            if by.abs() < SWIPE_COMMIT {
+                return;
             }
+            (
+                self.swipe(&f.seen, sideways, by < 0),
+                self.swipe(&self.model, sideways, by < 0),
+            )
         } else if f.target.is_some() && self.scene.hit(f.now.0, f.now.1) == f.target {
-            self.tap(f.target);
+            (
+                self.tap(&f.seen, f.seen_alert, f.target),
+                self.tap(&self.model, self.alert(now), f.target),
+            )
+        } else {
+            return;
+        };
+        if then == is {
+            self.act(is);
+        } else if then == Act::Send(Command::StopPairing) {
+            // A cancel stays a cancel; the firmware ignores a needless one.
+            self.send(Command::StopPairing);
+        }
+    }
+
+    fn act(&mut self, act: Act) {
+        match act {
+            Act::Open => self.open(),
+            Act::Close => self.close(),
+            Act::Peek => self.peek_until = self.active_at + PEEK_MS,
+            Act::Page(p) => self.page = p,
+            Act::Send(c) => self.send(c),
+            Act::Choose(host) => {
+                if let Some(h) = host {
+                    self.send(Command::SelectHost(h));
+                }
+                self.close();
+            }
+            Act::Dismiss(_) => self.dismiss(),
+            Act::Nothing => {}
         }
     }
 
     fn close(&mut self) {
         self.view = View::Home;
         self.page = 0;
-        // Leaving the switcher ends an unfinished pairing.
-        if self.pairing() {
+        // Leaving the switcher ends an unfinished pairing, even one the
+        // model does not show yet.
+        if self.pairing() || self.asked_to_pair {
             self.send(Command::StopPairing);
         }
+        self.asked_to_pair = false;
     }
 
     fn pairing(&self) -> bool {
@@ -580,61 +646,53 @@ impl Ui {
         self.opened_at = self.active_at;
     }
 
-    fn swipe(&mut self, sideways: bool, back: bool) {
-        let pages = SCREENS[usize::from(self.screen)].switcher_pages();
+    fn pages(&self) -> u8 {
+        SCREENS[usize::from(self.screen)].switcher_pages()
+    }
+
+    /// What a swipe does, seeing `model`.
+    fn swipe(&self, model: &Model, sideways: bool, back: bool) -> Act {
         match (self.view, sideways, back) {
             (View::Home, true, _) => {
-                let host = self.model.neighbour(if back { 1 } else { -1 });
-                if host != self.model.host {
-                    self.send(Command::SelectHost(host));
+                let host = model.neighbour(if back { 1 } else { -1 });
+                if host == model.host {
+                    Act::Nothing
+                } else {
+                    Act::Send(Command::SelectHost(host))
                 }
             }
-            (View::Home, false, true) => self.open(),
-            (View::Home, false, false) => self.peek_until = self.active_at + PEEK_MS,
+            (View::Home, false, true) => Act::Open,
+            (View::Home, false, false) => Act::Peek,
             (View::Switcher, true, true) => {
-                self.page = (self.page + 1).min(pages.saturating_sub(1))
+                Act::Page((self.page + 1).min(self.pages().saturating_sub(1)))
             }
-            (View::Switcher, true, false) if self.page > 0 => self.page -= 1,
-            (View::Switcher, false, true) => {}
-            (View::Switcher, _, false) => self.close(),
+            (View::Switcher, true, false) if self.page > 0 => Act::Page(self.page - 1),
+            (View::Switcher, false, true) => Act::Nothing,
+            (View::Switcher, _, false) => Act::Close,
         }
     }
 
-    fn tap(&mut self, target: Option<Target>) {
+    /// What a tap on `target` does, seeing `model` and `alert`.
+    fn tap(&self, model: &Model, alert: Option<Alert>, target: Option<Target>) -> Act {
+        let Some(target) = target else {
+            return Act::Nothing;
+        };
         match target {
-            Some(Target::Hosts) => self.open(),
-            Some(Target::Home) => self.close(),
-            Some(Target::Page(p)) => {
-                self.page = p.min(
-                    SCREENS[usize::from(self.screen)]
-                        .switcher_pages()
-                        .saturating_sub(1),
-                )
-            }
-            Some(Target::Layer) => {
-                let next = (self.model.locked + 1) % self.model.layer_count.clamp(1, LAYERS as u8);
-                self.send(Command::LockLayer(next));
-            }
-            Some(Target::Lock(n)) => self.send(Command::LockLayer(if n == self.model.locked {
-                0
-            } else {
-                n
-            })),
-            Some(Target::Host(h)) if usize::from(h) < HOSTS => {
-                match self.model.hosts[usize::from(h)].link {
-                    HostLink::Empty if h != 0 => self.send(Command::Pair(h)),
-                    HostLink::Pairing => self.send(Command::StopPairing),
-                    _ => {
-                        if h != self.model.host {
-                            self.send(Command::SelectHost(h));
-                        }
-                        self.close();
-                    }
-                }
-            }
-            Some(Target::Host(_)) | None => {}
-            Some(Target::Alert) => self.dismiss(),
-            Some(Target::Send(c)) => self.send(c),
+            Target::Hosts => Act::Open,
+            Target::Home => Act::Close,
+            Target::Page(p) => Act::Page(p.min(self.pages().saturating_sub(1))),
+            Target::Layer => Act::Send(Command::LockLayer(
+                (model.locked + 1) % model.layer_count.clamp(1, LAYERS as u8),
+            )),
+            Target::Lock(n) => Act::Send(Command::LockLayer(if n == model.locked { 0 } else { n })),
+            Target::Host(h) => match model.hosts.get(usize::from(h)).map(|host| host.link) {
+                None => Act::Nothing,
+                Some(HostLink::Empty) if h != 0 => Act::Send(Command::Pair(h)),
+                Some(HostLink::Pairing) => Act::Send(Command::StopPairing),
+                Some(_) => Act::Choose((h != model.host).then_some(h)),
+            },
+            Target::Alert => Act::Dismiss(topic(alert)),
+            Target::Send(c) => Act::Send(c),
         }
     }
 
@@ -760,6 +818,7 @@ impl Ui {
         };
         self.scene.clear();
         SCREENS[usize::from(self.screen)].draw(&cx, &mut self.scene);
+        self.drawn.clone_from(&self.model);
         let mut wake = cx.wake.get();
         self.shown.update(&self.scene);
 
