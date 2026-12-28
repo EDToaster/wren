@@ -274,9 +274,17 @@ impl Store {
     }
 
     /// Saves `screen` as the chosen screen design, leaving the rest of the
-    /// saved settings, and the saved config, as they are.
+    /// saved settings, and the saved config, as they are. Nothing is written
+    /// if the flash cannot be read: defaults in place of saved settings
+    /// that may well be fine would lose the names.
     pub async fn save_screen(&mut self, screen: u8) -> bool {
-        let mut display = self.stored_display().await.unwrap_or_default();
+        let stored = match self.get::<DisplaySettings>(StorageKey::DISPLAY).await {
+            Err(StorageError::Flash(_)) => return false,
+            stored => stored.ok().flatten(),
+        };
+        let mut display = stored
+            .filter(|d| wren_core::config::validate_display(d).is_ok())
+            .unwrap_or_default();
         display.screen = screen;
         self.save_display(&display).await
     }

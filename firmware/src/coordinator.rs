@@ -648,7 +648,7 @@ impl Central<'_> {
                 if usize::from(screen) < wren_ui::SCREENS.len() {
                     self.config.display.screen = screen;
                     // Only the screen choice: unsaved keymap edits stay
-                    // unsaved.
+                    // unsaved. If it cannot be saved, it lasts until reset.
                     let _ = self.store.lock().await.save_screen(screen).await;
                 }
                 false
