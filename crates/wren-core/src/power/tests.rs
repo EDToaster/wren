@@ -515,6 +515,28 @@ fn continuously_typing_with_peer_absent_only_gets_bounded_probes() {
 }
 
 #[test]
+fn a_rearmed_scan_starts_over_at_once_even_in_the_cooldown() {
+    let mut manager = linked_central();
+    let _ = manager.on_split_connected(false, 10, &POLICY);
+    let _ = manager.tick(330_010, &POLICY);
+    assert_eq!(manager.scan_mode(), ScanMode::Stopped);
+    // Too soon for activity to start a probe.
+    assert!(manager.on_activity(400_000, &POLICY).is_empty());
+    let commands = manager.rearm_scan(400_000, &POLICY);
+    assert_eq!(commands.as_slice(), [SetScanDuty(ScanMode::Fast)]);
+    // Then the usual backoff.
+    let commands = manager.tick(430_000, &POLICY);
+    assert!(commands.contains(&SetScanDuty(ScanMode::Slow)));
+}
+
+#[test]
+fn a_rearmed_scan_leaves_a_linked_peer_alone() {
+    let mut manager = linked_central();
+    assert!(manager.rearm_scan(1_000, &POLICY).is_empty());
+    assert_eq!(manager.scan_mode(), ScanMode::Stopped);
+}
+
+#[test]
 fn late_tick_skips_straight_to_the_current_backoff_stage() {
     let policy = PowerPolicy {
         sleep_timeout_ms: 0,

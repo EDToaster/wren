@@ -47,7 +47,7 @@ Wren is a greenfield, battery-first wireless split keyboard firmware written in 
 
 ### Bounded Scan and Advertising Backoff
 
-- When a peripheral is missing at boot or disconnects, the central scans at 20% duty for 30 s and 5% duty for 5 min, then stops. Local typing cannot extend those windows. After 5 min stopped, a key can trigger a 30 s probe at 5% duty. Attaching USB while disconnected starts a fresh fast window.
+- When a peripheral is missing at boot or disconnects, the central scans at 20% duty for 30 s and 5% duty for 5 min, then stops. Local typing cannot extend those windows. After 5 min stopped, a key can trigger a 30 s probe at 5% duty. Attaching USB while disconnected starts a fresh fast window. On a dongle with a screen, whose keys are on the halves it looks for, any touch does too, including the one that wakes a dark screen (`wren_ui::Command::Wake`).
 - Similarly, unconnected BLE advertising steps down from fast (100 ms) to slow (1,000 ms) and halts before deep sleep.
 - A wake burst goes in front of that ladder: 5 s at 20 ms, then the full fast window. Only two events start one: a boot whose `POWER.RESETREAS` says a key woke the half from System OFF, and (on the central) `BtSelect`. Activity during a burst neither extends nor repeats it, and later activity re-arms fast advertising as before, so typing cannot hold the radio at 20 ms. A burst costs about 250 advertising events.
 

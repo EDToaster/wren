@@ -47,6 +47,9 @@ pub enum Command {
     LockLayer(u8),
     /// The person picked this screen design; remember it.
     SaveScreen(u8),
+    /// A touch woke the dark screen: someone is there and may want the
+    /// halves found again.
+    Wake,
 }
 
 /// Which of the two views is open.
@@ -431,6 +434,9 @@ impl Ui {
             return;
         };
         if self.finger.is_none() {
+            if dark {
+                self.send(Command::Wake);
+            }
             self.touch_at = now;
             self.finger = Some(Finger {
                 start: at,

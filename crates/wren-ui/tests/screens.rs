@@ -138,8 +138,14 @@ fn a_dark_screen_does_nothing_and_a_touch_only_wakes_it() {
         assert_eq!(rig.run(600_000), 0, "{name}: woke in the dark");
         rig.tap(WIDTH / 2, HEIGHT / 2);
         assert!(rig.ui.backlight(rig.now) > 0);
+        assert_eq!(rig.ui.next_command(), Some(Command::Wake));
         assert_eq!(rig.ui.next_command(), None);
         assert_eq!(rig.ui.view(), View::Home);
+        // Only a touch on a dark screen wakes anything.
+        rig.tap(WIDTH / 2, HEIGHT / 2);
+        while let Some(command) = rig.ui.next_command() {
+            assert_ne!(command, Command::Wake, "{name}: woke a lit screen");
+        }
     });
 }
 

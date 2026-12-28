@@ -616,7 +616,11 @@ impl Central<'_> {
                 return false;
             }
         };
+        // Someone is at the dongle, so look for absent halves again even if
+        // the search gave up: their keys cannot restart it.
+        let _ = self.discovery.rearm_scan(t, &self.config.power_policy);
         match cmd {
+            Touch::Wake => false,
             Touch::SelectHost(host) => self.select_computer(host, t),
             Touch::Pair(host) => {
                 let Some(slot) = host.checked_sub(1) else {

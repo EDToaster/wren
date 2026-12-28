@@ -165,6 +165,7 @@ pub extern "C" fn take_command() -> u32 {
                 (3, i)
             }
             Command::SaveScreen(i) => (4, i),
+            Command::Wake => (6, 0),
         };
         r.set(&m);
         (tag << 8) | u32::from(arg)
@@ -200,7 +201,8 @@ fn idle_time_starts_when_the_preview_opens_not_at_the_fixture_epoch() {
     touch(80, 100);
     touch(-1, -1);
     assert_eq!(backlight(), 70);
-    assert_eq!(take_command(), 0, "first swipe just wakes the screen");
+    assert_eq!(take_command(), 0x600, "first swipe just wakes the screen");
+    assert_eq!(take_command(), 0);
     touch(180, 100);
     touch(80, 100);
     touch(-1, -1);
