@@ -841,7 +841,6 @@ impl<'a> Hosts<'a> {
     }
 
     /// Opens the pairing window of `slot` and closes any other.
-    #[cfg(feature = "screen")]
     fn pair(&self, slot: Option<u8>) {
         for (index, host) in (0..).zip(&self.slots) {
             let open = slot == Some(index);
@@ -1045,18 +1044,19 @@ async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
         // meant for the new profile.
         let input = select4(
             inputs.profile.changed(),
-            bus::HOST_CMD.receive(),
+            select(bus::HOST_CMD.receive(), pairing()),
             bus::BLE_HID.receive(),
             levels,
         );
         match input.await {
             Either4::First(next) => hosts.select(next),
-            Either4::Second(HostCmd::Clear(slot)) => hosts.command(slot, SlotCmd::Clear),
-            Either4::Second(HostCmd::Disconnect(slot)) => {
+            Either4::Second(Either::First(HostCmd::Clear(slot))) => {
+                hosts.command(slot, SlotCmd::Clear);
+            }
+            Either4::Second(Either::First(HostCmd::Disconnect(slot))) => {
                 hosts.command(slot, SlotCmd::Disconnect);
             }
-            #[cfg(feature = "screen")]
-            Either4::Second(HostCmd::Pair(slot)) => hosts.pair(slot),
+            Either4::Second(Either::Second(slot)) => hosts.pair(slot),
             Either4::Third(report) => hosts.route(report),
             Either4::Fourth(Either4::First(dbm)) => hosts.set_tx_power(dbm),
             Either4::Fourth(Either4::Second(level)) => hosts.set_battery(ctx.server, level),
@@ -1066,6 +1066,15 @@ async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
             Either4::Fourth(Either4::Fourth(state)) => hosts.set_power_state(state),
         }
     }
+}
+
+/// The slot whose pairing window the coordinator opened, whenever that
+/// changes. Only a dongle with a screen has windows.
+async fn pairing() -> Option<u8> {
+    #[cfg(feature = "screen")]
+    return bus::screen::PAIRING.wait().await;
+    #[cfg(not(feature = "screen"))]
+    pending().await
 }
 
 // ---------------------------------------------------------------------------

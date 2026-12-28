@@ -31,10 +31,6 @@ pub enum HostCmd {
     Clear(u8),
     /// Disconnect the host in this slot without erasing its bond.
     Disconnect(u8),
-    /// Let a new host pair in this slot, keeping the bonded one until it
-    /// has; `None` stops that.
-    #[cfg(feature = "screen")]
-    Pair(Option<u8>),
 }
 pub static HOST_CMD: Queue<HostCmd, 8> = Queue::new();
 pub static DEBOUNCE: State<(u8, u8)> = State::new_with((1, 10));
@@ -165,6 +161,10 @@ pub mod screen {
     pub static COMMANDS: Queue<wren_ui::Command, 8> = Queue::new();
     /// Host slots with a bond, bit `n` for slot `n`, whenever that changes.
     pub static BONDS: Signal<M, u8> = Signal::new();
+    /// The host slot a new host may pair in, keeping the bonded one until
+    /// it has, or `None`. Only the latest value counts, so it is never lost
+    /// to a full queue.
+    pub static PAIRING: Signal<M, Option<u8>> = Signal::new();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Look {

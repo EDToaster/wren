@@ -661,7 +661,7 @@ impl Central<'_> {
         let slot = self.screen.pairing.slot();
         if slot != self.screen.pairing_sent {
             self.screen.pairing_sent = slot;
-            send_host_cmd(HostCmd::Pair(slot));
+            bus::screen::PAIRING.signal(slot);
         }
         let d = &self.config.display;
         let look = bus::screen::Look {
