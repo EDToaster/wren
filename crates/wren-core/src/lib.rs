@@ -24,6 +24,7 @@
 //!   advertisement.
 //! - [`rpc_handler`]: [`handle_rpc_request`], which applies configurator RPC
 //!   requests to a [`DynamicConfig`].
+//! - [`split_link`]: when to retry the link between the halves.
 //!
 //! # Firmware integration sketch
 //!
@@ -57,6 +58,7 @@ pub mod power;
 pub mod profile;
 pub mod reconnect;
 pub mod rpc_handler;
+pub mod split_link;
 
 /// Re-export of the wire protocol crate the engine is built on.
 pub use wren_protocol as protocol;
