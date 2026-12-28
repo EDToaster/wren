@@ -2156,24 +2156,27 @@ async fn serve<'a>(
         }
     };
 
-    // `Some` is a command, `None` a pairing whose profile was deselected
-    // or whose window closed. Either waits for a check in progress.
+    // A command taken from `slot.cmd`, kept here so that it is carried out
+    // however the link ends.
+    let cmd = Cell::new(None);
+    // Ends the link for a command, or for a pairing whose profile was
+    // deselected or whose window closed. Either waits for a check in
+    // progress.
     let stop = async {
-        let mut cmd = None;
         loop {
             if !checking.busy.get()
-                && (cmd.is_some()
+                && (cmd.get().is_some()
                     || pairing
                         && !up.get()
                         && (!slot.active.get() || windowed && !slot.window.get()))
             {
-                break cmd;
+                break;
             }
             let woken = select3(slot.cmd.wait(), slot.stop_wake.wait(), checking.done.wait());
             if let Either3::First(next) = woken.await
-                && cmd != Some(SlotCmd::Clear)
+                && cmd.get() != Some(SlotCmd::Clear)
             {
-                cmd = Some(next);
+                cmd.set(Some(next));
             }
         }
     };
@@ -2214,16 +2217,15 @@ async fn serve<'a>(
     if usable {
         bus::EVENTS.send(Event::Host(index, false)).await;
     }
+    if cmd.get() == Some(SlotCmd::Clear) {
+        // While the link still holds its subscriptions, so that the stack
+        // forgets them along with the bond.
+        guard.revoke(stack, store).await;
+        *subscribed = 0;
+    }
     match ended {
-        Either4::Fourth(cmd) => {
-            if cmd == Some(SlotCmd::Clear) {
-                // While the link still holds its subscriptions, so that the
-                // stack forgets them along with the bond.
-                guard.revoke(stack, store).await;
-                *subscribed = 0;
-            }
-            End::Stopped
-        }
+        Either4::Fourth(()) => End::Stopped,
+        _ if cmd.get().is_some() => End::Stopped,
         _ => End::Dropped { usable },
     }
 }
