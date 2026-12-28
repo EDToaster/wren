@@ -108,7 +108,6 @@ pub async fn prepare_multirole(stack: &BleStack<'_>) {
 /// for the directed advertisement the host should answer. Applying the same
 /// entries early is harmless: trouble's later sync rebuilds the list from
 /// the same bonds. Failures only cost directed advertising its reach.
-#[cfg(not(feature = "dongle"))]
 pub async fn prime_resolving_list(stack: &BleStack<'_>, store: &crate::storage::SharedStore) {
     use bt_hci::cmd::le::{
         LeAddDeviceToResolvingList, LeSetAddrResolutionEnable, LeSetPrivacyMode,
@@ -206,37 +205,29 @@ pub fn stack<const CENTRAL: bool>(
     static RNG: StaticCell<Rng<'static, Blocking>> = StaticCell::new();
     let mut builder = nrf_sdc::Builder::new().unwrap().support_le_2m_phy();
     let dongle = CENTRAL && cfg!(feature = "dongle");
-    // The central half of a keyboard serves every BLE host profile at once,
-    // next to its link to the other half.
-    let hosts = CENTRAL && !dongle;
-    if hosts {
+    if CENTRAL {
         // Controller-based privacy: the resolving list lets directed
         // advertising aim at a host's current private address, and lets the
         // controller resolve hosts' private addresses itself.
-        builder = builder.support_le_privacy();
-    }
-    if CENTRAL {
         builder = builder
+            .support_le_privacy()
             .support_scan()
             .support_central()
             .support_phy_update_central()
             .support_dle_central()
             .support_connection_subrating_central();
     }
-    if !dongle {
-        builder = builder
-            .support_adv()
-            .support_peripheral()
-            .support_phy_update_peripheral()
-            .support_dle_peripheral()
-            .support_connection_subrating_peripheral();
-    }
     let builder = builder
+        .support_adv()
+        .support_peripheral()
+        .support_phy_update_peripheral()
+        .support_dle_peripheral()
+        .support_connection_subrating_peripheral()
         .central_count(if dongle { 2 } else { u8::from(CENTRAL) })
         .unwrap()
-        .peripheral_count(if hosts { HOST_LINKS } else { u8::from(!dongle) })
+        .peripheral_count(if CENTRAL { HOST_LINKS } else { 1 })
         .unwrap()
-        .adv_count(u8::from(!dongle))
+        .adv_count(1)
         .unwrap()
         // Six transmit buffers per link, which also sets how many packets
         // the host stack may queue on one link, so a burst of reports goes
@@ -244,35 +235,62 @@ pub fn stack<const CENTRAL: bool>(
         .buffer_cfg(251, 251, 6, 3)
         .unwrap();
     let rng = RNG.init(Rng::new_blocking(rng));
-    // Each image references only one of the two sets of buffers, so the
-    // other set does not end up in it.
-    if hosts {
+    // Each image references only one of the three sets of buffers, so the
+    // others do not end up in it.
+    if dongle {
+        dongle_links(builder, p, rng, mpsl)
+    } else if CENTRAL {
         host_links(builder, p, rng, mpsl)
     } else {
         split_links(builder, p, rng, mpsl)
     }
 }
 
-/// Host links of the central half: one per BLE host profile.
+/// Host links of the central half and of the dongle: one per BLE host
+/// profile.
 const HOST_LINKS: u8 = wren_protocol::MAX_BT_PROFILES as u8;
 const _: () = assert!(HOST_LINKS == 4);
 
 type Entropy = Rng<'static, Blocking>;
 
-/// Buffers of the peripheral half and of the dongle: at most two links.
+/// Buffers of the peripheral half: its link to the central.
 fn split_links(
     builder: nrf_sdc::Builder,
     p: nrf_sdc::Peripherals<'static>,
     rng: &'static mut Entropy,
     mpsl: &'static Radio,
 ) -> BleStack<'static> {
-    // Two links with 6 × 251 B TX and 3 × 251 B RX buffers each, a legacy
-    // advertiser, scanner and subrating fit within 12 KiB by Nordic's sdc.h
-    // upper bounds: the dongle's worst case is two central links (2 × 3113),
-    // shared central memory (21), the scanner (720), initiator (384), filter
-    // accept list (68) and subrating on two links (132), 7 551 B.
+    // One peripheral link with 6 × 251 B TX and 3 × 251 B RX buffers (3233
+    // + 17), a legacy advertiser (574) and subrating (72) fit within 12 KiB
+    // by Nordic's sdc.h upper bounds.
     static MEM: StaticCell<Mem<12_288>> = StaticCell::new();
     static RES: StaticCell<HostResources<DefaultPacketPool, 2, 6, 1, 6>> = StaticCell::new();
+    build(
+        builder,
+        p,
+        rng,
+        mpsl,
+        MEM.init_with(Mem::new),
+        RES.init_with(HostResources::new),
+    )
+}
+
+/// Buffers of the dongle: both halves plus [`HOST_LINKS`] hosts.
+fn dongle_links(
+    builder: nrf_sdc::Builder,
+    p: nrf_sdc::Peripherals<'static>,
+    rng: &'static mut Entropy,
+    mpsl: &'static Radio,
+) -> BleStack<'static> {
+    // Nordic's sdc.h upper bounds for two central and four peripheral links
+    // with 6 × 251 B TX and 3 × 251 B RX buffers each (2 × 3113 + 21 + 4 ×
+    // 3233 + 17), the scanner (720), initiator (384), filter accept list
+    // (68), one legacy advertiser (574) and subrating on six links (372) add
+    // up to 21 314 B.
+    static MEM: StaticCell<Mem<24_576>> = StaticCell::new();
+    // Six links, and bonds for four hosts and both halves with room for one
+    // that is still pairing.
+    static RES: StaticCell<HostResources<DefaultPacketPool, 6, 14, 1, 8>> = StaticCell::new();
     build(
         builder,
         p,

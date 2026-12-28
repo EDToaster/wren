@@ -25,7 +25,9 @@
 //! without a bond is *open*: while it is the active one the keyboard
 //! advertises as discoverable, and the first host that pairs is persisted. A
 //! profile with a bond accepts that host only, so pairing a different host
-//! needs the profile to be cleared first.
+//! needs the profile to be cleared first, or, from the dongle's screen, a
+//! pairing window: for its duration the profile is open while its bonded host
+//! is turned away, and the bond is only replaced once a new host has paired.
 //!
 //! Every profile uses the same device address, and the stack tells bonds
 //! apart by the host's identity address. One host can therefore be bonded to
@@ -648,6 +650,10 @@ struct HostSlot<'a> {
     hid: Channel<NoopRawMutex, HidReport, { bus::HID_QUEUE }>,
     /// A pairing on another link replaced this slot's bond in the stack.
     mend: Wake,
+    /// A new host may pair in place of the bonded one.
+    window: Cell<bool>,
+    /// `window` changed, for the task that owns the bond.
+    window_wake: Wake,
     // One per waiter, so that a change wakes each of them. Every waiter
     // reads the state it waits for, so a wake-up without a change is fine.
     /// `active` changed, for whoever decides to drop the link.
@@ -676,6 +682,8 @@ impl HostSlot<'_> {
             cmd: Signal::new(),
             hid: Channel::new(),
             mend: Signal::new(),
+            window: Cell::new(false),
+            window_wake: Signal::new(),
             stop_wake: Signal::new(),
             reports_wake: Signal::new(),
             power_wake: Signal::new(),
@@ -820,6 +828,36 @@ impl<'a> Hosts<'a> {
         if let Some(slot) = self.slots.get(usize::from(slot)) {
             slot.command(cmd);
         }
+    }
+
+    /// Opens the pairing window of `slot` and closes any other.
+    #[cfg(feature = "screen")]
+    fn pair(&self, slot: Option<u8>) {
+        for (index, host) in (0..).zip(&self.slots) {
+            let open = slot == Some(index);
+            if host.window.replace(open) == open {
+                continue;
+            }
+            host.window_wake.signal(());
+            host.stop_wake.signal(());
+            if open && host.identity.get().is_some() {
+                // Makes room for the new host.
+                host.command(SlotCmd::Disconnect);
+            }
+        }
+        self.adv_wake.signal(());
+    }
+
+    /// Publishes what the guard of `index` allows.
+    fn sync(&self, index: u8, guard: &Guard) {
+        self.slots[usize::from(index)].sync(guard);
+        #[cfg(feature = "screen")]
+        bus::screen::BONDS.signal(
+            (0..)
+                .zip(&self.slots)
+                .filter(|(_, slot)| slot.identity.get().is_some())
+                .fold(0, |mask, (index, _)| mask | 1 << index),
+        );
     }
 
     fn set_tx_power(&self, dbm: i8) {
@@ -1010,6 +1048,8 @@ async fn router(ctx: &Ctx<'_, '_, '_>, mut inputs: Inputs) {
             Either4::Second(HostCmd::Disconnect(slot)) => {
                 hosts.command(slot, SlotCmd::Disconnect);
             }
+            #[cfg(feature = "screen")]
+            Either4::Second(HostCmd::Pair(slot)) => hosts.pair(slot),
             Either4::Third(report) => hosts.route(report),
             Either4::Fourth(Either4::First(dbm)) => hosts.set_tx_power(dbm),
             Either4::Fourth(Either4::Second(level)) => hosts.set_battery(ctx.server, level),
@@ -1442,16 +1482,28 @@ async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut s
     } = *ctx;
     let slot = &hosts.slots[usize::from(index)];
     loop {
-        slot.sync(&guard);
+        guard.set_replacing(slot.window.get());
+        hosts.sync(index, &guard);
         slot.busy.set(false);
         hosts.adv_wake.signal(());
         let conn = loop {
-            match select3(slot.mend.wait(), slot.link.wait(), slot.cmd.wait()).await {
-                Either3::First(()) => guard.reassert(stack),
-                Either3::Second(conn) => break Some(conn),
-                Either3::Third(SlotCmd::Clear) => break None,
+            let woken = select4(
+                slot.mend.wait(),
+                slot.link.wait(),
+                slot.cmd.wait(),
+                slot.window_wake.wait(),
+            );
+            match woken.await {
+                Either4::First(()) => guard.reassert(stack),
+                Either4::Second(conn) => break Some(conn),
+                Either4::Third(SlotCmd::Clear) => break None,
                 // There is no link to drop.
-                Either3::Third(SlotCmd::Disconnect) => {}
+                Either4::Third(SlotCmd::Disconnect) => {}
+                Either4::Fourth(()) => {
+                    guard.set_replacing(slot.window.get());
+                    hosts.sync(index, &guard);
+                    hosts.adv_wake.signal(());
+                }
             }
         };
         let Some(conn) = conn else {
@@ -1463,7 +1515,7 @@ async fn slot_task<'a>(ctx: &Ctx<'a, '_, '_>, index: u8, mut guard: Guard, mut s
             continue;
         };
         let end = serve(ctx, index, &mut guard, &mut subscribed, conn).await;
-        slot.sync(&guard);
+        hosts.sync(index, &guard);
         if let End::Dropped { usable: false } = end {
             // A peer that keeps failing must not keep the radio busy. The
             // slot stays taken meanwhile, unless it is needed.
@@ -1538,6 +1590,8 @@ async fn serve<'a>(
     }
     // Only the active profile takes in a new host.
     let pairing = guard.open();
+    // In a pairing window, which can close before the host has paired.
+    let replacing = guard.replacing();
     let handle = conn.handle().raw();
     let Ok(gatt) = conn.with_attribute_server(&server.server) else {
         return End::Dropped { usable: false };
@@ -1636,12 +1690,15 @@ async fn serve<'a>(
             let trusted = trust == Trust::Trusted;
             if trusted && !up.get() {
                 if guard.fresh() {
-                    // A host that just paired starts without any.
+                    // A host that just paired starts without any, and its
+                    // pairing window is done.
                     *subscribed = 0;
+                    slot.private.set(None);
+                    slot.window.set(false);
                 }
                 restore_subscriptions(server, &gatt, *subscribed);
                 // A profile that just got its host is no longer open.
-                slot.sync(guard);
+                hosts.sync(index, guard);
                 hosts.adv_wake.signal(());
                 // The coordinator sends its current report once it sees
                 // the link; anything older is stale.
@@ -2058,10 +2115,11 @@ async fn serve<'a>(
         }
     };
 
-    // `Some` is a command, `None` a pairing whose profile was deselected.
+    // `Some` is a command, `None` a pairing whose profile was deselected
+    // or whose window closed.
     let stop = async {
         loop {
-            if pairing && !up.get() && !slot.active.get() {
+            if pairing && !up.get() && (!slot.active.get() || replacing && !slot.window.get()) {
                 break None;
             }
             if let Either::First(cmd) = select(slot.cmd.wait(), slot.stop_wake.wait()).await {

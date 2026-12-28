@@ -271,6 +271,9 @@ pub(super) struct Guard {
     fresh: bool,
     /// Flash could not be read: neither trust nor pair.
     locked: bool,
+    /// A new peer may pair in place of the stored one, which is kept, and
+    /// turned away, until the new bond has been saved.
+    replacing: bool,
 }
 
 impl Guard {
@@ -293,6 +296,7 @@ impl Guard {
             stored,
             fresh: false,
             locked,
+            replacing: false,
         }
     }
 
@@ -302,6 +306,7 @@ impl Guard {
             let _ = stack.remove_bond_information(bond.identity);
         }
         self.locked = true;
+        self.replacing = false;
     }
 
     /// Hands the persisted bond to the stack again, after a pairing on
@@ -330,9 +335,21 @@ impl Guard {
         self.stored.as_ref().map(|bond| bond.identity)
     }
 
-    /// No bond is stored, so the next peer to pair is persisted.
+    /// No bond is stored, or it is being replaced, so the next peer to pair
+    /// is persisted.
     pub(super) fn open(&self) -> bool {
-        !self.locked && self.stored.is_none()
+        !self.locked && (self.stored.is_none() || self.replacing)
+    }
+
+    /// A new peer may pair in place of the stored one.
+    pub(super) fn replacing(&self) -> bool {
+        self.replacing
+    }
+
+    /// Lets a new peer pair in place of the stored one, or stops that. Call
+    /// between links only.
+    pub(super) fn set_replacing(&mut self, replacing: bool) {
+        self.replacing = replacing && self.stored.is_some();
     }
 
     /// The slot can neither trust nor pair.
@@ -348,12 +365,12 @@ impl Guard {
             return false;
         }
         if let Some(stored) = &self.stored
-            && !stored.identity.match_identity(&conn.peer_identity())
+            && stored.identity.match_identity(&conn.peer_identity()) == self.replacing
         {
             return false;
         }
         // Only an open slot creates bonds.
-        conn.set_bondable(self.stored.is_none()).is_ok()
+        conn.set_bondable(self.open()).is_ok()
     }
 
     /// Evaluates the link from stack state. Call after every link event.
@@ -377,6 +394,8 @@ impl Guard {
                 .cloned()
         });
         match (self.stored.clone(), held) {
+            // The stored peer, while a new one is awaited.
+            (Some(stored), Some(held)) if stored == held && self.replacing => Trust::Failed,
             (Some(stored), Some(held)) if stored == held => {
                 // Same identity and key as persisted. Without the marker
                 // level the link was encrypted by a pairing that left no
@@ -387,38 +406,59 @@ impl Guard {
                     Trust::Failed
                 }
             }
+            (Some(_), Some(held)) if self.replacing => self.adopt(stack, store, held).await,
             (Some(stored), Some(held)) => {
                 // The peer paired again. Keep the persisted bond.
                 let _ = stack.remove_bond_information(held.identity);
                 let _ = stack.add_bond_information(stored);
                 Trust::Failed
             }
+            (Some(_), None) if self.replacing => Trust::Pending,
             (Some(_), None) => Trust::Failed,
             // Keys are still being distributed, or the peer refused to bond.
             (None, None) => Trust::Pending,
-            (None, Some(held)) => {
-                // Only a bond this pairing just made qualifies. Anything at
-                // the marker level belongs to another slot.
-                if self.locked || !held.is_bonded || held.security_level != SecurityLevel::Encrypted
-                {
-                    return Trust::Failed;
-                }
-                let marked = stored_marker(&held);
-                let saved = store.lock().await.save_bond(self.slot, &held).await;
-                if saved && stack.add_bond_information(marked.clone()).is_ok() {
-                    self.stored = Some(marked);
-                    self.fresh = true;
-                    Trust::Trusted
-                } else {
-                    // Never trust a pairing that would not survive a reboot.
-                    let _ = stack.remove_bond_information(held.identity);
-                    if saved {
-                        self.locked = !store.lock().await.clear_bond(self.slot).await;
-                    }
-                    Trust::Failed
-                }
-            }
+            (None, Some(held)) => self.adopt(stack, store, held).await,
         }
+    }
+
+    /// Persists `held`, the bond a pairing on this link left in the stack,
+    /// in place of any stored one.
+    async fn adopt(
+        &mut self,
+        stack: &BleStack<'_>,
+        store: &SharedStore,
+        held: BondInformation,
+    ) -> Trust {
+        // Only a bond this pairing just made qualifies. Anything at the
+        // marker level belongs to another slot.
+        if self.locked || !held.is_bonded || held.security_level != SecurityLevel::Encrypted {
+            return Trust::Failed;
+        }
+        let marked = stored_marker(&held);
+        let saved = store.lock().await.replace_bond(self.slot, &held).await;
+        if saved && stack.add_bond_information(marked.clone()).is_ok() {
+            if let Some(old) = self.stored.take()
+                && !old.identity.match_identity(&held.identity)
+            {
+                let _ = stack.remove_bond_information(old.identity);
+            }
+            self.stored = Some(marked);
+            self.fresh = true;
+            self.replacing = false;
+            return Trust::Trusted;
+        }
+        // Never trust a pairing that would not survive a reboot.
+        let _ = stack.remove_bond_information(held.identity);
+        self.reassert(stack);
+        if saved {
+            let mut store = store.lock().await;
+            let restored = match &self.stored {
+                Some(old) => store.save_bond(self.slot, old).await,
+                None => store.clear_bond(self.slot).await,
+            };
+            self.locked = !restored;
+        }
+        Trust::Failed
     }
 }
 

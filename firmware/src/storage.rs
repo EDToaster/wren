@@ -1,4 +1,5 @@
-//! Persistent storage: dynamic config, BLE bonds and split peer addresses.
+//! Persistent storage: dynamic config, display settings, BLE bonds and split
+//! peer addresses.
 //!
 //! Everything lives in one `sequential-storage` map inside the dedicated
 //! 32 KB partition `_storage_start.._storage_end` (`0x000EC000..0x000F4000`,
@@ -17,6 +18,7 @@
 //! | `0x30 + slot` | Split peer `trouble_host::Address`, slots `0..=1` |
 //! | `0x40 + slot` | HOGP CCCD subscription mask (`u8`) of host slot `0..=3` |
 //! | `0x48 + slot` | Host slot `0..=3`'s last trusted link came from a private address (`bool`) |
+//! | `0x50` | `wren_protocol::DisplaySettings`, saved along with the config |
 //!
 //! Bond slots `0..=3` belong to the BLE host profiles and slots `4..=5` to the
 //! split links (`4 + split slot`).
@@ -44,6 +46,7 @@ use sequential_storage::{
 use serde::{Serialize, de::DeserializeOwned};
 use trouble_host::{Address, BondInformation};
 use wren_core::DynamicConfig;
+use wren_protocol::DisplaySettings;
 
 /// The store shared between the tasks that persist config and bonds.
 pub type SharedStore = Mutex<ThreadModeRawMutex, Store>;
@@ -73,12 +76,14 @@ const CONFIG_FRAGMENTS: usize = DynamicConfig::MAX_ENCODED_LEN.div_ceil(CONFIG_F
 /// Largest serialized key + value, rounded up to the 4-byte flash word, with
 /// one spare word. Bonds, peers and the manifest are far smaller.
 const DATA_BUFFER_LEN: usize = (1 + CONFIG_FRAGMENT_LEN).next_multiple_of(4) + 4;
-/// Keys the cache tracks: manifest, both banks of fragments, bonds, peers,
-/// and two per host slot.
+/// Keys the cache tracks: manifest, both banks of fragments, display
+/// settings, bonds, peers, and two per host slot.
 const CACHED_KEYS: usize =
-    1 + 2 * CONFIG_FRAGMENTS + BOND_SLOTS as usize + PEER_SLOTS as usize + 2 * HOST_SLOTS as usize;
+    2 + 2 * CONFIG_FRAGMENTS + BOND_SLOTS as usize + PEER_SLOTS as usize + 2 * HOST_SLOTS as usize;
 
 const _: () = {
+    // Small items are encoded into `Store::value`.
+    assert!(DisplaySettings::MAX_ENCODED_LEN <= 128);
     // The fragment index lives in the low three bits of its key byte.
     assert!(CONFIG_FRAGMENTS <= 8);
     // The manifest records the blob length as `u16`.
@@ -127,6 +132,9 @@ impl StorageKey {
     pub const fn host_private(slot: u8) -> Self {
         Self(0x48 + slot)
     }
+
+    /// The display settings.
+    pub const DISPLAY: Self = Self(0x50);
 }
 
 impl Key for StorageKey {
@@ -252,6 +260,31 @@ impl Store {
         if let Some(stored) = self.stored_config().await {
             *cfg = stored;
         }
+        cfg.display = self.stored_display().await.unwrap_or_default();
+    }
+
+    /// The saved display settings, if valid ones are stored.
+    pub async fn stored_display(&mut self) -> Option<DisplaySettings> {
+        let stored: DisplaySettings = self.get(StorageKey::DISPLAY).await.ok()??;
+        wren_core::config::validate_display(&stored)
+            .is_ok()
+            .then_some(stored)
+    }
+
+    /// Saves `screen` as the chosen screen design, leaving the rest of the
+    /// saved settings, and the saved config, as they are.
+    pub async fn save_screen(&mut self, screen: u8) -> bool {
+        let mut display = self.stored_display().await.unwrap_or_default();
+        display.screen = screen;
+        self.save_display(&display).await
+    }
+
+    /// An unchanged value is not rewritten.
+    async fn save_display(&mut self, display: &DisplaySettings) -> bool {
+        if self.stored_display().await.as_ref() == Some(display) {
+            return true;
+        }
+        self.put(StorageKey::DISPLAY, display).await.is_ok()
     }
 
     /// The saved config, if a valid one is stored.
@@ -281,10 +314,11 @@ impl Store {
         DynamicConfig::decode(blob).ok()
     }
 
-    /// Persists `cfg` atomically. Returns `false` on failure, in which case
-    /// the previously saved config is still intact.
+    /// Persists `cfg` atomically, then its display settings. Returns `false`
+    /// on failure, in which case at least the display settings are as they
+    /// were.
     pub async fn save_config(&mut self, cfg: &DynamicConfig) -> bool {
-        self.try_save_config(cfg).await.is_ok()
+        self.try_save_config(cfg).await.is_ok() && self.save_display(&cfg.display).await
     }
 
     /// [`Store::save_config`] with the failure reason.
@@ -367,6 +401,22 @@ impl Store {
             return false;
         }
         self.put(StorageKey::bond(slot), bond).await.is_ok()
+    }
+
+    /// Stores `bond` in `slot` for a new peer. For host slots the previous
+    /// peer's CCCD mask and address privacy record go first, so the new one
+    /// does not inherit them; the old bond is kept if that fails.
+    pub async fn replace_bond(&mut self, slot: u8, bond: &BondInformation) -> bool {
+        if slot >= BOND_SLOTS {
+            return false;
+        }
+        if slot < HOST_SLOTS
+            && (self.remove(StorageKey::host_cccd(slot)).await.is_err()
+                || self.remove(StorageKey::host_private(slot)).await.is_err())
+        {
+            return false;
+        }
+        self.save_bond(slot, bond).await
     }
 
     /// Deletes the bond in `slot`. Clearing an empty slot succeeds.
