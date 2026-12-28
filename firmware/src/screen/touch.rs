@@ -28,10 +28,10 @@ fn request_stop() {
     TWIM0.tasks_stop().write_value(1);
 }
 
-fn finish_stop() {
+fn finish_stop() -> bool {
     if TWIM0.events_stopped().read() != 0 {
         TWIM0.enable().write(|w| w.set_enable(Enable::Disabled));
-        return;
+        return true;
     }
 
     // SCL held low: STOP cannot finish and ENABLE must not be cleared
@@ -48,18 +48,21 @@ fn finish_stop() {
         power.write_volatile(1);
     }
     if TWIM0.enable().read().enable() != Enable::Disabled {
-        crate::board::corne::sys_reset();
+        return false;
     }
     TWIM0.psel().scl().write_value(scl);
     TWIM0.psel().sda().write_value(sda);
     TWIM0.frequency().write_value(frequency);
+    true
 }
 
 pub(super) fn stop() {
     if TWIM0.enable().read().enable() == Enable::Enabled {
         request_stop();
         wait_stopped(|| TWIM0.events_stopped().read() != 0);
-        finish_stop();
+        if !finish_stop() {
+            crate::board::corne::sys_reset();
+        }
     }
 }
 
@@ -78,7 +81,11 @@ async fn transfer(op: impl Future<Output = Result<(), twim::Error>>) -> Result<(
         // Keep the operation pinned until DMA is quiescent, even on timeout.
         request_stop();
         Timer::after_millis(1).await;
-        finish_stop();
+        if !finish_stop() {
+            // If even the peripheral reset failed, hold the DMA buffer
+            // until shutdown. Never reboot a working keyboard from here.
+            core::future::pending::<()>().await;
+        }
     }
     result
 }
@@ -117,7 +124,7 @@ impl Touch {
         }
     }
 
-    async fn init(&mut self) -> Result<(), twim::Error> {
+    pub(super) async fn init(&mut self) -> Result<(), twim::Error> {
         self.rst.set_low();
         Timer::after_millis(100).await;
         self.rst.set_high();
@@ -128,6 +135,26 @@ impl Touch {
             transfer(self.bus.write(ADDRESS, &setting)).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn irq_settled(&mut self) -> bool {
+        // Watch for a low pulse throughout the quiet interval, not just
+        // at its endpoints. A held line cannot extend the overall deadline.
+        let quiet = async {
+            loop {
+                self.irq.wait_for_high().await;
+                if with_timeout(Duration::from_millis(10), self.irq.wait_for_low())
+                    .await
+                    .is_err()
+                    && self.irq.is_high()
+                {
+                    return;
+                }
+            }
+        };
+        with_timeout(Duration::from_millis(100), quiet)
+            .await
+            .is_ok()
     }
 
     async fn connect(&mut self) {
@@ -144,7 +171,7 @@ impl Touch {
         }
     }
 
-    pub(super) async fn run(mut self) -> ! {
+    pub(super) async fn run(&mut self) -> ! {
         self.connect().await;
         let mut down = false;
         loop {

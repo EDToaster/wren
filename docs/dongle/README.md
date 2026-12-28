@@ -54,6 +54,7 @@ To add your own design, follow [Add a dongle screen](screens.md).
 - **Prospector firmware will not work with this wiring.** For its stock ZMK firmware, keep the Prospector column.
 - With the light sensor fitted, every pin is used. Without it, D2 is free.
 - The display module already has pull-ups on the touch lines.
+- If the touch chip doesn't answer or TP_IRQ stays low, the dongle restarts with USB selected instead of going into deep sleep. Check the touch wiring.
 
 ## Build and flash
 

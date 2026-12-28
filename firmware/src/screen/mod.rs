@@ -10,6 +10,7 @@ use crate::bus::{
 };
 use core::{future::pending, pin::pin};
 use embassy_futures::{
+    join::join,
     select::{Either5, select, select5},
     yield_now,
 };
@@ -27,7 +28,7 @@ bind_interrupts!(struct Irqs {
 });
 
 static STOP: Signal<ThreadModeRawMutex, ()> = Signal::new();
-static ASLEEP: Signal<ThreadModeRawMutex, ()> = Signal::new();
+static ASLEEP: Signal<ThreadModeRawMutex, bool> = Signal::new();
 static WAKE: Signal<ThreadModeRawMutex, ()> = Signal::new();
 static REPORTS: Queue<(Contact, u64), 8> = Queue::new();
 
@@ -36,20 +37,34 @@ fn input_ready() -> bool {
 }
 
 #[embassy_executor::task]
-pub(crate) async fn run(mut panel: Panel, touch: Touch) -> ! {
+pub(crate) async fn run(mut panel: Panel, mut touch: Touch) -> ! {
     // SAFETY: only the unique SPI3 owner can spawn this boot-long task.
     let banks = unsafe { panel::Bank::take() };
     // Stop polling touch when the display loop exits, but keep its DMA
     // buffers pinned until TWIM has stopped. Keep the pins driven in OFF.
-    let mut contacts = pin!(touch.run());
-    let result = select(display(&mut panel, banks), &mut contacts).await;
-    touch::stop();
-    if !matches!(result, embassy_futures::select::Either::First(Ok(())))
-        || panel.sleep(&mut banks[0]).await.is_err()
-    {
+    let result = {
+        let mut contacts = pin!(touch.run());
+        let result = select(display(&mut panel, banks), &mut contacts).await;
+        touch::stop();
+        result
+    };
+    let display_ok = matches!(result, embassy_futures::select::Either::First(Ok(())));
+    if !display_ok {
+        // If the display failed earlier, check wake at shutdown, not now.
+        force_off();
+        STOP.wait().await;
+    }
+    // Sleep can interrupt any part of recovery. Finish a fresh setup
+    // alongside panel sleep so a stale success cannot strand us in OFF.
+    let (sleep_failed, setup) = join(
+        async { display_ok && panel.sleep(&mut banks[0]).await.is_err() },
+        touch.init(),
+    )
+    .await;
+    if sleep_failed {
         force_off();
     }
-    ASLEEP.signal(());
+    ASLEEP.signal(setup.is_ok() && touch.irq_settled().await);
     pending().await
 }
 
@@ -106,11 +121,11 @@ async fn display(panel: &mut Panel, banks: &mut [panel::Bank; 2]) -> Result<(), 
 
 pub(crate) async fn shutdown() {
     STOP.signal(());
-    if with_timeout(Duration::from_millis(600), ASLEEP.wait())
-        .await
-        .is_err()
-    {
+    if with_timeout(Duration::from_millis(600), ASLEEP.wait()).await != Ok(true) {
+        // The dongle has no matrix wake pins. With USB and BLE tasks
+        // already gone, restart rather than sleep with no working wake.
         force_off();
+        crate::board::corne::sys_reset();
     }
 }
 
@@ -128,6 +143,9 @@ fn wait_stopped(stopped: impl Fn() -> bool) -> bool {
 
 // No more polls of either driver on a panic or shutdown timeout.
 pub(crate) fn force_off() {
+    // A timeout may have interrupted a CST816 reset pulse.
+    pac::P0.outset().write(|w| w.set_pin(3, true));
+    pac::P0.dirset().write(|w| w.set_pin(3, true));
     touch::stop();
     panel::stop();
     for (port, index) in [(pac::P1, 11), (pac::P0, 29)] {
@@ -141,11 +159,7 @@ pub(crate) fn force_off() {
 
 pub(crate) fn arm_wake() {
     use pac::gpio::vals::Sense;
-    // A stuck IRQ must not immediately restart the dongle in a loop.
-    let sense = if pac::P0.in_().read().pin(2) {
-        Sense::Low
-    } else {
-        Sense::Disabled
-    };
-    pac::P0.pin_cnf(2).modify(|w| w.set_sense(sense));
+    // The line already settled high. A touch arriving since then should
+    // wake us immediately, not disable wake for this whole sleep.
+    pac::P0.pin_cnf(2).modify(|w| w.set_sense(Sense::Low));
 }
