@@ -143,8 +143,8 @@ action: Action
 
 ### `PowerPolicy` (struct)
 ```text
-short_idle_ms: u32               // default 2_000 (2 s)
-deep_idle_ms: u32                // default 15_000 (15 s)
+short_idle_ms: u32               // default 2_000 (2 s, 0 = disabled)
+deep_idle_ms: u32                // default 15_000 (15 s, 0 = disabled)
 sleep_timeout_ms: u32            // default 3_600_000 (1 h, 0 = disabled)
 short_idle_subrate: u16          // default 4 (30 ms effective split interval)
 deep_idle_subrate: u16           // default 16 (120 ms effective split interval)
@@ -154,6 +154,19 @@ battery_report_interval_s: u16   // default 300
 debounce_press_ms: u8            // default 1 (eager press)
 debounce_release_ms: u8          // default 10 (deferred release)
 ```
+
+The enabled idle times must increase in the order listed, and both subrates must be in `1..=500`. With a dongle, the idle times and subrates are those of the two halves.
+
+### `DonglePower` (struct)
+```text
+short_idle_ms: u32               // default 0 (0 = disabled)
+deep_idle_ms: u32                // default 0 (0 = disabled)
+sleep_timeout_ms: u32            // default 0 (0 = disabled)
+short_idle_subrate: u16          // default 4
+deep_idle_subrate: u16           // default 16
+```
+
+The idle tiers of the dongle itself, with the same meaning and rules as in `PowerPolicy`. By default all are off, so the dongle serves every connection event and is never the reason a key waits. They are saved and reset with the rest of the config.
 
 ### `PowerState` (enum)
 0. `Active`
@@ -315,6 +328,8 @@ ReconnectDiagnostics
 18. `GetComponents` — read which boards are connected
 19. `GetDisplay` — read the display settings; answered with `Display`
 20. `SetDisplay(DisplaySettings)` — replace the display settings in RAM; they apply at once and set `config_dirty`. `InvalidParameter` if `brightness_pct` is outside `1..=100`, a name is not printable ASCII, or `screen` is not below `screens` (only 0 is accepted when `screens` is 0); a name longer than its capacity does not decode and gets `CodecError`. Firmware built before this request answers `CodecError`
+21. `GetDonglePower` — read the dongle's own idle tiers; answered with `DonglePower`. `Unsupported` if the board answering is not a dongle, `CodecError` from firmware built before this request
+22. `SetDonglePower(DonglePower)` — replace them in RAM; they apply at once and set `config_dirty`. `InvalidParameter` if they break the rules above, otherwise the same errors as `GetDonglePower`
 
 ### `RpcError` (enum)
 0. `InvalidLayer`
@@ -342,6 +357,7 @@ ReconnectDiagnostics
 11. `StatusWithBattery { status: LiveStatus, central_battery_mv: u16, peripheral_battery_mv: u16 }`
 12. `Components(Components)`
 13. `Display { screens: u8, settings: DisplaySettings }` — `screens` is the number of screen designs the firmware has, 0 without a screen
+14. `DonglePower(DonglePower)`
 
 Response 11 carries the unchanged `LiveStatus` followed by two postcard unsigned varints, left then right. Zero means no sample is available (including a disconnected half). A nonzero measurement is independent of the percentage: for example, USB power suppresses the percentage (255), not the measured voltage. Existing `GetStatus` and split messages are unchanged.
 

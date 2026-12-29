@@ -139,7 +139,7 @@ function Snapshot({ d, reconnect, policy, model }: { d: LinkDiagnostics; reconne
       </section>
 
       <div className="diag-grid">
-        <SplitLink d={d} />
+        <SplitLink d={d} dongle={model.dongle} />
         <Throughput d={d} />
         <Residency d={d} policy={policy} model={model} />
         {reconnect && <Reconnect r={reconnect} />}
@@ -204,22 +204,22 @@ function Stat({ label, value, sub, tone, title }: { label: string; value: ReactN
   );
 }
 
-function SplitLink({ d }: { d: LinkDiagnostics }) {
+function SplitLink({ d, dongle }: { d: LinkDiagnostics; dongle?: boolean }) {
   const s = d.split;
   const up = s.connected;
   const dash = "—";
   const factor = Math.max(1, s.subrate_factor);
   return (
     <section className="subcard diag-panel">
-      <SectionHead title="Split link" />
+      <SectionHead title="Split link" note={dongle ? "A half can skip check-ins even at ×1." : undefined} />
       <div className="stat-grid">
         <Stat label="Link" value={up ? "Connected" : "Not connected"} tone={up ? "good" : "bad"} />
         <Stat label="Interval" value={up ? intervalMs(s.conn_interval_us) : dash} sub={up && factor > 1 ? `${intervalMs(s.conn_interval_us * factor)} subrated` : undefined} />
         <Stat
           label="Peripheral latency"
           value={up ? s.peripheral_latency : dash}
-          sub={up ? (s.peripheral_latency > 0 ? `right half attends 1 in ${s.peripheral_latency + 1}` : "right half attends every event") : undefined}
-          tone={up && s.peripheral_latency === 0 ? "warn" : undefined}
+          sub={up ? `Up to ${s.peripheral_latency} skipped events` : undefined}
+          tone={up && !dongle && s.peripheral_latency === 0 ? "warn" : undefined}
         />
         <Stat label="Subrate factor" value={up ? `×${s.subrate_factor}` : dash} sub={up ? `continuation ${s.subrate_continuation}` : undefined} />
         <Stat label="PHY TX / RX" value={up ? phyPair(s.tx_phy, s.rx_phy) : dash} />
@@ -302,7 +302,7 @@ function Residency({ d, policy, model }: { d: LinkDiagnostics; policy: PowerPoli
   const weighted = estimateFromResidency(policy, model, d);
   return (
     <section className="subcard diag-panel">
-      <SectionHead title="Power residency" />
+      <SectionHead title={model.dongle ? "Halves’ power residency" : "Power residency"} />
       <div className="residency-bar" role="img" aria-label="Share of awake time in each power tier">
         {total === 0 && <span className="residency-none" />}
         {TIERS.map((t) =>
@@ -332,8 +332,8 @@ function Residency({ d, policy, model }: { d: LinkDiagnostics; policy: PowerPoli
             </Badge>
           </div>
           <div className="stat-grid">
-            <Stat label="Peripheral (right)" value={formatCurrent(weighted.peripheral.boardUa)} sub={`SoC only ${formatCurrent(weighted.peripheral.socUa)}`} />
-            <Stat label="Central (left)" value={formatCurrent(weighted.central.boardUa)} sub={`SoC only ${formatCurrent(weighted.central.socUa)}`} />
+            <Stat label={model.dongle ? "Each half" : "Peripheral (right)"} value={formatCurrent(weighted.peripheral.boardUa)} sub={`SoC only ${formatCurrent(weighted.peripheral.socUa)}`} />
+            {!model.dongle && <Stat label="Central (left)" value={formatCurrent(weighted.central.boardUa)} sub={`SoC only ${formatCurrent(weighted.central.socUa)}`} />}
           </div>
         </div>
       )}

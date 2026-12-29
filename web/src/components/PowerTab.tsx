@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
+  DEFAULT_DONGLE_POWER,
   DEFAULT_POWER_POLICY,
   NRF52840_TX_POWER_DBM,
   SPLIT_BASE_INTERVAL_MS,
+  halfCheckInEvents,
+  validateDonglePower,
   validatePowerPolicy,
+  type DonglePower,
   type PowerPolicy,
   type PowerState,
 } from "../protocol";
@@ -12,6 +16,7 @@ import {
   DEFAULT_MODEL_INPUTS,
   NICE_NANO_V2_QUIESCENT_UA,
   applyDiagnostics,
+  enableTier,
   estimateBattery,
   estimateStates,
   formatCurrent,
@@ -38,7 +43,7 @@ const STATE_LABEL: Record<PowerState, string> = {
   CoordinatedSleep: "Sleep",
 };
 
-const eq = (a: PowerPolicy, b: PowerPolicy) => JSON.stringify(a) === JSON.stringify(b);
+const eq = (a: DonglePower, b: DonglePower) => JSON.stringify(a) === JSON.stringify(b);
 
 const PHY_SHORT: Record<ModelPhy, string> = { Le1M: "1M", Le2M: "2M", LeCoded: "Coded" };
 const phys = (tx: ModelPhy, rx: ModelPhy) => (tx === rx ? `${PHY_SHORT[tx]} PHY` : `${PHY_SHORT[tx]} / ${PHY_SHORT[rx]} PHY`);
@@ -48,6 +53,7 @@ const txHint = (dbm: number) => `≈${txCurrentMa(dbm)} mA TX${isSpecifiedTxPowe
 
 export function PowerTab() {
   const { config, setPower, status, diagnostics } = useDevice();
+  const dongle = config?.local === "Dongle";
   const saved = config?.power;
   const [draft, setDraft] = useState<PowerPolicy | undefined>(saved);
   useEffect(() => setDraft(saved), [saved]);
@@ -72,13 +78,14 @@ export function PowerTab() {
     const assumed: PowerModelInputs = {
       ...DEFAULT_MODEL_INPUTS,
       rcClock,
-      hostOverBle: hostBle,
+      dongle,
+      hostOverBle: !dongle && hostBle,
       host: { ...DEFAULT_MODEL_INPUTS.host, intervalMs: hostInterval, latency: hostLatency },
       split: { ...DEFAULT_MODEL_INPUTS.split, peripheralLatency: splitLatency },
       boardQuiescentUa: boardUa,
     };
     return applyDiagnostics(assumed, preferNegotiated ? snapshot : null);
-  }, [rcClock, hostBle, hostInterval, hostLatency, splitLatency, boardUa, preferNegotiated, snapshot]);
+  }, [dongle, rcClock, hostBle, hostInterval, hostLatency, splitLatency, boardUa, preferNegotiated, snapshot]);
 
   const day = useMemo(() => ({ typingHours, idleHours, pauseSeconds }), [typingHours, idleHours, pauseSeconds]);
   const states = useMemo(() => (draft ? estimateStates(draft, model) : []), [draft, model]);
@@ -90,15 +97,17 @@ export function PowerTab() {
   const dirty = !eq(draft, saved);
   const errors = validatePowerPolicy(draft);
   const isDefault = eq(draft, DEFAULT_POWER_POLICY as PowerPolicy);
-  const sec = (ms: number) => Math.round(ms / 100) / 10;
 
   const txOptions = NRF52840_TX_POWER_DBM.map((d) => ({ value: d, label: `${d > 0 ? "+" : ""}${d}` }));
 
   return (
     <div className="tab-body">
+      {config?.donglePower && <DongleCard saved={config.donglePower} />}
       <Card
-        title="Power policy"
-        subtitle="Tiered idle states drive BLE connection subrating on the split link, TX power and sleep. Values apply live; Save to Flash to persist."
+        title={dongle ? "Keyboard halves" : "Power policy"}
+        subtitle={dongle
+          ? "Idle halves save battery by skipping radio check-ins. A key can go out at the next opportunity, even when the link shows ×1."
+          : "Set split link intervals, radio power and sleep. Apply changes now, then Save to Flash to keep them."}
         actions={
           <>
             <Button size="sm" variant="ghost" disabled={isDefault} onClick={() => setDraft({ ...DEFAULT_POWER_POLICY })}>
@@ -113,89 +122,18 @@ export function PowerTab() {
           </>
         }
       >
-        <Timeline policy={draft} live={status?.power_state} />
-        <ErrorList errors={errors} />
+        <TierControls policy={draft} set={set} target={dongle ? "halves" : "keyboard"} live={status?.power_state} errors={errors} />
 
         <div className="power-grid">
-          <section className="subcard">
-            <h3>Idle tiers</h3>
-            <RangeField
-              label="Short idle after"
-              value={sec(draft.short_idle_ms)}
-              onChange={(v) => set({ short_idle_ms: Math.round(v * 1000) })}
-              min={0.1}
-              max={600}
-              step={0.1}
-              sliderMax={60}
-              suffix="s"
-              hint={`${draft.short_idle_ms.toLocaleString()} ms without a key event → ShortIdle.`}
-            />
-            <RangeField
-              label="Deep idle after"
-              value={sec(draft.deep_idle_ms)}
-              onChange={(v) => set({ deep_idle_ms: Math.round(v * 1000) })}
-              min={1}
-              max={3600}
-              step={1}
-              sliderMax={600}
-              suffix="s"
-              hint={`${draft.deep_idle_ms.toLocaleString()} ms → DeepIdle.`}
-            />
-            <Toggle
-              checked={draft.sleep_timeout_ms !== 0}
-              onChange={(on) => set({ sleep_timeout_ms: on ? DEFAULT_POWER_POLICY.sleep_timeout_ms : 0 })}
-              label="Coordinated deep sleep"
-              hint="Both halves enter System OFF; any key wakes them."
-            />
-            {draft.sleep_timeout_ms !== 0 && (
-              <RangeField
-                label="Sleep after"
-                value={Math.round(draft.sleep_timeout_ms / 60_000)}
-                onChange={(v) => set({ sleep_timeout_ms: v * 60_000 })}
-                min={1}
-                max={1440}
-                sliderMax={240}
-                suffix="min"
-                hint={`${draft.sleep_timeout_ms.toLocaleString()} ms (${formatDuration(draft.sleep_timeout_ms)}).`}
-              />
-            )}
-          </section>
-
-          <section className="subcard">
-            <h3>Split link subrating</h3>
-            <RangeField
-              label="Short idle subrate"
-              value={draft.short_idle_subrate}
-              onChange={(v) => set({ short_idle_subrate: v })}
-              min={1}
-              max={500}
-              sliderMax={64}
-              suffix="×"
-              extra={<span className="eff">{(SPLIT_BASE_INTERVAL_MS * draft.short_idle_subrate).toFixed(1)} ms</span>}
-              hint={`Effective split interval = ${SPLIT_BASE_INTERVAL_MS} ms × ${draft.short_idle_subrate}. Worst-case added latency on first key: ${(SPLIT_BASE_INTERVAL_MS * draft.short_idle_subrate).toFixed(1)} ms.`}
-            />
-            <RangeField
-              label="Deep idle subrate"
-              value={draft.deep_idle_subrate}
-              onChange={(v) => set({ deep_idle_subrate: v })}
-              min={1}
-              max={500}
-              sliderMax={128}
-              suffix="×"
-              extra={<span className="eff">{(SPLIT_BASE_INTERVAL_MS * draft.deep_idle_subrate).toFixed(1)} ms</span>}
-              hint={`Effective split interval = ${SPLIT_BASE_INTERVAL_MS} ms × ${draft.deep_idle_subrate}.`}
-            />
-          </section>
-
           <section className="subcard">
             <h3>Radio TX power</h3>
             <div className="field">
               <div className="field-head">
-                <span className="field-label">Split link (half ↔ half)</span>
+                <span className="field-label">{dongle ? "Split link (dongle ↔ halves)" : "Split link (half ↔ half)"}</span>
                 <span className="field-value eff">{txHint(draft.split_tx_power_dbm)}</span>
               </div>
               <Segmented size="sm" value={draft.split_tx_power_dbm} onChange={(v) => set({ split_tx_power_dbm: v })} options={txOptions} ariaLabel="Split TX power (dBm)" />
-              <div className="field-hint">dBm. Halves sit ~30 cm apart; −4 dBm is plenty.</div>
+              <div className="field-hint">{dongle ? "dBm. Use the lowest power that keeps both halves connected." : "dBm. Halves sit ~30 cm apart; −4 dBm is plenty."}</div>
             </div>
             <div className="field">
               <div className="field-head">
@@ -249,8 +187,8 @@ export function PowerTab() {
           </>
         }
       >
-        <div className="basis-grid">
-          <Basis
+        <div className={cx("basis-grid", dongle && "basis-halves")}>
+          {dongle ? null : <Basis
             title="Host link"
             source={!hostBle ? "off" : source.host}
             summary={
@@ -284,19 +222,20 @@ export function PowerTab() {
               </div>
             )}
             <Toggle checked={hostBle} onChange={setHostBle} label="Host over BLE" hint="Off = the left half runs from USB." />
-          </Basis>
+          </Basis>}
 
           <Basis
             title="Split link"
             source={source.split}
-            summary={`${ms(model.split.intervalMs)} · peripheral latency ${model.split.peripheralLatency} · ${phys(model.split.centralTxPhy, model.split.centralRxPhy)}`}
+            summary={`${ms(model.split.intervalMs)} · ${phys(model.split.centralTxPhy, model.split.centralRxPhy)}`}
             hint={
+              dongle ? "Estimates do not include the dongle's own idle tiers. Both halves use the same check-in schedule. USB dongle draw is excluded." :
               model.split.peripheralLatency > 0
                 ? `Idle, the right half attends 1 subrated event in ${model.split.peripheralLatency + 1}. The left half must attend all of them.`
                 : "No peripheral latency: the right half attends every subrated event."
             }
           >
-            {source.split === "modeled" && (
+            {!dongle && source.split === "modeled" && (
               <div className="basis-inputs">
                 <NumberInput value={splitLatency} onChange={setSplitLatency} min={0} max={30} suffix="skipped" width={120} ariaLabel="Assumed split peripheral latency" />
               </div>
@@ -346,10 +285,10 @@ export function PowerTab() {
               <thead>
                 <tr>
                   <th>State</th>
-                  <th>Split events</th>
-                  <th className="col-host">Host events</th>
-                  <th>Peripheral</th>
-                  <th>Central</th>
+                  <th>{dongle ? "Check-ins" : "Split events"}</th>
+                  {!dongle && <th className="col-host">Host events</th>}
+                  <th>{dongle ? "Each half" : "Peripheral"}</th>
+                  {!dongle && <th>Central</th>}
                 </tr>
               </thead>
               <tbody>
@@ -361,23 +300,21 @@ export function PowerTab() {
                     <td>
                       {s.splitIntervalMs === null || s.peripheralIntervalMs === null ? (
                         "disconnected"
-                      ) : (
+                      ) : dongle ? ms(s.peripheralIntervalMs) : (
                         <Stacked main={ms(s.splitIntervalMs)} sub={s.peripheralIntervalMs === s.splitIntervalMs ? "both halves" : `right ${ms(s.peripheralIntervalMs)}`} />
                       )}
                     </td>
-                    <td className="col-host">{s.hostIntervalMs === null ? "—" : ms(s.hostIntervalMs)}</td>
+                    {!dongle && <td className="col-host">{s.hostIntervalMs === null ? "—" : ms(s.hostIntervalMs)}</td>}
                     <td>
                       <Current c={s.peripheral} />
                     </td>
-                    <td>
-                      <Current c={s.central} />
-                    </td>
+                    {!dongle && <td><Current c={s.central} /></td>}
                   </tr>
                 ))}
               </tbody>
             </table>
             <p className="field-hint">
-              Event columns are the spacing each radio actually wakes at. Currents are at the battery, with the SoC alone underneath. Active is the draw while typing.
+              Intervals are modeled, not measured. Currents are at the battery, with the SoC alone underneath. Active is the draw while typing.
             </p>
           </div>
           <div className="estimate-side">
@@ -397,9 +334,9 @@ export function PowerTab() {
             </div>
             {battery && (
               <>
-                <div className="estimate-result">
-                  <Estimate label="Peripheral (right)" now={battery.peripheral} before={savedBattery?.peripheral} />
-                  <Estimate label="Central (left)" now={battery.central} before={savedBattery?.central} usb={!hostBle} />
+                <div className={cx("estimate-result", dongle && "each-half")}>
+                  <Estimate label={dongle ? "Each half" : "Peripheral (right)"} now={battery.peripheral} before={savedBattery?.peripheral} />
+                  {!dongle && <Estimate label="Central (left)" now={battery.central} before={savedBattery?.central} usb={!hostBle} />}
                 </div>
                 <DayBar hours={battery.hours} />
               </>
@@ -501,40 +438,113 @@ function Estimate({ label, now, before, usb }: { label: string; now: HalfBattery
   );
 }
 
-/** Log-scale timeline of the idle tiers with the live state highlighted. */
-function Timeline({ policy, live }: { policy: PowerPolicy; live?: PowerState }) {
-  const end = policy.sleep_timeout_ms || policy.deep_idle_ms * 4;
-  const max = Math.log10(end * 6);
-  const min = Math.log10(500);
-  const pos = (ms: number) => `${Math.max(0, Math.min(100, ((Math.log10(Math.max(ms, 500)) - min) / (max - min)) * 100))}%`;
-  const segs: { state: PowerState; from: number; to: number | null; sub: string }[] = [
-    { state: "Active", from: 0, to: policy.short_idle_ms, sub: `${SPLIT_BASE_INTERVAL_MS} ms` },
-    { state: "ShortIdle", from: policy.short_idle_ms, to: policy.deep_idle_ms, sub: `${(SPLIT_BASE_INTERVAL_MS * policy.short_idle_subrate).toFixed(1)} ms` },
-    { state: "DeepIdle", from: policy.deep_idle_ms, to: policy.sleep_timeout_ms || null, sub: `${(SPLIT_BASE_INTERVAL_MS * policy.deep_idle_subrate).toFixed(1)} ms` },
-  ];
-  if (policy.sleep_timeout_ms) segs.push({ state: "CoordinatedSleep", from: policy.sleep_timeout_ms, to: null, sub: "System OFF" });
+function DongleCard({ saved }: { saved: DonglePower }) {
+  const { setDonglePower } = useDevice();
+  const [draft, setDraft] = useState(saved);
+  useEffect(() => setDraft(saved), [saved]);
+  const errors = validateDonglePower(draft);
+  const dirty = !eq(saved, draft);
   return (
-    <div className="timeline" aria-label="Idle tier timeline">
-      <div className="timeline-bar">
-        {segs.map((s) => (
-          <div
-            key={s.state}
-            className={cx("timeline-seg", `state-${s.state}`, live === s.state && "live")}
-            style={{ left: s.from === 0 ? "0%" : pos(s.from), right: s.to === null ? "0%" : `calc(100% - ${pos(s.to)})` }}
-            title={`${STATE_LABEL[s.state]} · split ${s.sub}`}
-          >
-            <span className="timeline-name">{STATE_LABEL[s.state]}</span>
-            <span className="timeline-sub">{s.sub}</span>
+    <Card
+      title="USB dongle"
+      subtitle="Turn on a tier to let the dongle rest when idle. With all off, it always listens, so the first key has no added delay. Save to Flash to keep changes."
+      actions={
+        <>
+          <Button size="sm" variant="ghost" disabled={eq(draft, DEFAULT_DONGLE_POWER)} onClick={() => setDraft(DEFAULT_DONGLE_POWER)}>Load defaults</Button>
+          <Button size="sm" variant="ghost" disabled={!dirty} onClick={() => setDraft(saved)}>Revert</Button>
+          <Button size="sm" variant="primary" disabled={!dirty || errors.length > 0} onClick={() => void setDonglePower(draft)}>Apply to dongle</Button>
+        </>
+      }
+    >
+      <TierControls policy={draft} set={(patch) => setDraft({ ...draft, ...patch })} target="dongle" errors={errors} />
+    </Card>
+  );
+}
+
+type TierTarget = "keyboard" | "halves" | "dongle";
+
+const tiers = [
+  { key: "short_idle_ms", label: "Short idle", state: "ShortIdle", factor: "short_idle_subrate" },
+  { key: "deep_idle_ms", label: "Deep idle", state: "DeepIdle", factor: "deep_idle_subrate" },
+  { key: "sleep_timeout_ms", label: "Sleep", state: "CoordinatedSleep", factor: null },
+] as const;
+
+function TierControls({ policy, target, set, live, errors }: {
+  policy: DonglePower;
+  target: TierTarget;
+  set: (patch: Partial<DonglePower>) => void;
+  live?: PowerState;
+  errors: string[];
+}) {
+  const sleepHint = {
+    keyboard: "Both halves turn off. Any key wakes them.",
+    halves: "Both halves turn off. A key wakes them. The dongle stays on unless its own sleep starts.",
+    dongle: "Only without a USB computer. Also puts both halves to sleep. Touch or replug the dongle to wake it.",
+  };
+  const enabled = tiers.filter((t) => policy[t.key] > 0);
+  return (
+    <>
+      {(target !== "dongle" || enabled.length > 0) && (
+        <div className="timeline" aria-label="Idle tier timeline">
+          <div className="timeline-bar">
+            <div className={cx("timeline-seg", "state-Active", live === "Active" && "live")}>
+              <span className="timeline-name">Active</span>
+              <span className="timeline-sub">{enabled.length ? "Start" : "Always"}</span>
+            </div>
+            {enabled.map(({ key, label, state }) => (
+              <div key={key} className={cx("timeline-seg", `state-${state}`, live === state && "live")}>
+                <span className="timeline-name">{label}</span>
+                <span className="timeline-sub">{formatDuration(policy[key])}</span>
+              </div>
+            ))}
           </div>
-        ))}
+        </div>
+      )}
+      <ErrorList errors={errors} />
+      <div className="grid-3">
+        {tiers.map(({ key, label, factor }) => {
+          const on = policy[key] !== 0;
+          const short = key === "short_idle_ms";
+          const scale = factor ? 1000 : 60_000;
+          const interval = factor ? ms(SPLIT_BASE_INTERVAL_MS * (target === "halves" ? halfCheckInEvents(policy[factor]) : policy[factor])) : "";
+          return (
+            <section key={key} className="subcard">
+              <Toggle
+                label={label}
+                checked={on}
+                onChange={(checked) => set(checked ? enableTier(policy, key) : { [key]: 0 })}
+                hint={factor ? undefined : sleepHint[target]}
+              />
+              {on && (
+                <RangeField
+                  label={`${label} after`}
+                  value={policy[key] / scale}
+                  onChange={(v) => set({ [key]: Math.round(v * scale) })}
+                  min={short ? 0.1 : 1}
+                  max={!factor ? 1440 : short ? 600 : 3600}
+                  sliderMax={!factor ? 240 : short ? 60 : 600}
+                  step={short ? 0.1 : 1}
+                  suffix={factor ? "s" : "min"}
+                />
+              )}
+              {on && factor && (
+                <RangeField
+                  label={target === "halves" ? "Check-in interval" : "Link interval"}
+                  value={policy[factor]}
+                  onChange={(v) => set({ [factor]: v })}
+                  min={1}
+                  max={500}
+                  sliderMax={short ? 64 : 128}
+                  suffix="×"
+                  hint={target === "halves"
+                    ? `At ×${policy[factor]}, an idle half listens every ${interval}. It still sends keys at once.`
+                    : `Up to ${interval} of delay on the first key.`}
+                />
+              )}
+            </section>
+          );
+        })}
       </div>
-      <div className="timeline-ticks">
-        {segs.slice(1).map((s) => (
-          <span key={s.state} style={{ left: pos(s.from) }}>
-            {formatDuration(s.from)}
-          </span>
-        ))}
-      </div>
-    </div>
+    </>
   );
 }

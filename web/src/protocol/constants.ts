@@ -62,3 +62,10 @@ export const BATTERY_UNKNOWN = 255;
 
 /** Base BLE connection interval on the split link (ms) before subrating. */
 export const SPLIT_BASE_INTERVAL_MS = 7.5;
+
+/**
+ * Connection events between check-ins of an idle half behind a dongle, for
+ * the subrate factor of its tier (`SplitPace::split`): the factor times the
+ * split link's peripheral latency of 4, plus one, up to the BLE limit of 500.
+ */
+export const halfCheckInEvents = (factor: number): number => Math.min(500, Math.max(1, factor) * 5);

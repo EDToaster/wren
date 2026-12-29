@@ -13,7 +13,7 @@ use crate::device::{
     Component, Components, DeviceInfo, LinkDiagnostics, LiveStatus, ReconnectDiagnostics,
 };
 use crate::display::DisplaySettings;
-use crate::power::{OutputMode, PowerPolicy};
+use crate::power::{DonglePower, OutputMode, PowerPolicy};
 
 /// The actions of one layer, indexed by key position.
 pub type LayerKeys = heapless::Vec<Action, MAX_KEYS>;
@@ -87,6 +87,12 @@ pub enum RpcRequest {
     /// `20`: replace the [`DisplaySettings`] in RAM; they apply at once and
     /// are saved by [`RpcRequest::SaveConfig`].
     SetDisplay(DisplaySettings),
+    /// `21`: read the [`DonglePower`]. Fails with [`RpcError::Unsupported`]
+    /// without a dongle.
+    GetDonglePower,
+    /// `22`: replace the [`DonglePower`] in RAM; it applies at once and is
+    /// saved by [`RpcRequest::SaveConfig`].
+    SetDonglePower(DonglePower),
 }
 
 impl RpcRequest {
@@ -192,6 +198,8 @@ pub enum RpcResponse {
         /// The settings in RAM.
         settings: DisplaySettings,
     },
+    /// `14`: answer to [`RpcRequest::GetDonglePower`].
+    DonglePower(DonglePower),
 }
 
 impl From<RpcError> for RpcResponse {

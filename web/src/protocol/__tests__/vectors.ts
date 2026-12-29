@@ -3,6 +3,7 @@
  * wire format spec and MUST match `crates/wren-protocol` byte-for-byte.
  */
 import {
+  DEFAULT_DONGLE_POWER,
   DEFAULT_POWER_POLICY,
   HMR_PROFILE,
   HML_PROFILE,
@@ -239,6 +240,8 @@ export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["GetStatusWithBattery", { kind: "GetStatusWithBattery" }, "11"],
   ["GetComponents", { kind: "GetComponents" }, "12"],
   ["GetDisplay", { kind: "GetDisplay" }, "13"],
+  ["GetDonglePower", { kind: "GetDonglePower" }, "15"],
+  ["SetDonglePower(default)", { kind: "SetDonglePower", policy: { ...DEFAULT_DONGLE_POWER } }, "16 00 00 00 04 10"],
   ["SetDisplay", { kind: "SetDisplay", settings: display }, `14 ${displayHex}`],
 ];
 
@@ -261,6 +264,7 @@ export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [
   ],
   ["HoldTapProfile(hmr)", { kind: "HoldTapProfile", profile: HMR_PROFILE }, `05 ${HMR_HEX}`],
   ["Combo(sample)", { kind: "Combo", combo: SAMPLE_COMBO }, `06 ${SAMPLE_COMBO_HEX}`],
+  ["DonglePower(default)", { kind: "DonglePower", policy: { ...DEFAULT_DONGLE_POWER } }, "0e 00 00 00 04 10"],
   ["PowerPolicy(default)", { kind: "PowerPolicy", policy: { ...DEFAULT_POWER_POLICY } }, `07 ${DEFAULT_POWER_POLICY_HEX}`],
   ["Error(InvalidLayer)", { kind: "Error", error: "InvalidLayer" }, "08 00"],
   ["Error(Unsupported)", { kind: "Error", error: "Unsupported" }, "08 07"],

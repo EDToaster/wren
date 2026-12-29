@@ -45,8 +45,8 @@ function StatusBadges({ status }: { status: DeviceStatus }) {
   const subrateMs = SPLIT_BASE_INTERVAL_MS * Math.max(1, status.split_subrate_factor);
   return (
     <div className="status-badges">
-      <Badge tone={POWER_TONE[status.power_state]} dot title="Firmware power state">
-        {POWER_LABEL[status.power_state]}
+      <Badge tone={POWER_TONE[status.power_state]} dot title={dongle ? "Power state of the halves" : "Firmware power state"}>
+        {dongle && "Halves · "}{POWER_LABEL[status.power_state]}
       </Badge>
       <Segmented<OutputMode>
         size="sm"
@@ -63,7 +63,7 @@ function StatusBadges({ status }: { status: DeviceStatus }) {
       <Battery side="Right" pct={status.peripheral_battery_pct} mv={status.peripheral_battery_mv} />
       <Badge
         tone={status.split_connected ? "neutral" : "bad"}
-        title={!status.split_connected ? offline : dongle ? "At least one half connected. Fastest connected split link." : "Right half connected"}
+        title={!status.split_connected ? offline : dongle ? "Fastest connected split link. At ×1 the halves can still skip check-ins." : "Right half connected"}
       >
         {status.split_connected ? `${dongle ? "Fastest split" : "Split"} ×${status.split_subrate_factor} · ${subrateMs.toFixed(1)} ms` : offline}
       </Badge>

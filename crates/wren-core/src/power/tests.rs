@@ -2,7 +2,9 @@
 
 use std::vec::Vec;
 
-use wren_protocol::{BATTERY_UNKNOWN, LiveStatus, OutputMode, PowerPolicy, PowerState};
+use wren_protocol::{
+    BATTERY_UNKNOWN, DonglePower, LiveStatus, OutputMode, PowerPolicy, PowerState,
+};
 
 use super::{
     ADV_BURST_WINDOW_MS, ADV_FAST_WINDOW_MS, ADV_SLOW_WINDOW_MS, ActiveTransport, AdvMode,
@@ -371,6 +373,36 @@ fn sleep_timeout_zero_disables_sleep() {
     // An explicit request still sleeps.
     let commands = manager.request_sleep_now(week_ms);
     assert_eq!(commands.as_slice(), [SetSplitSubrate(1), SendSplitSleep]);
+}
+
+#[test]
+fn zero_skips_a_tier() {
+    let policy = PowerPolicy {
+        short_idle_ms: 0,
+        ..POLICY
+    };
+    let mut manager = linked_central();
+    assert!(manager.tick(59_999, &policy).is_empty());
+    assert_eq!(manager.state(), PowerState::Active);
+    let _ = manager.tick(60_000, &policy);
+    assert_eq!(manager.state(), PowerState::DeepIdle);
+
+    let policy = PowerPolicy {
+        deep_idle_ms: 0,
+        ..POLICY
+    };
+    let mut manager = linked_central();
+    let _ = run_until(&mut manager, &policy, 0, HOUR_MS - 1);
+    assert_eq!(manager.state(), PowerState::ShortIdle);
+}
+
+#[test]
+fn a_dongle_with_every_tier_off_stays_active_without_waking_for_them() {
+    let policy = DonglePower::DEFAULT.over(&POLICY);
+    let mut manager = linked_central();
+    let log = without_battery(run_until(&mut manager, &policy, 0, 48 * HOUR_MS));
+    assert_eq!(log, []);
+    assert_eq!(manager.state(), PowerState::Active);
 }
 
 #[test]

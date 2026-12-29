@@ -45,7 +45,9 @@ async fn radio(stack: &BleStack<'_>) -> ! {
 /// runs. A dead peer cannot hold either half awake indefinitely.
 async fn disconnect(stack: &BleStack<'_>) {
     crate::bus::ADV.sender().send(wren_core::AdvMode::Stopped);
-    crate::bus::SCAN.sender().send(wren_core::ScanMode::Stopped);
+    crate::bus::SCAN
+        .sender()
+        .send(wren_core::Search::both(wren_core::ScanMode::Stopped));
     let mut count = 0usize;
     for conn in stack.connections() {
         conn.disconnect();

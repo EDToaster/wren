@@ -7,6 +7,7 @@ import {
   NICE_NANO_V2_QUIESCENT_UA,
   applyDiagnostics,
   dayHours,
+  enableTier,
   estimateBattery,
   estimateFromResidency,
   estimateStates,
@@ -77,16 +78,42 @@ describe("daily projection", () => {
     const h = dayHours(policy, DEFAULT_DAILY_PROFILE);
     expect(sum(h)).toBeCloseTo(24, 9);
     // 60 s pauses under 2 s / 15 s thresholds: 2 s Active, 13 s ShortIdle, 45 s DeepIdle.
-    expect(h.activeTail).toBeCloseTo((5 * 2) / 60, 9);
-    expect(h.shortIdle).toBeCloseTo((5 * 13) / 60, 9);
-    // 16 h away, two absences of one sleep timeout each in DeepIdle.
+    expect(h.activeTail).toBeCloseTo((5 * 2) / 60 + 4 / 3600, 9);
+    expect(h.shortIdle).toBeCloseTo((5 * 13) / 60 + 26 / 3600, 9);
+    // Each of the two absences also spends 2 s active and 13 s in short idle before deep idle.
     expect(h.sleep).toBeCloseTo(14, 9);
 
     const awake = dayHours({ ...policy, sleep_timeout_ms: 0 }, DEFAULT_DAILY_PROFILE);
     expect(awake.sleep).toBe(0);
     expect(sum(awake)).toBeCloseTo(24, 9);
     // A pause shorter than the short-idle threshold never leaves Active.
-    expect(dayHours(policy, { typingHours: 1, idleHours: 1, pauseSeconds: 1 })).toMatchObject({ activeTail: 1, shortIdle: 0 });
+    expect(dayHours(policy, { typingHours: 23, idleHours: 1, pauseSeconds: 1 })).toMatchObject({ activeTail: 1, shortIdle: 0 });
+  });
+
+  it("restores a default time inside valid neighbours or makes room for it", () => {
+    expect(enableTier({ ...policy, short_idle_ms: 0, deep_idle_ms: 1000 }, "short_idle_ms")).toEqual({ short_idle_ms: 900 });
+    expect(enableTier({ ...policy, short_idle_ms: 20_000, deep_idle_ms: 0 }, "deep_idle_ms")).toEqual({ deep_idle_ms: 21_000 });
+    expect(enableTier({ ...policy, short_idle_ms: 59_900, deep_idle_ms: 0, sleep_timeout_ms: 60_000 }, "deep_idle_ms"))
+      .toEqual({ deep_idle_ms: 60_000, sleep_timeout_ms: 120_000 });
+    expect(enableTier({ ...policy, deep_idle_ms: 3_600_000, sleep_timeout_ms: 0 }, "sleep_timeout_ms")).toEqual({ sleep_timeout_ms: 3_660_000 });
+  });
+
+  it("skips disabled tiers during pauses and absences, including sleep directly from active", () => {
+    const off = { ...policy, short_idle_ms: 0, deep_idle_ms: 0, sleep_timeout_ms: 0 };
+    expect(dayHours(off, DEFAULT_DAILY_PROFILE)).toEqual({ typing: 3, activeTail: 21, shortIdle: 0, deepIdle: 0, sleep: 0 });
+    expect(estimateStates(off).map((s) => s.state)).toEqual(["Active"]);
+    const day = { typingHours: 0, idleHours: 24, pauseSeconds: 60 };
+    expect(dayHours({ ...off, deep_idle_ms: 15_000 }, day)).toMatchObject({ activeTail: 6, shortIdle: 0, deepIdle: 18 });
+    expect(dayHours({ ...off, short_idle_ms: 10_000 }, day)).toMatchObject({ activeTail: 4, shortIdle: 20, deepIdle: 0 });
+    expect(dayHours({ ...off, sleep_timeout_ms: 30_000 }, day)).toMatchObject({ activeTail: 12, sleep: 12 });
+  });
+
+  it("models both halves as peripherals, without charging host events or multiplying the idle factor twice", () => {
+    const row = byState(estimateStates(policy, inputs({ dongle: true }))).DeepIdle;
+    expect(row.splitIntervalMs).toBe(7.5);
+    expect(row.peripheralIntervalMs).toBe(600);
+    expect(row.hostIntervalMs).toBeNull();
+    expect(row.central).toEqual(row.peripheral);
   });
 
   it("reports board current as SoC plus regulator quiescent, and fewer days for it", () => {

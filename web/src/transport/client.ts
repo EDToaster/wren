@@ -6,6 +6,7 @@ import type {
   Components,
   DeviceInfo,
   DisplaySettings,
+  DonglePower,
   HoldTapProfile,
   LinkDiagnostics,
   DeviceStatus,
@@ -84,6 +85,12 @@ export class WrenClient {
   }
   async setCombo(combo: ComboDef): Promise<void> {
     await this.call({ kind: "SetCombo", combo }, "Ok");
+  }
+  async donglePower(): Promise<DonglePower> {
+    return (await this.call({ kind: "GetDonglePower" }, "DonglePower")).policy;
+  }
+  async setDonglePower(policy: DonglePower): Promise<void> {
+    await this.call({ kind: "SetDonglePower", policy }, "Ok");
   }
   async powerPolicy(): Promise<PowerPolicy> {
     return (await this.call({ kind: "GetPowerPolicy" }, "PowerPolicy")).policy;

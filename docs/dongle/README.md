@@ -19,9 +19,18 @@ Two designs are built in, **Hedgerow** and **Pocket Bot**. Both show the active 
 | Hold a computer in the list | Pair a new computer in its place. The old one stays until the new one has paired |
 | Hold the computer for a second | Change design |
 
-Computers only find the dongle while a place is pairing. A touch that starts while the screen is dark only wakes it, even if a key is already waking it. Any touch also has the dongle look again for halves that are away, in case it stopped looking. Names, brightness and the time until the screen turns off are on the configurator's **Screen** tab.
+Computers only find the dongle while a place is pairing. A touch that starts while the screen is dark only wakes it, even if a key is already waking it. Any touch also has the dongle look harder for halves that are away. Names, brightness and the time until the screen turns off are on the configurator's **Screen** tab.
 
 To add your own design, follow [Add a dongle screen](screens.md).
+
+## Power
+
+The dongle and the halves save power separately, on the configurator's **Power** tab:
+
+- **Dongle:** always on unless you turn on its short idle, deep idle or sleep. While it is on, it hears the first key after a pause at once and keeps looking for halves that are asleep.
+- **Halves:** short idle after 2 seconds, deep idle after 15 seconds and sleep after an hour, each of which can be changed or turned off. Both halves share these settings. A key wakes a sleeping half, which then takes a moment to reconnect.
+
+The sleep key puts only the halves to sleep. The dongle turns off with them only if its own sleep is on and no computer is connected over USB.
 
 ## Parts
 

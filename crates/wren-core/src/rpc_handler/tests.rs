@@ -2,9 +2,9 @@
 
 use wren_protocol::{
     Action, BATTERY_UNKNOWN, ComboDef, ComboKeys, Component, Components, DeviceInfo,
-    DisplaySettings, HoldTapFlavor, HoldTapProfile, KeyCode, LiveStatus, MAX_RPC_PAYLOAD,
-    Modifiers, OutputMode, PowerPolicy, PowerState, RpcError, RpcRequest, RpcResponse,
-    decode_rpc_response, encode_rpc_request,
+    DisplaySettings, DonglePower, HoldTapFlavor, HoldTapProfile, KeyCode, LiveStatus,
+    MAX_RPC_PAYLOAD, Modifiers, OutputMode, PowerPolicy, PowerState, RpcError, RpcRequest,
+    RpcResponse, decode_rpc_response, encode_rpc_request,
 };
 
 use super::{
@@ -433,6 +433,54 @@ fn set_combo_replaces_one_slot() {
         }),
         RpcError::InvalidKeyIndex,
     );
+}
+
+#[test]
+fn dongle_power_is_apart_from_the_policy_of_the_halves() {
+    let (mut config, mut state) = setup();
+    let power = DonglePower {
+        deep_idle_ms: 5_000,
+        ..DonglePower::DEFAULT
+    };
+    for request in [
+        RpcRequest::GetDonglePower,
+        RpcRequest::SetDonglePower(power),
+    ] {
+        assert_eq!(
+            handle_rpc_request(request, &mut config, &mut state),
+            (
+                RpcResponse::Error(RpcError::Unsupported),
+                RpcSideEffect::None
+            )
+        );
+    }
+    assert!(!state.status.config_dirty);
+
+    state.components.local = Component::Dongle;
+    assert_eq!(
+        handle_rpc_request(RpcRequest::GetDonglePower, &mut config, &mut state).0,
+        RpcResponse::DonglePower(DonglePower::DEFAULT)
+    );
+    assert_eq!(
+        handle_rpc_request(RpcRequest::SetDonglePower(power), &mut config, &mut state),
+        (RpcResponse::Ok, RpcSideEffect::ApplyPowerPolicy)
+    );
+    assert!(state.status.config_dirty);
+    assert_eq!(config.dongle_power, power);
+    assert_eq!(config.power_policy, PowerPolicy::DEFAULT);
+
+    let invalid = DonglePower {
+        deep_idle_subrate: 0,
+        ..power
+    };
+    assert_eq!(
+        handle_rpc_request(RpcRequest::SetDonglePower(invalid), &mut config, &mut state).0,
+        RpcResponse::Error(RpcError::InvalidParameter)
+    );
+    assert_eq!(config.dongle_power, power);
+
+    let _ = handle_rpc_request(RpcRequest::ResetDefaults, &mut config, &mut state);
+    assert_eq!(config.dongle_power, DonglePower::DEFAULT);
 }
 
 #[test]

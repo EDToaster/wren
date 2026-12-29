@@ -29,7 +29,7 @@ use wren_protocol::{
     RpcRequest, RpcResponse, decode_rpc_request, encode_rpc_response,
 };
 
-use crate::config::{DynamicConfig, validate_display};
+use crate::config::{DynamicConfig, validate_display, validate_dongle_power};
 
 /// What the firmware must do after [`handle_rpc_request`] returns.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -207,6 +207,8 @@ impl RpcRuntimeState {
 /// | `GetComponents` | `Components` | `None` |
 /// | `GetDisplay` | `Display` | `None` |
 /// | `SetDisplay` | `Ok` | `None` |
+/// | `GetDonglePower` | `DonglePower` or `Unsupported` | `None` |
+/// | `SetDonglePower` | `Ok` or `Unsupported` | `ApplyPowerPolicy` |
 ///
 /// The `Set*` config requests take effect in RAM at once and set
 /// `config_dirty`; the [`KeymapEngine`](crate::KeymapEngine) picks the
@@ -316,6 +318,19 @@ fn try_handle(
             }
             config.display = settings;
             state.status.config_dirty = true;
+            RpcResponse::Ok
+        }
+        RpcRequest::GetDonglePower | RpcRequest::SetDonglePower(_)
+            if state.components.local != Component::Dongle =>
+        {
+            return Err(RpcError::Unsupported);
+        }
+        RpcRequest::GetDonglePower => RpcResponse::DonglePower(config.dongle_power),
+        RpcRequest::SetDonglePower(power) => {
+            validate_dongle_power(&power)?;
+            config.dongle_power = power;
+            state.status.config_dirty = true;
+            effect = RpcSideEffect::ApplyPowerPolicy;
             RpcResponse::Ok
         }
     };

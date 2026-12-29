@@ -14,12 +14,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wren_protocol::codec::{self, CodecError};
 use wren_protocol::{
-    Action, ComboDef, ComboKeys, Component, Components, DeviceInfo, DisplaySettings, HOST_NAME_LEN,
-    HoldTapFlavor, HoldTapProfile, KeyCode, LAYER_NAME_LEN, LayerKeys, LiveStatus, MAX_BT_PROFILES,
-    MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers, OutputMode, PROTOCOL_VERSION, PowerPolicy, PowerState,
-    RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
-    decode_rpc_request, decode_rpc_response, decode_split_command, decode_split_event,
-    encode_rpc_request, encode_rpc_response, encode_split_command, encode_split_event,
+    Action, ComboDef, ComboKeys, Component, Components, DeviceInfo, DisplaySettings, DonglePower,
+    HOST_NAME_LEN, HoldTapFlavor, HoldTapProfile, KeyCode, LAYER_NAME_LEN, LayerKeys, LiveStatus,
+    MAX_BT_PROFILES, MAX_KEYS, MAX_RPC_PAYLOAD, Modifiers, OutputMode, PROTOCOL_VERSION,
+    PowerPolicy, PowerState, RpcError, RpcRequest, RpcResponse, SplitCentralCommand,
+    SplitPeripheralEvent, decode_rpc_request, decode_rpc_response, decode_split_command,
+    decode_split_event, encode_rpc_request, encode_rpc_response, encode_split_command,
+    encode_split_event,
 };
 use wren_protocol::{
     BlePhy, DirectedOutcome, HostLinkDiag, LinkDiagnostics, ParamTuneState, ReconnectDiagnostics,
@@ -279,6 +280,30 @@ fn rpc_request_remaining_variants() {
         "RpcRequest::EnterBootloader(Right)",
         &RpcRequest::EnterBootloader(Component::Right),
         "0e 02",
+    );
+}
+
+#[test]
+fn dongle_power() {
+    assert_golden(
+        "RpcRequest::GetDonglePower",
+        &RpcRequest::GetDonglePower,
+        "15",
+    );
+    assert_golden(
+        "RpcRequest::SetDonglePower(default)",
+        &RpcRequest::SetDonglePower(DonglePower::DEFAULT),
+        "16 00 00 00 04 10",
+    );
+    assert_golden(
+        "RpcResponse::DonglePower",
+        &RpcResponse::DonglePower(DonglePower {
+            short_idle_ms: 2_000,
+            deep_idle_ms: 15_000,
+            sleep_timeout_ms: 3_600_000,
+            ..DonglePower::DEFAULT
+        }),
+        "0e d0 0f 98 75 80 dd db 01 04 10",
     );
 }
 
@@ -887,8 +912,8 @@ fn decode_rejects_trailing_bytes() {
 #[test]
 fn decode_rejects_malformed_input() {
     // Discriminants one past the last variant of each enum.
-    assert_eq!(decode_rpc_request(&hex("15")), Err(CodecError::Malformed));
-    assert_eq!(decode_rpc_response(&hex("0e")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_request(&hex("17")), Err(CodecError::Malformed));
+    assert_eq!(decode_rpc_response(&hex("0f")), Err(CodecError::Malformed));
     // ReconnectDiagnostics with DirectedOutcome 5 and ReconnectPath 3.
     assert_eq!(
         decode_rpc_response(&hex("0a 00 00 05 00 00 00 00 00")),
@@ -986,6 +1011,13 @@ fn every_request_fits_its_documented_bound() {
             debounce_press_ms: u8::MAX,
             debounce_release_ms: u8::MAX,
         }),
+        RpcRequest::SetDonglePower(DonglePower {
+            short_idle_ms: u32::MAX,
+            deep_idle_ms: u32::MAX,
+            sleep_timeout_ms: u32::MAX,
+            short_idle_subrate: u16::MAX,
+            deep_idle_subrate: u16::MAX,
+        }),
         RpcRequest::SetDisplay(DisplaySettings {
             screen: u8::MAX,
             brightness_pct: u8::MAX,
@@ -1052,7 +1084,7 @@ fn arbitrary_bytes_decode_without_panicking_and_reencode_stably() {
         let mut bytes: Vec<u8> = (0..len).map(|_| next_random(&mut state) as u8).collect();
         // Bias the leading discriminant into range so decoding gets deep.
         if let Some(first) = bytes.first_mut() {
-            *first %= 16;
+            *first %= 24;
         }
 
         if let Ok(request) = decode_rpc_request(&bytes) {

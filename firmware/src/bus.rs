@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_sync::{
     blocking_mutex::raw::ThreadModeRawMutex as M, channel::Channel, signal::Signal, watch::Watch,
 };
-use wren_core::{AdvMode, DebounceEvent, HidReport, ProfileChoice, ScanMode};
+use wren_core::{AdvMode, DebounceEvent, HidReport, ProfileChoice, ScanMode, Search, SplitPace};
 use wren_protocol::PowerState;
 use wren_protocol::{
     MAX_RPC_PAYLOAD, RpcError, RpcRequest, RpcResponse, SplitCentralCommand, SplitPeripheralEvent,
@@ -13,11 +13,12 @@ pub type State<T> = Watch<M, T, 4>;
 pub type Queue<T, const N: usize> = Channel<M, T, N>;
 pub type Bytes = heapless::Vec<u8, MAX_RPC_PAYLOAD>;
 pub static ADV: State<AdvMode> = State::new_with(AdvMode::Fast);
-pub static SCAN: State<ScanMode> = State::new_with(ScanMode::Fast);
+pub static SCAN: State<Search> = State::new_with(Search::both(ScanMode::Fast));
 pub static HOST_TX: State<i8> = State::new_with(0);
 pub static SPLIT_TX: State<i8> = State::new_with(-4);
-pub static SUBRATE: State<u16> = State::new_with(1);
-/// The local power tier, as the coordinator last computed it.
+pub static PACE: State<SplitPace> = State::new_with(SplitPace::ACTIVE);
+/// The power tier, as the coordinator last computed it: this half's, or on a
+/// dongle that of its halves.
 pub static POWER_STATE: State<PowerState> = State::new_with(PowerState::Active);
 pub static BATTERY: State<u8> = State::new_with(255);
 /// Right (split peripheral) half's battery percentage; 255 while unknown.

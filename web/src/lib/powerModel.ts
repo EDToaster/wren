@@ -16,7 +16,7 @@
  * the connection parameters each link really negotiated and how long the board
  * spent in each power tier.
  */
-import { SPLIT_BASE_INTERVAL_MS, type BlePhy, type LinkDiagnostics, type PowerPolicy, type PowerState } from "../protocol";
+import { DEFAULT_POWER_POLICY, SPLIT_BASE_INTERVAL_MS, halfCheckInEvents, type BlePhy, type DonglePower, type LinkDiagnostics, type PowerPolicy, type PowerState } from "../protocol";
 
 // ---- Radio currents (nRF52840 PS, DC/DC, 3 V) -------------------------------
 
@@ -185,6 +185,8 @@ export interface SplitLinkModel {
 }
 
 export interface PowerModelInputs {
+  /** Estimate two peripherals with an always-listening USB dongle. */
+  dongle?: boolean;
   /** LFRC instead of a 32.768 kHz crystal (`rc-clock` firmware feature). */
   rcClock: boolean;
   /** False when the left half is on USB: no BLE host link to pay for. */
@@ -294,8 +296,11 @@ function half(socUa: number, boardUa: number): HalfCurrent {
 function tierEstimate(p: PowerPolicy, m: PowerModelInputs, tier: Tier): StateEstimate {
   const floor = SYSTEM_ON_FLOOR_UA + (m.rcClock ? LF_RC_UA : LF_XTAL_UA);
   const scan = tier.typing ? TYPING_SCAN_UA : 0;
-  const centralSplitMs = m.split.intervalMs * Math.max(1, tier.subrate);
-  const peripheralIdleMs = centralSplitMs * (1 + Math.max(0, m.split.peripheralLatency));
+  // On a dongle the halves skip events using latency, not link subrating.
+  // A snapshot's current latency is not an extra multiplier for every tier.
+  const factor = Math.max(1, tier.subrate);
+  const centralSplitMs = m.split.intervalMs * (m.dongle ? 1 : factor);
+  const peripheralIdleMs = centralSplitMs * (m.dongle ? halfCheckInEvents(factor) : 1 + Math.max(0, m.split.peripheralLatency));
   const splitLink = (role: "splitCentral" | "splitPeripheral", intervalMs: number) =>
     linkCurrentUa({
       role,
@@ -327,13 +332,14 @@ function tierEstimate(p: PowerPolicy, m: PowerModelInputs, tier: Tier): StateEst
       (1 - RIGHT_BUSY_FRACTION) * splitLink("splitPeripheral", peripheralIdleMs)
     : splitLink("splitPeripheral", peripheralIdleMs);
 
+  const peripheral = half(floor + scan + peripheralSplitUa, m.boardQuiescentUa);
   return {
     state: tier.state,
     splitIntervalMs: centralSplitMs,
     peripheralIntervalMs: peripheralIdleMs,
-    hostIntervalMs: m.hostOverBle ? m.host.intervalMs * (hostEveryEvent ? 1 : 1 + Math.max(0, m.host.latency)) : null,
-    peripheral: half(floor + scan + peripheralSplitUa, m.boardQuiescentUa),
-    central: half(floor + scan + splitLink("splitCentral", centralSplitMs) + hostUa, m.boardQuiescentUa),
+    hostIntervalMs: !m.dongle && m.hostOverBle ? m.host.intervalMs * (hostEveryEvent ? 1 : 1 + Math.max(0, m.host.latency)) : null,
+    peripheral,
+    central: m.dongle ? peripheral : half(floor + scan + splitLink("splitCentral", centralSplitMs) + hostUa, m.boardQuiescentUa),
   };
 }
 
@@ -371,7 +377,31 @@ function estimateTiers(p: PowerPolicy, m: PowerModelInputs): TierEstimates {
 /** One row per power state. The Active row is the draw while typing. */
 export function estimateStates(p: PowerPolicy, m: PowerModelInputs = DEFAULT_MODEL_INPUTS): StateEstimate[] {
   const t = estimateTiers(p, m);
-  return [t.typing, t.shortIdle, t.deepIdle, t.sleep];
+  const rows = [t.typing];
+  if (p.short_idle_ms) rows.push(t.shortIdle);
+  if (p.deep_idle_ms) rows.push(t.deepIdle);
+  if (p.sleep_timeout_ms) rows.push(t.sleep);
+  return rows;
+}
+
+type TimeKey = "short_idle_ms" | "deep_idle_ms" | "sleep_timeout_ms";
+
+/** Restore a disabled tier within the gap between enabled neighbours. If
+ * there is no room at the controls' precision, nudge the next tier later. */
+export function enableTier(p: DonglePower, key: TimeKey): Partial<DonglePower> {
+  const step = key === "short_idle_ms" ? 100 : key === "deep_idle_ms" ? 1000 : 60_000;
+  const before = key === "short_idle_ms" ? 0 : key === "deep_idle_ms" ? p.short_idle_ms : p.deep_idle_ms || p.short_idle_ms;
+  const after = key === "sleep_timeout_ms" ? 0 : key === "deep_idle_ms" ? p.sleep_timeout_ms : p.deep_idle_ms || p.sleep_timeout_ms;
+  const min = (Math.floor(before / step) + 1) * step;
+  const max = after ? (Math.ceil(after / step) - 1) * step : Infinity;
+  const time = Math.max(min, Math.min(DEFAULT_POWER_POLICY[key], max));
+  const patch: Partial<DonglePower> = { [key]: time };
+  if (key === "short_idle_ms" && p.deep_idle_ms && p.deep_idle_ms <= time) patch.deep_idle_ms = 1000;
+  const lastIdle = patch.deep_idle_ms ?? time;
+  if (key !== "sleep_timeout_ms" && p.sleep_timeout_ms && p.sleep_timeout_ms <= lastIdle) {
+    patch.sleep_timeout_ms = (Math.floor(lastIdle / 60_000) + 1) * 60_000;
+  }
+  return patch;
 }
 
 // ---- Daily projection -------------------------------------------------------
@@ -416,21 +446,23 @@ export function dayHours(p: PowerPolicy, day: DailyProfile): DayHours {
   const typing = Math.min(24, Math.max(0, day.typingHours));
   const idle = Math.min(24 - typing, Math.max(0, day.idleHours));
   const pauseMs = Math.max(1, day.pauseSeconds) * 1000;
-  // Each pause starts in Active, drops to ShortIdle, then DeepIdle.
-  const tailShare = Math.min(pauseMs, p.short_idle_ms) / pauseMs;
-  const shortShare = Math.max(0, Math.min(pauseMs, p.deep_idle_ms) - p.short_idle_ms) / pauseMs;
+  const hours = { typing, activeTail: 0, shortIdle: 0, deepIdle: 0, sleep: 0 };
+  // Collapse each disabled tier onto the next boundary. Count both desk
+  // pauses and longer absences, including sleep during a long desk pause.
+  function addPauses(totalHours: number, duration: number) {
+    if (duration <= 0) return;
+    const sleep = Math.min(duration, p.sleep_timeout_ms || Infinity);
+    const deep = Math.min(sleep, p.deep_idle_ms || Infinity);
+    const short = Math.min(deep, p.short_idle_ms || Infinity);
+    hours.activeTail += totalHours * (short / duration);
+    hours.shortIdle += totalHours * ((deep - short) / duration);
+    hours.deepIdle += totalHours * ((sleep - deep) / duration);
+    hours.sleep += totalHours * ((duration - sleep) / duration);
+  }
+  addPauses(idle, pauseMs);
   const away = 24 - typing - idle;
-  // Away from the desk the board idles in DeepIdle until the sleep timeout,
-  // once per absence. With the timeout disabled it never powers off.
-  const awayDeep =
-    p.sleep_timeout_ms === 0 ? away : Math.min(away, (AWAY_SESSIONS_PER_DAY * p.sleep_timeout_ms) / 3_600_000);
-  return {
-    typing,
-    activeTail: idle * tailShare,
-    shortIdle: idle * shortShare,
-    deepIdle: idle * (1 - tailShare - shortShare) + awayDeep,
-    sleep: away - awayDeep,
-  };
+  addPauses(away, (away * 3_600_000) / AWAY_SESSIONS_PER_DAY);
+  return hours;
 }
 
 export function estimateBattery(
