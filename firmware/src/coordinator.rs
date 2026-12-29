@@ -979,6 +979,16 @@ pub enum PeripheralExit {
     Bootloader,
 }
 
+/// How long [`Map::recovery_chord`] must be held. A satellite has no
+/// USB and no keymap, so without a central this is its only way into the
+/// bootloader when the reset button cannot be reached.
+const RECOVERY_HOLD_MS: u64 = 5_000;
+const RECOVERY_CHORD: u32 = Map::recovery_chord(if cfg!(feature = "left-satellite") {
+    SplitHalf::Left
+} else {
+    SplitHalf::Right
+});
+
 pub async fn peripheral() -> PeripheralExit {
     let mut p = PowerManager::peripheral(now());
     let mut tier = Tier::new(now());
@@ -995,6 +1005,7 @@ pub async fn peripheral() -> PeripheralExit {
     let mut burst_presses = 0u8;
     let mut overflowed = false;
     let mut confirm_at: Option<u64> = None;
+    let mut recover_at: Option<u64> = None;
     // A key woke this half: the central is on its slow scan if it has been
     // up a while, and a short burst lands in its scan window sooner.
     if crate::panic::woke_from_off() {
@@ -1005,13 +1016,20 @@ pub async fn peripheral() -> PeripheralExit {
             break;
         }
         tier.observe(p.state(), now());
+        recover_at = (!p.split_connected() && held_mask(&held) == RECOVERY_CHORD)
+            .then(|| recover_at.unwrap_or(now() + RECOVERY_HOLD_MS));
         let e = if let Some(e) = deferred.take() {
             e
         } else {
-            let due = [p.next_deadline_ms(&policy), ack_timeout, confirm_at]
-                .into_iter()
-                .flatten()
-                .min();
+            let due = [
+                p.next_deadline_ms(&policy),
+                ack_timeout,
+                confirm_at,
+                recover_at,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let flush = async {
                 if dirty_keys == 0 {
                     core::future::pending::<()>().await;
@@ -1022,6 +1040,9 @@ pub async fn peripheral() -> PeripheralExit {
                 Either3::First(()) => {
                     if ack_timeout.is_some_and(|t| t <= now()) {
                         break;
+                    }
+                    if recover_at.is_some_and(|t| t <= now()) {
+                        return PeripheralExit::Bootloader;
                     }
                     if confirm_at.is_some_and(|t| t <= now()) {
                         confirm_at = None;

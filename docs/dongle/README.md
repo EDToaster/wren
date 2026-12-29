@@ -2,7 +2,7 @@
 
 A USB dongle with a small touch screen, modelled on [Prospector](https://github.com/carrefinho/prospector). It is the main keyboard, as in ZMK: it holds the keymap and the computer profiles, and both halves are plain satellites that use the same small amount of battery.
 
-**Status: first hardware tests under way.** One dongle has been assembled, and its display and USB connection work. Touch, the halves, Bluetooth typing and sleep are tested only on a computer.
+**Status: first hardware tests under way.** On the first dongle, the display, USB and the links to both halves work, and so does sending the left half to its bootloader over its link. Touch, Bluetooth typing and sleep are tested only on a computer.
 
 ## Screens
 
@@ -82,5 +82,17 @@ python3 ../tools/elf2uf2.py target/thumbv7em-none-eabihf/release/corne_right ../
 
 1. The dongle starts with the factory keymap, and there is no export or import yet. If you changed yours, note it down from the configurator before flashing the half that holds it.
 2. Halves that were paired with each other remember it. On each half, flash the image that clears old pairings and wait for the board to return to its bootloader drive. It keeps the keymap and the computers; see [Replace a bonded split peer](../../firmware/BRINGUP.md#replace-a-bonded-split-peer).
-3. Double-tap reset on each board and copy its UF2 to the drive that appears.
+3. Double-tap reset on each board and copy its UF2 to the drive that appears. If you can't reach the button, see [below](#without-the-reset-button).
 4. Plug in the dongle and turn on both halves. Set the keymap and the names in the configurator, then **Save to Flash**.
+
+If the left half used to be the main keyboard, remove its old Bluetooth entry from your computers. Otherwise they keep connecting to it, which can keep the dongle out.
+
+### Without the reset button
+
+Plug the board into the computer over USB, then use one of these. The bootloader drive appears when it works.
+
+- **Half linked to the dongle:** press the bootloader key on that half's side of the system layer.
+- **Half not linked:** hold its top outer key and all three thumb keys, and nothing else, for five seconds. On the left half the top outer key is Esc. This has not been tried on hardware yet.
+- **Firmware that keeps crashing:** after three crashes in a row with USB plugged in, the board goes to its bootloader by itself.
+
+If the firmware freezes completely, only the reset button helps.
