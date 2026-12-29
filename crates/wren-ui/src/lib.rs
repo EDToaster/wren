@@ -16,6 +16,7 @@ mod color;
 pub mod fixtures;
 mod model;
 pub mod panel;
+pub mod refresh;
 mod scene;
 pub mod screens;
 mod ui;

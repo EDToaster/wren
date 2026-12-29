@@ -1,6 +1,6 @@
 //! The 1.69" Waveshare module's wire formats. No bus or executor dependencies.
 
-use crate::{Color, HEIGHT, Rect, Scene, Ui, WIDTH, color::to_wire, scene::Picked};
+use crate::{Color, HEIGHT, Rect, Ui, WIDTH};
 
 /// ST7789V2 §8.12, figure 33: MV exchanges row and column, MX mirrors
 /// the physical column. Logical (x,y) writes portrait (239-y,20+x).
@@ -40,49 +40,26 @@ pub fn window(area: Rect) -> [u8; 11] {
     [0x2a, a, b, c, d, 0x2b, e, f, g, h, 0x2c]
 }
 
-/// Budget for Ui::next_area. A narrow rectangle can fit more rows.
-pub const STRIP_PIXELS: usize = WIDTH as usize * 12;
-/// Return control to the keyboard between partial rows, even on a
-/// full-width repaint with overlapping masks and text.
-const SPAN: usize = WIDTH as usize / 2;
+/// Budget for Ui::next_area: 16 full columns, or a few more of a low rectangle.
+/// As many as fit an 8 KiB section of RAM.
+pub const STRIP_PIXELS: usize = HEIGHT as usize * 16;
+/// Return control to the keyboard after about this many pixels of work,
+/// even on a full repaint with overlapping masks and text.
+const SLICE: i16 = 450;
 
 /// Paint one small piece at a time into the DMA buffer. The caller
-/// yields between pieces. Returns the bytes ready to send.
+/// yields between pieces. Returns how many pixels are ready to send.
 pub async fn paint(
     ui: &Ui,
     area: Rect,
-    out: &mut [u8; STRIP_PIXELS * 2],
-    mut yield_now: impl AsyncFnMut(),
+    out: &mut [Color; STRIP_PIXELS],
+    yield_now: impl AsyncFnMut(),
 ) -> usize {
-    let len = area.w as usize * area.h as usize * 2;
-    let scene = ui.scene();
-    let picked = scene.pick(area);
-    yield_now().await;
-    let stride = area.w as usize * 2;
-    for (i, y) in (area.y..area.bottom()).enumerate() {
-        let (above, row) = out[..(i + 1) * stride].split_at_mut(i * stride);
-        // Flat areas and scaled pixel art are mostly repeated rows.
-        if i != 0 && scene.repeats(&picked, y) {
-            row.copy_from_slice(&above[(i - 1) * stride..]);
-            yield_now().await;
-            continue;
-        }
-        for (x, bytes) in (area.x..).step_by(SPAN).zip(row.chunks_mut(SPAN * 2)) {
-            span(scene, &picked, x, y, bytes);
-            yield_now().await;
-        }
-    }
+    let len = area.w as usize * area.h as usize;
+    ui.scene()
+        .paint(area, &mut out[..len], SLICE, yield_now)
+        .await;
     len
-}
-
-/// Not part of [`paint`], so it is compiled here, for speed, and not with
-/// the caller, for size.
-#[inline(never)]
-fn span(scene: &Scene, picked: &Picked, x: i16, y: i16, bytes: &mut [u8]) {
-    let mut buf = [Color(0); SPAN];
-    let pixels = &mut buf[..bytes.len() / 2];
-    scene.row(picked, x, y, pixels);
-    to_wire(pixels, bytes);
 }
 
 #[cfg(test)]
@@ -125,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn strips_and_partial_spans_match_whole_rows_in_wire_order() {
+    fn strips_match_whole_rows() {
         use core::{
             future::Future,
             pin::pin,
@@ -133,9 +110,9 @@ mod tests {
         };
         let mut ui = Ui::new();
         ui.refresh(1);
-        let mut out = [0; STRIP_PIXELS * 2];
+        let mut out = [Color(0); STRIP_PIXELS];
         let mut row = [Color(0); WIDTH as usize];
-        let mut top = 0;
+        let mut left = 0;
         let mut verify = |ui: &Ui, area: Rect| {
             let mut cx = Context::from_waker(Waker::noop());
             let n = {
@@ -145,28 +122,22 @@ mod tests {
                 };
                 n
             };
-            assert_eq!(n, (area.w * area.h) as usize * 2);
-            for (bytes, y) in out[..n]
-                .chunks_exact(area.w as usize * 2)
+            assert_eq!(n, (area.w * area.h) as usize);
+            for (sent, y) in out[..n]
+                .chunks_exact(area.w as usize)
                 .zip(area.y..area.bottom())
             {
                 ui.paint_row(Rect::FULL, y, &mut row);
-                assert!(
-                    bytes
-                        .iter()
-                        .copied()
-                        .eq(row[area.x as usize..area.right() as usize]
-                            .iter()
-                            .flat_map(|c| c.0.to_be_bytes()))
-                );
+                let row = &row[area.x as usize..area.right() as usize];
+                assert!(sent == row);
             }
         };
         while let Some(r) = ui.next_area(STRIP_PIXELS) {
-            assert_eq!(r, Rect::new(0, top, WIDTH, 12));
+            assert_eq!(r, Rect::new(left, 0, 16.min(WIDTH - left), HEIGHT));
             verify(&ui, r);
-            top += r.h;
+            left += r.w;
         }
-        assert_eq!(top, HEIGHT);
+        assert_eq!(left, WIDTH);
         verify(&ui, Rect::new(31, 105, 193, 7));
     }
 }

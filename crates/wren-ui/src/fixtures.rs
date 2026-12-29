@@ -48,9 +48,9 @@ impl Rig {
     pub fn settle(&mut self) -> Option<u64> {
         let wake = self.ui.refresh(self.now);
         while let Some(area) = self.ui.next_area(STRIP_PIXELS) {
-            let mut wire = [0; STRIP_PIXELS * 2];
+            let mut sent = [Color(0); STRIP_PIXELS];
             let len = {
-                let job = pin!(paint(&self.ui, area, &mut wire, async || {}));
+                let job = pin!(paint(&self.ui, area, &mut sent, async || {}));
                 let Poll::Ready(len) = job.poll(&mut Context::from_waker(Waker::noop())) else {
                     unreachable!("only the caller's yields wait")
                 };
@@ -58,13 +58,11 @@ impl Rig {
             };
             let w = area.w as usize;
             let mut plain = [Color(0); WIDTH as usize];
-            for (y, bytes) in (area.y..).zip(wire[..len].chunks_exact(w * 2)) {
+            for (y, now) in (area.y..).zip(sent[..len].chunks_exact(w)) {
                 let at = y as usize * WIDTH as usize + area.x as usize;
                 let row = &mut self.panel[at..at + w];
-                for (px, b) in row.iter_mut().zip(bytes.as_chunks().0) {
-                    *px = Color(u16::from_be_bytes(*b));
-                }
-                // Repeated rows are copied. That must never show.
+                row.copy_from_slice(now);
+                // Painting by item must show what painting by row does.
                 self.ui.paint_row(area, y, &mut plain[..w]);
                 assert_eq!(*row, plain[..w], "row {y} of {area:?}");
             }

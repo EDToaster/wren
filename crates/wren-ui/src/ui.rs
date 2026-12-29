@@ -282,7 +282,7 @@ fn topic(alert: Option<Alert>) -> Option<(Side, AlertKind)> {
 /// The screen of one dongle: feed it the model and touches, then paint.
 ///
 /// ```text
-/// set_model / touch -> refresh -> next_area -> paint_row ... -> light_on -> wait
+/// set_model / touch -> refresh -> next_area -> panel::paint ... -> light_on -> wait
 /// ```
 pub struct Ui {
     model: Model,
@@ -879,10 +879,15 @@ impl Ui {
         self.shown.invalidate();
     }
 
-    /// Takes the next rectangle to paint, at most `pixels` large (but at
-    /// least one row). Paint every row of it with [`Ui::paint_row`].
+    /// Takes the next rectangle to paint, leftmost first and at most `pixels`
+    /// large, which must hold a full column. Paint it with [`crate::panel::paint`].
     pub fn next_area(&mut self, pixels: usize) -> Option<Rect> {
         self.shown.take(pixels)
+    }
+
+    /// All that [`Self::next_area`] will return for the frame as it is now.
+    pub fn pieces(&self, pixels: usize) -> impl Iterator<Item = Rect> + Clone + use<> {
+        self.shown.pieces(pixels)
     }
 
     /// Whether the panel is up to date.

@@ -73,7 +73,10 @@ async fn deadline(wake: Option<u64>) {
     }
 }
 
-async fn display(panel: &mut Panel, banks: &mut [panel::Bank; 2]) -> Result<(), panel::Error> {
+async fn display(
+    panel: &mut Panel,
+    banks: &mut [panel::Bank; panel::BANKS],
+) -> Result<(), panel::Error> {
     let mut ui = Ui::new();
     panel.init(&mut banks[0]).await?;
     let mut wake = Some(0);
