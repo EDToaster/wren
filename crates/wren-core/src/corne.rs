@@ -139,6 +139,20 @@ impl CorneMatrixMap {
             .fold(0, |mask, key| mask | 1 << key)
     }
 
+    /// The switches that send a satellite half to its UF2 bootloader when they
+    /// are held alone while it has no central: the outer key of the top row
+    /// and all three thumb keys. In the format of a batch's `pressed_mask`.
+    pub const fn recovery_chord(half: SplitHalf) -> u32 {
+        let (outer, thumb) = match half {
+            SplitHalf::Left => (0, 3),
+            SplitHalf::Right => (5, 0),
+        };
+        pressed_bit(0, outer)
+            | pressed_bit(Self::THUMB_ROW, thumb)
+            | pressed_bit(Self::THUMB_ROW, thumb + 1)
+            | pressed_bit(Self::THUMB_ROW, thumb + 2)
+    }
+
     /// Bit mask of every logical key position on `half`, in the format of
     /// [`HoldTapProfile::hold_trigger_mask`].
     pub const fn half_mask(half: SplitHalf) -> u64 {
@@ -439,6 +453,20 @@ mod tests {
             assert_eq!(profile.require_prior_idle_ms, 150);
             assert!(profile.hold_trigger_on_release);
             assert_eq!(profile.hold_trigger_mask, mask);
+        }
+    }
+
+    #[test]
+    fn the_recovery_chord_is_the_outer_top_key_and_the_thumbs() {
+        for (half, keys) in [
+            (SplitHalf::Left, [0, 36, 37, 38]),
+            (SplitHalf::Right, [11, 39, 40, 41]),
+        ] {
+            let chord = CorneMatrixMap::recovery_chord(half);
+            // Four switches, each with a key on this half.
+            assert_eq!(chord.count_ones(), 4);
+            let want = keys.iter().fold(0u64, |mask, key| mask | 1 << key);
+            assert_eq!(CorneMatrixMap::held_keys(half, chord), want);
         }
     }
 

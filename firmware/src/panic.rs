@@ -7,6 +7,8 @@
 //! `GPREGRET2` and the third in a row enters System OFF instead. That System
 //! OFF arms no key wake, so a held or stuck key cannot restart the loop:
 //! the reset button or plugging in USB starts over with a clean count.
+//! With USB already attached it enters the UF2 bootloader instead, which does
+//! not loop either and lets a board be reflashed without its reset button.
 //! A HardFault or an unexpected interrupt takes the same path as a panic.
 //!
 //! `GPREGRET` is left alone: the Adafruit bootloader reads its DFU magics
@@ -92,6 +94,9 @@ fn fault() -> ! {
     set_count(n);
     if n >= LIMIT {
         set_count(0);
+        if pac::POWER.usbregstatus().read().vbusdetect() {
+            crate::board::corne::enter_bootloader();
+        }
         crate::board::corne::panic_system_off();
     }
     crate::board::corne::sys_reset()
