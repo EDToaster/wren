@@ -27,7 +27,7 @@ const RECOVERED: u8 = Battery::LOW + 5;
 /// holds still.
 const FRESH_MS: u64 = 3_000;
 /// Between animation frames.
-const FRAME_MS: u64 = 33;
+const FRAME_MS: u64 = 16;
 /// Typing speed is averaged over this many half seconds.
 const WPM_SLOTS: usize = 10;
 
@@ -892,7 +892,8 @@ impl Ui {
 
     /// Paints one row of `area` into `out`, `area.w` pixels long.
     pub fn paint_row(&self, area: Rect, y: i16, out: &mut [Color]) {
-        self.scene.row(area, y, out);
+        let picked = self.scene.pick(Rect { y, h: 1, ..area });
+        self.scene.row(&picked, area.x, y, out);
     }
 
     /// The scene as last drawn, for tests and tools.

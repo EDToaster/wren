@@ -72,3 +72,7 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 debug = 2
+
+# A layer change repaints most of the screen while someone watches it.
+[profile.release.package.wren-ui]
+opt-level = 3

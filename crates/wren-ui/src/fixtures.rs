@@ -1,7 +1,16 @@
 //! Sample keyboards and gestures, used to test every screen in every state
 //! and by the simulator. A new screen gets all of these for free.
 
-use crate::{Color, HEIGHT, Half, Host, HostLink, Model, Mods, Rect, Ui, WIDTH};
+use core::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+use crate::{
+    Color, HEIGHT, Half, Host, HostLink, Model, Mods, Rect, Ui, WIDTH,
+    panel::{STRIP_PIXELS, paint},
+};
 
 /// A [`Ui`] with a clock and a picture of what the panel shows.
 pub struct Rig {
@@ -38,11 +47,26 @@ impl Rig {
     /// Draws and paints whatever is due.
     pub fn settle(&mut self) -> Option<u64> {
         let wake = self.ui.refresh(self.now);
-        while let Some(area) = self.ui.next_area(WIDTH as usize * 12) {
-            for y in area.y..area.bottom() {
+        while let Some(area) = self.ui.next_area(STRIP_PIXELS) {
+            let mut wire = [0; STRIP_PIXELS * 2];
+            let len = {
+                let job = pin!(paint(&self.ui, area, &mut wire, async || {}));
+                let Poll::Ready(len) = job.poll(&mut Context::from_waker(Waker::noop())) else {
+                    unreachable!("only the caller's yields wait")
+                };
+                len
+            };
+            let w = area.w as usize;
+            let mut plain = [Color(0); WIDTH as usize];
+            for (y, bytes) in (area.y..).zip(wire[..len].chunks_exact(w * 2)) {
                 let at = y as usize * WIDTH as usize + area.x as usize;
-                self.ui
-                    .paint_row(area, y, &mut self.panel[at..at + area.w as usize]);
+                let row = &mut self.panel[at..at + w];
+                for (px, b) in row.iter_mut().zip(bytes.as_chunks().0) {
+                    *px = Color(u16::from_be_bytes(*b));
+                }
+                // Repeated rows are copied. That must never show.
+                self.ui.paint_row(area, y, &mut plain[..w]);
+                assert_eq!(*row, plain[..w], "row {y} of {area:?}");
             }
             self.painted += area.w as usize * area.h as usize;
         }

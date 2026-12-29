@@ -32,10 +32,6 @@ static ASLEEP: Signal<ThreadModeRawMutex, bool> = Signal::new();
 static WAKE: Signal<ThreadModeRawMutex, ()> = Signal::new();
 static REPORTS: Queue<(Contact, u64), 8> = Queue::new();
 
-fn input_ready() -> bool {
-    STOP.signaled() || MODEL.signaled() || LOOK.signaled() || !REPORTS.is_empty()
-}
-
 #[embassy_executor::task]
 pub(crate) async fn run(mut panel: Panel, mut touch: Touch) -> ! {
     // SAFETY: only the unique SPI3 owner can spawn this boot-long task.
