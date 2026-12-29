@@ -183,9 +183,42 @@ pub fn bond_verdict(stored: Option<bool>, held: bool, open: bool, proven: bool) 
     }
 }
 
+/// [`bond_verdict`] for a slot whose peer has not shown yet that it saved
+/// the bond too. The link may have dropped before it did, so the slot takes
+/// that peer back but also stores a new bond, as an empty one would.
+///
+/// `same`: the bond the stack holds for the peer is the stored one.
+pub fn unconfirmed_verdict(same: bool, held: bool, proven: bool) -> BondVerdict {
+    match (same, held) {
+        (true, true) if proven => BondVerdict::Trusted,
+        (false, true) => BondVerdict::Adopt,
+        (false, false) => BondVerdict::Pending,
+        _ => BondVerdict::Failed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_half_whose_central_never_saved_the_pairing_can_pair_again() {
+        // Its central did save it: the same keys work.
+        assert_eq!(unconfirmed_verdict(true, true, true), BondVerdict::Trusted);
+        // Its central did not, and has just paired afresh.
+        assert_eq!(unconfirmed_verdict(false, true, false), BondVerdict::Adopt);
+        assert_eq!(
+            unconfirmed_verdict(false, false, false),
+            BondVerdict::Pending
+        );
+        // Someone using the central's address without its keys.
+        assert_eq!(unconfirmed_verdict(true, true, false), BondVerdict::Failed);
+        // Once confirmed, a new bond is refused again.
+        assert_eq!(
+            bond_verdict(Some(false), true, false, false),
+            BondVerdict::Failed
+        );
+    }
 
     #[test]
     fn a_full_place_turns_away_its_computer_only_while_pairing() {
