@@ -58,6 +58,7 @@ pub mod power;
 pub mod profile;
 pub mod reconnect;
 pub mod rpc_handler;
+pub mod satellite;
 pub mod split_link;
 
 /// Re-export of the wire protocol crate the engine is built on.
@@ -80,4 +81,7 @@ pub use profile::ProfileChoice;
 pub use rpc_handler::{
     RpcRuntimeState, RpcSideEffect, encode_response_or_error, handle_rpc_payload,
     handle_rpc_request,
+};
+pub use satellite::{
+    MAX_SUBRATE_SPAN, SPLIT_LATENCY, SatellitePower, Search, SplitPace, pace_granted,
 };

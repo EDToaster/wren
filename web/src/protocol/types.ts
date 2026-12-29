@@ -81,12 +81,15 @@ export interface ComboDef {
   action: Action;
 }
 
-export interface PowerPolicy {
+export interface DonglePower {
   short_idle_ms: number;
   deep_idle_ms: number;
   sleep_timeout_ms: number;
   short_idle_subrate: number;
   deep_idle_subrate: number;
+}
+
+export interface PowerPolicy extends DonglePower {
   split_tx_power_dbm: number;
   host_tx_power_dbm: number;
   battery_report_interval_s: number;
@@ -277,7 +280,9 @@ export type RpcRequest =
   | { kind: "GetStatusWithBattery" }
   | { kind: "GetComponents" }
   | { kind: "GetDisplay" }
-  | { kind: "SetDisplay"; settings: DisplaySettings };
+  | { kind: "SetDisplay"; settings: DisplaySettings }
+  | { kind: "GetDonglePower" }
+  | { kind: "SetDonglePower"; policy: DonglePower };
 
 export type RpcRequestKind = RpcRequest["kind"];
 
@@ -303,6 +308,8 @@ export const RPC_REQUEST_VARIANTS = [
   "GetComponents",
   "GetDisplay",
   "SetDisplay",
+  "GetDonglePower",
+  "SetDonglePower",
 ] as const satisfies readonly RpcRequestKind[];
 
 export const RPC_ERRORS = [
@@ -332,7 +339,8 @@ export type RpcResponse =
   | { kind: "ReconnectDiagnostics"; reconnect: ReconnectDiagnostics }
   | { kind: "StatusWithBattery"; status: LiveStatus & BatteryVoltages }
   | { kind: "Components"; components: Components }
-  | { kind: "Display"; screens: number; settings: DisplaySettings };
+  | { kind: "Display"; screens: number; settings: DisplaySettings }
+  | { kind: "DonglePower"; policy: DonglePower };
 
 export type RpcResponseKind = RpcResponse["kind"];
 
@@ -351,6 +359,7 @@ export const RPC_RESPONSE_VARIANTS = [
   "StatusWithBattery",
   "Components",
   "Display",
+  "DonglePower",
 ] as const satisfies readonly RpcResponseKind[];
 
 // ---- Split link PDUs -------------------------------------------------------

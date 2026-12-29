@@ -1,5 +1,5 @@
-//! Persistent storage: dynamic config, display settings, BLE bonds and split
-//! peer addresses.
+//! Persistent storage: dynamic config, display and dongle power settings, BLE
+//! bonds and split peer addresses.
 //!
 //! Everything lives in one `sequential-storage` map inside the dedicated
 //! 32 KB partition `_storage_start.._storage_end` (`0x000EC000..0x000F4000`,
@@ -19,6 +19,7 @@
 //! | `0x40 + slot` | HOGP CCCD subscription mask (`u8`) of host slot `0..=3` |
 //! | `0x48 + slot` | Host slot `0..=3`'s last trusted link came from a private address (`bool`) |
 //! | `0x50` | `wren_protocol::DisplaySettings`, saved along with the config |
+//! | `0x51` | `wren_protocol::DonglePower`, saved along with the config |
 //!
 //! Bond slots `0..=3` belong to the BLE host profiles and slots `4..=5` to the
 //! split links (`4 + split slot`).
@@ -46,7 +47,7 @@ use sequential_storage::{
 use serde::{Serialize, de::DeserializeOwned};
 use trouble_host::{Address, BondInformation};
 use wren_core::DynamicConfig;
-use wren_protocol::DisplaySettings;
+use wren_protocol::{DisplaySettings, DonglePower};
 
 /// The store shared between the tasks that persist config and bonds.
 pub type SharedStore = Mutex<ThreadModeRawMutex, Store>;
@@ -76,10 +77,10 @@ const CONFIG_FRAGMENTS: usize = DynamicConfig::MAX_ENCODED_LEN.div_ceil(CONFIG_F
 /// Largest serialized key + value, rounded up to the 4-byte flash word, with
 /// one spare word. Bonds, peers and the manifest are far smaller.
 const DATA_BUFFER_LEN: usize = (1 + CONFIG_FRAGMENT_LEN).next_multiple_of(4) + 4;
-/// Keys the cache tracks: manifest, both banks of fragments, display
-/// settings, bonds, peers, and two per host slot.
+/// Keys the cache tracks: manifest, both banks of fragments, display and
+/// dongle power settings, bonds, peers, and two per host slot.
 const CACHED_KEYS: usize =
-    2 + 2 * CONFIG_FRAGMENTS + BOND_SLOTS as usize + PEER_SLOTS as usize + 2 * HOST_SLOTS as usize;
+    3 + 2 * CONFIG_FRAGMENTS + BOND_SLOTS as usize + PEER_SLOTS as usize + 2 * HOST_SLOTS as usize;
 
 const _: () = {
     // Small items are encoded into `Store::value`.
@@ -135,6 +136,9 @@ impl StorageKey {
 
     /// The display settings.
     pub const DISPLAY: Self = Self(0x50);
+
+    /// The dongle's own power settings.
+    pub const DONGLE_POWER: Self = Self(0x51);
 }
 
 impl Key for StorageKey {
@@ -247,20 +251,16 @@ impl Store {
 
     // ----- Dynamic config -------------------------------------------------
 
-    /// The saved config, or the factory default if none is stored or the
-    /// stored one is unreadable or from another schema version.
-    pub async fn load_config(&mut self) -> DynamicConfig {
-        self.stored_config().await.unwrap_or_default()
-    }
-
-    /// [`Store::load_config`] into `cfg`, which keeps the factory default
-    /// when nothing valid is stored. Leaves the config where the caller
-    /// keeps it rather than returning it through the caller's stack.
+    /// Loads the saved config into `cfg`, which keeps the factory default when
+    /// none is stored or the stored one is unreadable or from another schema
+    /// version. Leaves the config where the caller keeps it rather than
+    /// returning it through the caller's stack.
     pub async fn load_config_into(&mut self, cfg: &mut DynamicConfig) {
-        if let Some(stored) = self.stored_config().await {
-            *cfg = stored;
+        if let Some(blob) = self.stored_blob().await {
+            let _ = cfg.decode_from(blob);
         }
         cfg.display = self.stored_display().await.unwrap_or_default();
+        cfg.dongle_power = self.stored_dongle_power().await.unwrap_or_default();
     }
 
     /// The saved display settings, if valid ones are stored.
@@ -295,8 +295,27 @@ impl Store {
         self.put(StorageKey::DISPLAY, display).await.is_ok()
     }
 
-    /// The saved config, if a valid one is stored.
-    pub async fn stored_config(&mut self) -> Option<DynamicConfig> {
+    /// The saved dongle power settings, if valid ones are stored.
+    async fn stored_dongle_power(&mut self) -> Option<DonglePower> {
+        let stored: DonglePower = self.get(StorageKey::DONGLE_POWER).await.ok()??;
+        wren_core::config::validate_dongle_power(&stored)
+            .is_ok()
+            .then_some(stored)
+    }
+
+    /// An unchanged value is not rewritten, nor are the defaults written
+    /// where nothing is stored.
+    async fn save_dongle_power(&mut self, power: &DonglePower) -> bool {
+        match self.get::<DonglePower>(StorageKey::DONGLE_POWER).await {
+            Ok(Some(stored)) if stored == *power => return true,
+            Ok(None) if *power == DonglePower::DEFAULT => return true,
+            _ => {}
+        }
+        self.put(StorageKey::DONGLE_POWER, power).await.is_ok()
+    }
+
+    /// The saved config as encoded, if a whole one is stored.
+    async fn stored_blob(&mut self) -> Option<&[u8]> {
         let manifest = self.manifest().await.ok()??;
         let len = manifest.len as usize;
         if len > self.blob.len() {
@@ -319,14 +338,16 @@ impl Store {
         if crc32(blob) != manifest.crc {
             return None;
         }
-        DynamicConfig::decode(blob).ok()
+        Some(blob)
     }
 
-    /// Persists `cfg` atomically, then its display settings. Returns `false`
-    /// on failure, in which case at least the display settings are as they
-    /// were.
+    /// Persists `cfg` atomically, then its display and dongle power settings,
+    /// each on its own. Returns `false` if any of them was not saved; those
+    /// from there on are as they were.
     pub async fn save_config(&mut self, cfg: &DynamicConfig) -> bool {
-        self.try_save_config(cfg).await.is_ok() && self.save_display(&cfg.display).await
+        self.try_save_config(cfg).await.is_ok()
+            && self.save_display(&cfg.display).await
+            && self.save_dongle_power(&cfg.dongle_power).await
     }
 
     /// [`Store::save_config`] with the failure reason.

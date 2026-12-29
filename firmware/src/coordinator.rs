@@ -12,7 +12,7 @@ use heapless::Vec;
 use wren_core::{
     ActiveTransport, CorneMatrixMap as Map, DynamicConfig, EngineOutputs, HidReport, KeyTarget,
     KeymapEngine, PowerCommand, PowerCommands, PowerManager, PowerResidency, ProfileChoice,
-    RpcRuntimeState, RpcSideEffect, ScanMode, SplitHalf, SystemEvent,
+    RpcRuntimeState, RpcSideEffect, SatellitePower, Search, SplitHalf, SplitPace, SystemEvent,
 };
 use wren_protocol::{
     Component, Components, MAX_BT_PROFILES, PowerPolicy, PowerState, RpcRequest, RpcResponse,
@@ -139,7 +139,9 @@ fn send_host_cmd(cmd: HostCmd) {
     }
 }
 fn sync_peer(slot: usize, policy: &PowerPolicy) {
-    // Replace stale policy hints atomically; this is the only sender.
+    // Replace stale policy hints atomically. A sleep command lost here is
+    // sent again by `SatellitePower::tick`, or not waited for by a central
+    // that turns off.
     SPLIT_CMD[slot].clear();
     command(
         slot,
@@ -159,25 +161,25 @@ fn timing(p: &PowerPolicy) {
         .sender()
         .send((p.debounce_press_ms, p.debounce_release_ms));
 }
+fn sleep_halves(links: [bool; 2]) {
+    for (slot, up) in links.into_iter().enumerate() {
+        if up {
+            command(slot, Command::EnterSleep)
+        }
+    }
+}
 fn apply(commands: PowerCommands, links: [bool; 2]) -> bool {
     for cmd in commands {
         match cmd {
-            PowerCommand::SetSplitSubrate(n) => SUBRATE.sender().send(n),
+            // A dongle sets both of these once a turn, in `Central::radio`.
+            PowerCommand::SetSplitSubrate(_) | PowerCommand::SetScanDuty(_)
+                if cfg!(feature = "dongle") => {}
+            PowerCommand::SetSplitSubrate(n) => PACE.sender().send(SplitPace::shared(n)),
             PowerCommand::SetSplitTxPower(dbm) => SPLIT_TX.sender().send(dbm),
             PowerCommand::SetHostTxPower(dbm) => HOST_TX.sender().send(dbm),
-            PowerCommand::SetScanDuty(mode) => {
-                if !cfg!(feature = "dongle") {
-                    SCAN.sender().send(mode)
-                }
-            }
+            PowerCommand::SetScanDuty(mode) => SCAN.sender().send(Search::both(mode)),
             PowerCommand::SetAdvDuty(mode) => ADV.sender().send(mode),
-            PowerCommand::SendSplitSleep => {
-                for (slot, up) in links.iter().enumerate() {
-                    if *up {
-                        command(slot, Command::EnterSleep)
-                    }
-                }
-            }
+            PowerCommand::SendSplitSleep => sleep_halves(links),
             PowerCommand::SampleBattery => SAMPLE.signal(()),
             PowerCommand::EnterSystemOff => return true,
         }
@@ -206,6 +208,8 @@ struct Central<'a> {
     // for subrating/sleep. A second manager tracks whether ALL are found so
     // scanning for the other half still backs off independently.
     discovery: PowerManager,
+    /// On a dongle, the tiers of its halves: `power` is only the dongle.
+    halves: SatellitePower,
     #[cfg(feature = "screen")]
     screen: Screen,
 }
@@ -246,6 +250,55 @@ async fn screen_input() -> ScreenInput {
     core::future::pending().await
 }
 impl Central<'_> {
+    /// What this board's own power follows. `config.power_policy` is for the
+    /// halves of a dongle.
+    fn policy(&self) -> PowerPolicy {
+        let policy = &self.config.power_policy;
+        if cfg!(feature = "dongle") {
+            self.config.dongle_power.over(policy)
+        } else {
+            *policy
+        }
+    }
+    fn linked(&self) -> bool {
+        self.links.contains(&true)
+    }
+    /// The tier to report: that of the halves, which is what drains
+    /// batteries and tells whether someone is typing.
+    fn state(&self) -> PowerState {
+        if cfg!(feature = "dongle") && !self.power.is_sleeping() {
+            self.halves.state()
+        } else {
+            self.power.state()
+        }
+    }
+    /// Runs the idle timers. Returns `true` to turn off.
+    fn tick(&mut self, t: u64) -> bool {
+        if cfg!(feature = "dongle")
+            && self
+                .halves
+                .tick(t, &self.config.power_policy, self.linked())
+        {
+            sleep_halves(self.links);
+        }
+        apply(self.power.tick(t, &self.policy()), self.links)
+    }
+    /// Sets how a dongle uses its radio towards the halves.
+    fn radio(&mut self, t: u64) {
+        let own = self.policy();
+        // This manager only times the search. Keep its other deadlines
+        // current; USB presence suppresses unrelated system-off.
+        let _ = self.discovery.on_host_connected(true, true, t, &own);
+        let state = self.power.state();
+        let search = Search::dongle(state, self.discovery.scan_mode());
+        if SCAN.try_get() != Some(search) {
+            SCAN.sender().send(search);
+        }
+        let pace = self.halves.pace(state, &own, &self.config.power_policy);
+        if PACE.try_get() != Some(pace) {
+            PACE.sender().send(pace);
+        }
+    }
     /// Sends the keys to the computer now chosen. This is the only place
     /// that lets go of held keys for a change of computer.
     fn sync_route(&mut self) {
@@ -296,10 +349,10 @@ impl Central<'_> {
         self.manual_disconnect[usize::from(slot)] = false;
         // Selecting a profile asks for its host now: burst, as after a wake.
         if !self.profile.select(slot) {
-            let policy = &self.config.power_policy;
+            let policy = &self.policy();
             return apply(self.power.burst_advertising(t, policy), self.links);
         }
-        let policy = &self.config.power_policy;
+        let policy = &self.policy();
         self.rpc.status.active_bt_profile = slot;
         BLE_HID.clear();
         PROFILE.sender().send(self.profile);
@@ -341,12 +394,9 @@ impl Central<'_> {
         if !up {
             BLE_HID.clear();
         }
-        let cmds = self.power.on_host_connected(
-            self.power.usb_connected(),
-            up,
-            t,
-            &self.config.power_policy,
-        );
+        let cmds = self
+            .power
+            .on_host_connected(self.power.usb_connected(), up, t, &self.policy());
         self.sync_route();
         if apply(cmds, self.links) {
             return true;
@@ -355,8 +405,7 @@ impl Central<'_> {
         // only after recording the link as up, so we don't start advertising.
         up && self.power.adv_suppressed()
             && apply(
-                self.power
-                    .set_adv_suppressed(false, t, &self.config.power_policy),
+                self.power.set_adv_suppressed(false, t, &self.policy()),
                 self.links,
             )
     }
@@ -388,7 +437,7 @@ impl Central<'_> {
                         let cmds = self.power.set_adv_suppressed(
                             self.manual_disconnect[i],
                             t,
-                            &self.config.power_policy,
+                            &self.policy(),
                         );
                         if apply(cmds, self.links) {
                             return true;
@@ -400,10 +449,7 @@ impl Central<'_> {
                     self.manual_disconnect[usize::from(slot)] = false;
                     BLE_HID.clear();
                     send_host_cmd(HostCmd::Clear(slot));
-                    if apply(
-                        self.power.rearm_advertising(t, &self.config.power_policy),
-                        self.links,
-                    ) {
+                    if apply(self.power.rearm_advertising(t, &self.policy()), self.links) {
                         return true;
                     }
                 }
@@ -425,6 +471,15 @@ impl Central<'_> {
                 SystemEvent::Bootloader(target) => {
                     reboot_to_bootloader(target.unwrap_or(LOCAL), self.links);
                 }
+                // Only the halves of a dongle that stays on. Like its idle
+                // timer, the key leaves one with a USB computer on.
+                SystemEvent::SleepNow
+                    if cfg!(feature = "dongle")
+                        && (!self.policy().sleep_enabled() || self.power.usb_connected()) =>
+                {
+                    self.halves.slept(t);
+                    sleep_halves(self.links);
+                }
                 SystemEvent::SleepNow => {
                     if apply(self.power.request_sleep_now(t), self.links) {
                         return true;
@@ -441,9 +496,10 @@ impl Central<'_> {
         if self.power.is_sleeping() {
             return false;
         }
-        let policy = &self.config.power_policy;
+        let policy = &self.policy();
         if cfg!(feature = "dongle") {
             let _ = self.discovery.on_activity(t, policy);
+            self.halves.on_activity(t);
         }
         if apply(self.power.on_activity(t, policy), self.links) {
             return true;
@@ -465,6 +521,7 @@ impl Central<'_> {
         }
         self.ack[i] = false;
         if up {
+            self.halves.on_link(t, &self.config.power_policy);
             sync_peer(i, &self.config.power_policy);
         } else {
             // BLE hosts stop showing a stale level, as with ZMK.
@@ -493,7 +550,7 @@ impl Central<'_> {
                 }
             }
         }
-        let p = &self.config.power_policy;
+        let p = &self.policy();
         if cfg!(feature = "dongle") {
             let _ = self
                 .discovery
@@ -517,6 +574,7 @@ impl Central<'_> {
     }
     async fn handle_rpc(&mut self, call: RpcCall) -> bool {
         self.power.fill_status(&mut self.rpc.status);
+        self.rpc.status.power_state = self.state();
         // A requested subrate can be rejected or fall back to LL interval
         // updates. Report the actual controller-confirmed factor, not target.
         self.rpc.status.split_subrate_factor = self
@@ -565,7 +623,7 @@ impl Central<'_> {
                     sync_peer(i, p);
                 }
             }
-            sleep = apply(self.power.apply_policy(now(), p), self.links);
+            sleep = apply(self.power.apply_policy(now(), &self.policy()), self.links);
         }
         if effect.persists_config() {
             let ok = self.store.lock().await.save_config(self.config).await;
@@ -611,7 +669,11 @@ impl Central<'_> {
         };
         // Someone is at the dongle, so look for absent halves again even if
         // the search gave up: their keys cannot restart it.
-        let _ = self.discovery.rearm_scan(t, &self.config.power_policy);
+        let _ = self.discovery.rearm_scan(t, &self.policy());
+        // The dongle is in use, whether or not the halves are.
+        if apply(self.power.on_activity(t, &self.policy()), self.links) {
+            return true;
+        }
         match cmd {
             Touch::Wake => false,
             Touch::SelectHost(host) => self.select_computer(host, t),
@@ -632,7 +694,7 @@ impl Central<'_> {
                 // Advertise for the new computer even if this place was
                 // disconnected by hand.
                 self.manual_disconnect[usize::from(slot)] = false;
-                let p = &self.config.power_policy;
+                let p = &self.policy();
                 apply(self.power.set_adv_suppressed(false, t, p), self.links)
                     || apply(self.power.rearm_advertising(t, p), self.links)
             }
@@ -788,6 +850,7 @@ pub async fn central(
         power: PowerManager::central(t),
         tier: Tier::new(t),
         discovery: PowerManager::central(t),
+        halves: SatellitePower::new(t),
         engine: KeymapEngine::new(),
         config,
         rpc: RpcRuntimeState::new(0, 1, 0, cfg!(feature = "rc-clock")),
@@ -817,39 +880,33 @@ pub async fn central(
     // A key woke the keyboard from System OFF: someone is waiting, and the
     // host it was last used with is likely awake and looking for it.
     let boot = if crate::panic::woke_from_off() {
-        c.power.burst_advertising(t, &c.config.power_policy)
+        c.power.burst_advertising(t, &c.policy())
     } else {
-        c.power.start(t, &c.config.power_policy)
+        c.power.start(t, &c.policy())
     };
     apply(boot, c.links);
     #[cfg(feature = "screen")]
     c.publish();
     loop {
         let t = now();
-        if EVENTS.is_empty() && apply(c.power.tick(t, &c.config.power_policy), c.links) {
+        if EVENTS.is_empty() && c.tick(t) {
             break;
         }
-        c.tier.observe(c.power.state(), t);
+        c.tier.observe(c.state(), t);
         if cfg!(feature = "dongle") {
-            // This manager only drives scanner duty. Keep its non-discovery
-            // deadlines current; USB presence suppresses unrelated system-off.
-            let _ = c
-                .discovery
-                .on_host_connected(true, true, t, &c.config.power_policy);
-            let m = if c.power.is_sleeping() {
-                ScanMode::Stopped
-            } else {
-                c.discovery.scan_mode()
-            };
-            if SCAN.try_get() != Some(m) {
-                SCAN.sender().send(m);
-            }
+            c.radio(t);
         }
         let due = [
             c.engine.next_deadline_ms(),
-            c.power.next_deadline_ms(&c.config.power_policy),
+            c.power.next_deadline_ms(&c.policy()),
             if cfg!(feature = "dongle") {
-                c.discovery.next_deadline_ms(&c.config.power_policy)
+                c.discovery.next_deadline_ms(&c.policy())
+            } else {
+                None
+            },
+            if cfg!(feature = "dongle") {
+                c.halves
+                    .next_deadline_ms(&c.config.power_policy, c.linked())
             } else {
                 None
             },
@@ -894,14 +951,11 @@ pub async fn central(
                 if cfg!(feature = "dongle") && usb != c.power.usb_connected() {
                     // A dongle has no matrix of its own to restart a stopped
                     // search when both satellites have been powered off.
-                    let _ = c.discovery.on_activity(t, &c.config.power_policy);
+                    let _ = c.discovery.on_activity(t, &c.policy());
                 }
-                let cmds = c.power.on_host_connected(
-                    usb,
-                    c.power.ble_connected(),
-                    t,
-                    &c.config.power_policy,
-                );
+                let cmds = c
+                    .power
+                    .on_host_connected(usb, c.power.ble_connected(), t, &c.policy());
                 c.sync_route();
                 apply(cmds, c.links)
             }
@@ -962,7 +1016,7 @@ pub async fn central(
                 _ => false,
             },
         };
-        c.tier.observe(c.power.state(), now());
+        c.tier.observe(c.state(), now());
         if sleep {
             break;
         }
@@ -978,6 +1032,16 @@ pub enum PeripheralExit {
     Sleep,
     Bootloader,
 }
+
+/// How long [`Map::recovery_chord`] must be held. A satellite has no
+/// USB and no keymap, so without a central this is its only way into the
+/// bootloader when the reset button cannot be reached.
+const RECOVERY_HOLD_MS: u64 = 5_000;
+const RECOVERY_CHORD: u32 = Map::recovery_chord(if cfg!(feature = "left-satellite") {
+    SplitHalf::Left
+} else {
+    SplitHalf::Right
+});
 
 pub async fn peripheral() -> PeripheralExit {
     let mut p = PowerManager::peripheral(now());
@@ -995,6 +1059,7 @@ pub async fn peripheral() -> PeripheralExit {
     let mut burst_presses = 0u8;
     let mut overflowed = false;
     let mut confirm_at: Option<u64> = None;
+    let mut recover_at: Option<u64> = None;
     // A key woke this half: the central is on its slow scan if it has been
     // up a while, and a short burst lands in its scan window sooner.
     if crate::panic::woke_from_off() {
@@ -1005,13 +1070,20 @@ pub async fn peripheral() -> PeripheralExit {
             break;
         }
         tier.observe(p.state(), now());
+        recover_at = (!p.split_connected() && held_mask(&held) == RECOVERY_CHORD)
+            .then(|| recover_at.unwrap_or(now() + RECOVERY_HOLD_MS));
         let e = if let Some(e) = deferred.take() {
             e
         } else {
-            let due = [p.next_deadline_ms(&policy), ack_timeout, confirm_at]
-                .into_iter()
-                .flatten()
-                .min();
+            let due = [
+                p.next_deadline_ms(&policy),
+                ack_timeout,
+                confirm_at,
+                recover_at,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let flush = async {
                 if dirty_keys == 0 {
                     core::future::pending::<()>().await;
@@ -1022,6 +1094,9 @@ pub async fn peripheral() -> PeripheralExit {
                 Either3::First(()) => {
                     if ack_timeout.is_some_and(|t| t <= now()) {
                         break;
+                    }
+                    if recover_at.is_some_and(|t| t <= now()) {
+                        return PeripheralExit::Bootloader;
                     }
                     if confirm_at.is_some_and(|t| t <= now()) {
                         confirm_at = None;

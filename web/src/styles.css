@@ -1792,12 +1792,11 @@ input[type="range"] {
 }
 
 .timeline {
-  position: relative;
-  padding-bottom: 20px;
+  margin-bottom: 14px;
 }
 
 .timeline-bar {
-  position: relative;
+  display: flex;
   height: 48px;
   border-radius: var(--radius);
   background: #fffbf3;
@@ -1806,9 +1805,8 @@ input[type="range"] {
 }
 
 .timeline-seg {
-  position: absolute;
-  top: 0;
-  bottom: 0;
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -1816,7 +1814,7 @@ input[type="range"] {
   border-right: 1.5px solid #fffbf3;
   overflow: hidden;
   white-space: nowrap;
-  transition: left 0.2s, right 0.2s;
+
 }
 
 .timeline-name {
@@ -1854,21 +1852,16 @@ input[type="range"] {
   color: var(--text-2);
 }
 
-.timeline-ticks {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 16px;
-  font-size: 11px;
-  color: var(--text-3);
-  font-family: var(--mono);
-}
+@media (max-width: 520px) {
+  .timeline-seg {
+    padding: 0 2px;
+    text-align: center;
+  }
 
-.timeline-ticks span {
-  position: absolute;
-  transform: translateX(-50%);
-  white-space: nowrap;
+  .timeline-name,
+  .timeline-sub {
+    font-size: 10px;
+  }
 }
 
 .state-dot {
@@ -2036,6 +2029,16 @@ input[type="range"] {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 18px;
+}
+
+@media (min-width: 1101px) {
+  .basis-halves {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.estimate-result.each-half {
+  grid-template-columns: 1fr;
 }
 
 .basis {

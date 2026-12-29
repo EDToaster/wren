@@ -77,6 +77,8 @@ It requires Settings → Pages → Source set to GitHub Actions, and a public re
 
 ## Power estimate and diagnostics
 
+- Each idle tier and sleep can be switched off independently. On a dongle, the Power tab has separate settings for the halves and the USB dongle. Apply each card live, then Save to Flash. Older firmware without `GetDonglePower` (request 21) omits the dongle card.
+- By default the dongle listens continuously. The halves can skip check-ins even at link factor ×1. Estimates assume this default and show battery use per half, excluding the dongle. The demo uses a dongle; open the configurator with `?mock=left` before connecting the demo to simulate a keyboard without one.
 - The estimate uses Nordic's nRF52840 radio currents at 3 V with DC/DC (TX 0 dBm 4.8 mA, TX -4 dBm 3.1 mA, RX 1M 4.6 mA, RX 2M 5.2 mA) and per-event overhead calibrated against ZMK's nice!nano power profiler. It shows the SoC alone and the whole board (SoC plus about 18 µA of nice!nano v2 regulator draw).
 - Every current is a projection: the firmware cannot measure current. Link parameters and power-tier residency come from the keyboard when a diagnostics snapshot is available and are labelled Negotiated or Measured; anything assumed is labelled Modeled.
 - Diagnostics are read once when the Power tab opens and on Capture snapshot. The optional 3 s auto-refresh runs only while the Power tab is open, so reading diagnostics does not disturb an idle-current measurement.

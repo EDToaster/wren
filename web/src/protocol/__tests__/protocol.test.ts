@@ -8,6 +8,11 @@ import {
   BLE_SPLIT_SERVICE_UUID,
   CORNE_KEY_COUNT,
   DEFAULT_POWER_POLICY,
+  DEFAULT_DONGLE_POWER,
+  validatePowerPolicy,
+  validateDonglePower,
+  encodeDonglePower,
+  decodeDonglePower,
   FrameReassembler,
   FramingError,
   HID_FRAME_OPTIONS,
@@ -181,8 +186,8 @@ describe("postcard primitives", () => {
     expect(() => new PostcardReader(fromHex("80")).u16()).toThrow(/unexpected end/);
     expect(() => w().u16(70_000)).toThrow(PostcardError);
     expect(() => w().i8(200)).toThrow(PostcardError);
-    expect(() => decodeRpcRequest(fromHex("15"))).toThrow(/discriminant/);
-    expect(() => decodeRpcResponse(fromHex("0e"))).toThrow(/discriminant/);
+    expect(() => decodeRpcRequest(fromHex("17"))).toThrow(/discriminant/);
+    expect(() => decodeRpcResponse(fromHex("0f"))).toThrow(/discriminant/);
     expect(() => decodeRpcRequest(fromHex("02 00"))).toThrow(/trailing/);
     expect(() => decodeComboDef(fromHex("00 01 ff 32 05 01 02 03 04 05 00"))).toThrow(/capacity/);
   });
@@ -200,6 +205,22 @@ describe("schema golden vectors", () => {
     expect(decodeHoldTapProfile(fromHex(HML_HEX))).toEqual(HML_PROFILE);
     const tp: HoldTapProfile = { ...HML_PROFILE, id: 7, flavor: "TapPreferred", hold_trigger_on_release: false, hold_trigger_mask: 0n };
     expect(hex(encodeHoldTapProfile(tp))).toBe("07 02 98 02 af 01 96 01 00 00");
+  });
+
+  it("encodes disabled tiers and checks ordering across skipped tiers", () => {
+    expect(hex(encodeDonglePower(DEFAULT_DONGLE_POWER))).toBe("00 00 00 04 10");
+    expect(decodeDonglePower(fromHex("00 00 00 04 10"))).toEqual(DEFAULT_DONGLE_POWER);
+    for (const validate of [validatePowerPolicy, validateDonglePower]) {
+      const off = { ...DEFAULT_POWER_POLICY, ...DEFAULT_DONGLE_POWER };
+      expect(validate(off)).toEqual([]);
+      expect(validate({ ...off, short_idle_ms: 99 })).not.toEqual([]);
+      expect(validate({ ...off, short_idle_ms: 100, sleep_timeout_ms: 100 })).not.toEqual([]);
+      expect(validate({ ...off, short_idle_ms: 100, sleep_timeout_ms: 101 })).toEqual([]);
+      expect(validate({ ...off, deep_idle_ms: 200, sleep_timeout_ms: 199 })).not.toEqual([]);
+      expect(validate({ ...off, short_idle_subrate: 500, deep_idle_subrate: 1 })).toEqual([]);
+      expect(validate({ ...off, short_idle_subrate: 0 })).not.toEqual([]);
+      expect(validate({ ...off, deep_idle_subrate: 501 })).not.toEqual([]);
+    }
   });
 
   it("PowerPolicy defaults", () => {
@@ -581,9 +602,53 @@ describe("MockWrenTransport end-to-end", () => {
     expect((await c.layer(1))[0]).toEqual(defaultCorneLayers()[1]![0]);
   });
 
-  it("simulates the tiered power state machine from PowerPolicy", async () => {
+  it("keeps dongle policy separate through live apply, save, reboot and reset", async () => {
     let now = 0;
     const t = new MockWrenTransport({ now: () => now });
+    await t.connect();
+    const c = new WrenClient(t);
+    expect(await c.donglePower()).toEqual(DEFAULT_DONGLE_POWER);
+    const policy = { ...DEFAULT_DONGLE_POWER, deep_idle_ms: 500, sleep_timeout_ms: 1_000, deep_idle_subrate: 256 };
+    await expect(c.setDonglePower({ ...policy, sleep_timeout_ms: 500 })).rejects.toMatchObject({ error: "InvalidParameter" });
+    await c.setDonglePower(policy);
+    now = 1_500;
+    expect(await c.status()).toMatchObject({ power_state: "Active", split_subrate_factor: 256, config_dirty: true });
+    expect(await c.powerPolicy()).toEqual(DEFAULT_POWER_POLICY);
+    await c.saveConfig();
+    await c.setDonglePower(DEFAULT_DONGLE_POWER);
+    t.firmware.reboot();
+    expect(await c.donglePower()).toEqual(policy);
+    expect((await c.status()).config_dirty).toBe(false);
+    await c.resetDefaults();
+    expect(await c.donglePower()).toEqual(DEFAULT_DONGLE_POWER);
+  });
+
+  it.each(["Unsupported", "CodecError"])("returns %s on boards without dongle power support", async (error) => {
+    const t = new MockWrenTransport({ dongle: error !== "Unsupported", legacyDonglePower: error === "CodecError" });
+    await t.connect();
+    const c = new WrenClient(t);
+    await expect(c.donglePower()).rejects.toMatchObject({ error });
+    await expect(c.setDonglePower(DEFAULT_DONGLE_POWER)).rejects.toMatchObject({ error });
+    expect(await c.powerPolicy()).toEqual(DEFAULT_POWER_POLICY);
+  });
+
+  it("charges no residency to disabled tiers", async () => {
+    let now = 0;
+    const t = new MockWrenTransport({ now: () => now });
+    await t.connect();
+    const c = new WrenClient(t);
+    await c.setPowerPolicy({ ...DEFAULT_POWER_POLICY, short_idle_ms: 0, deep_idle_ms: 0 });
+    const before = (await c.getDiagnostics())!;
+    now = 30_000;
+    expect((await c.status()).power_state).toBe("Active");
+    expect(await c.getDiagnostics()).toMatchObject({
+      active_ms: before.active_ms + now, short_idle_ms: before.short_idle_ms, deep_idle_ms: before.deep_idle_ms,
+    });
+  });
+
+  it("simulates the tiered power state machine without a dongle", async () => {
+    let now = 0;
+    const t = new MockWrenTransport({ now: () => now, dongle: false });
     await t.connect();
     const c = new WrenClient(t);
     expect((await c.status()).split_subrate_factor).toBe(1);
@@ -668,7 +733,8 @@ describe("MockWrenTransport end-to-end", () => {
     expect(later.active_ms - boot.active_ms).toBe(2_000);
     expect(later.short_idle_ms - boot.short_idle_ms).toBe(13_000);
     expect(later.deep_idle_ms - boot.deep_idle_ms).toBe(5_000);
-    expect(later.split).toMatchObject({ subrate_factor: 16, subrate_continuation: 3 });
+    expect(later.split).toMatchObject({ subrate_factor: 1, subrate_continuation: 0, peripheral_latency: 79 });
+    expect((await c.status()).split_subrate_factor).toBe(1);
     expect(later.matrix_wakes).toBe(boot.matrix_wakes);
 
     // A config write is key-like activity: it wakes the board and counts one wake.
