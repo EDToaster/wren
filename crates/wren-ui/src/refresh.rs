@@ -48,11 +48,14 @@ impl Repaint {
         let bounds = pieces.clone().reduce(Rect::union).unwrap_or_default();
         // The refresh reaches a piece before it reaches the right edge, so
         // the piece needs as much more room as it starts away from there.
-        let (mut pixels, mut lines) = (0, 0);
-        for (piece, n) in pieces.zip(1..) {
-            pixels += piece.area();
+        // Writing also stops where the refresh has yet to pass a piece.
+        let (mut first, mut spent, mut lines) = (None, 0, 0);
+        for piece in pieces {
+            let passed = i32::from(piece.right() - *first.get_or_insert(piece.right()));
+            // In pixels, to round only once.
+            spent = spent.max(passed * PIXELS) + piece.area() + PIECE * PIXELS;
             let after = i32::from(bounds.right() - piece.x);
-            lines = lines.max(pixels / PIXELS + PIECE * n + after + 1);
+            lines = lines.max(spent / PIXELS + after + 1);
         }
         Self {
             right: i32::from(bounds.right()) + FIRST,
@@ -60,6 +63,11 @@ impl Repaint {
             clear: false,
             seen: None,
         }
+    }
+
+    /// Whether all of it fits between two refreshes, started at `line`.
+    fn fits(&self, line: i32) -> bool {
+        self.lines <= LINES - line + self.right - APART
     }
 
     /// Whether to ask the panel for its line before the next piece.
@@ -87,8 +95,7 @@ impl Repaint {
                     return behind - line;
                 }
                 // The next refresh must not catch up with the end.
-                let room = LINES - line + self.right - APART;
-                if self.lines > room && line > behind + LATE {
+                if !self.fits(line) && line > behind + LATE {
                     return LINES - line + behind;
                 }
             }
@@ -181,27 +188,48 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_a_wide_piece_takes_from_the_room() {
+        // Just too much, because writing stops before the second piece.
+        let pieces = pieces(&[
+            Rect::new(3, 129, 2, 24),
+            Rect::new(8, 68, 99, 47),
+            Rect::new(23, 167, 246, 30),
+            Rect::new(64, 11, 201, 225),
+        ]);
+        let behind = i32::from(pieces[0].right()) + FIRST + APART;
+        assert!(!Repaint::new(pieces.into_iter()).fits(behind + LATE));
+    }
+
+    #[test]
     fn scattered_changes_never_show_in_part() {
         let mut seed = 99u32;
         let mut next = |n: i16| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((seed >> 8) as i16 & i16::MAX) % n
         };
-        for _ in 0..2000 {
-            let areas: Vec<_> = (0..2 + next(4))
+        let mut fitted = 0;
+        for _ in 0..3000 {
+            let areas: Vec<_> = (0..1 + next(12))
                 .map(|_| {
-                    let (w, h) = (1 + next(140), 1 + next(120));
+                    let (w, h) = match next(4) {
+                        0 => (30, 30),
+                        1 => (WIDTH, 60),
+                        _ => (WIDTH, HEIGHT),
+                    };
+                    let (w, h) = (1 + next(w), 1 + next(h));
                     Rect::new(next(WIDTH - w + 1), next(HEIGHT - h + 1), w, h)
                 })
                 .collect();
             let pieces = pieces(&areas);
-            // More than that does not fit between two refreshes.
-            if pieces.iter().map(|p| p.area()).sum::<i32>() <= i32::from(WIDTH) * 200 {
+            let behind = i32::from(pieces[0].right()) + FIRST + APART;
+            if Repaint::new(pieces.iter().copied()).fits(behind + LATE) {
+                fitted += 1;
                 for now in (0..LINES * 2).step_by(3) {
                     check(&pieces, f64::from(now) / 2.0, 1.0);
                 }
             }
         }
+        assert!(fitted > 500, "only {fitted} scenes fit");
     }
 
     #[cfg(feature = "fixtures")]
