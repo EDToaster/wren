@@ -12,7 +12,7 @@ use embassy_nrf::{
     pac,
     peripherals::*,
     pwm::{DutyCycle, SimpleConfig, SimplePwm},
-    spim::{self, Error, Spim},
+    spim::{self, Spim},
 };
 use embassy_time::Timer;
 use wren_ui::{
@@ -30,9 +30,22 @@ fn disable_pwm() {
     pac::PWM1.enable().write(|w| w.set_enable(false));
 }
 
+/// The display bus failed. The caller must not leave the backlight on.
+pub(super) struct Error;
+
+impl From<spim::Error> for Error {
+    fn from(_: spim::Error) -> Self {
+        Self
+    }
+}
+
+fn spi_enabled() -> bool {
+    pac::SPIM3.enable().read().enable() == pac::spim::vals::Enable::Enabled
+}
+
 pub(super) fn stop() {
     let spi = pac::SPIM3;
-    if spi.enable().read().enable() == pac::spim::vals::Enable::Enabled {
+    if spi_enabled() {
         spi.events_stopped().write_value(0);
         spi.tasks_stop().write_value(1);
         if !wait_stopped(|| spi.events_stopped().read() != 0) {
@@ -159,7 +172,28 @@ impl Panel {
 
     async fn write(&mut self, bank: &mut Bank, bytes: &[u8], pixels: usize) -> Result<(), Error> {
         bank.command[..bytes.len()].copy_from_slice(bytes);
-        let cmd = &bank.command[..bytes.len()];
+        // SPIM3 can switch itself off. On an nRF52840 (AAD0), ENABLE read 0
+        // about 0.1 ms after the first Bluetooth scan ended, 50 ms into boot.
+        // A watchpoint over the whole register block saw no CPU write, and no
+        // published anomaly matches. The other registers keep their values.
+        // A disabled SPIM3 still reports END, so the panel stays black with
+        // no error. Check on both sides of each command and send it again.
+        for _ in 0..3 {
+            if !spi_enabled() {
+                pac::SPIM3
+                    .enable()
+                    .write(|w| w.set_enable(pac::spim::vals::Enable::Enabled));
+            }
+            self.transfer(bank, bytes.len(), pixels).await?;
+            if spi_enabled() {
+                return Ok(());
+            }
+        }
+        Err(Error)
+    }
+
+    async fn transfer(&mut self, bank: &Bank, len: usize, pixels: usize) -> Result<(), Error> {
+        let cmd = &bank.command[..len];
         self.dc.set_low();
         self.cs.set_low();
         self.spi.write_from_ram(&cmd[..1]).await?;

@@ -2,7 +2,7 @@
 
 A USB dongle with a small touch screen, modelled on [Prospector](https://github.com/carrefinho/prospector). It is the main keyboard, as in ZMK: it holds the keymap and the computer profiles, and both halves are plain satellites that use the same small amount of battery.
 
-**Status: not tested on hardware.** The firmware builds and its logic and pictures are tested on a computer, but no dongle has been assembled yet.
+**Status: first hardware tests under way.** One dongle has been assembled, and its display and USB connection work. Touch, the halves, Bluetooth typing and sleep are tested only on a computer.
 
 ## Screens
 
