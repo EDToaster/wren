@@ -2,9 +2,12 @@
 //! rebuilt from scratch every time and compared with the previous one, so a
 //! screen never tracks what changed.
 
+use core::ops::Range;
+
 use crate::{
     Color, Command, Font, HEIGHT, Mask, Sprite, WIDTH,
-    art::{Glyph, Palette},
+    art::{Glyph, Palette, tint},
+    color::flat,
 };
 
 /// Most items one scene can hold.
@@ -229,6 +232,32 @@ impl Item {
         matches!(self.kind, Kind::Fill(_))
     }
 
+    /// Whether rows `y - 1` and `y` of this item are certain to look alike.
+    fn repeats(&self, y: i16) -> bool {
+        let on = |y: i16| y >= self.area.y && y < self.area.bottom();
+        if !on(y) || !on(y - 1) {
+            return on(y) == on(y - 1);
+        }
+        let f = self.full;
+        let same_cell = |from: i16, scale: u8| {
+            let s = i16::from(scale);
+            (y - from).rem_euclid(s) != 0
+        };
+        match &self.kind {
+            Kind::Fill(_) => true,
+            Kind::Round(r) => {
+                // Between the corners and the level parts of the outline.
+                let [a, b, c, d] = r.radius;
+                let w = r.line.map_or(0, |l| l.0);
+                let (top, bottom) = (a.max(b).max(w), c.max(d).max(w));
+                !r.dashed && y > f.y + i16::from(top) && y < f.bottom() - i16::from(bottom)
+            }
+            Kind::Sprite { scale, .. } => same_cell(f.y, *scale),
+            Kind::Text { scale, base, .. } => same_cell(*base, *scale),
+            Kind::Mask { .. } => false,
+        }
+    }
+
     /// Lays this item over `out`, the pixels `x0..` of row `y`.
     fn row(&self, y: i16, x0: i16, out: &mut [Color]) {
         let from = self.area.x.max(x0);
@@ -239,15 +268,14 @@ impl Item {
         let out = &mut out[(from - x0) as usize..(to - x0) as usize];
         let f = self.full;
         match &self.kind {
-            Kind::Fill(c) => out.fill(*c),
+            Kind::Fill(c) => flat(out, *c),
             Kind::Round(r) => round_row(f, r, y, from, out),
             Kind::Mask { mask, color, flip } => {
-                let my = (y - f.y) as usize;
-                for (i, px) in out.iter_mut().enumerate() {
-                    let mx = from - f.x + i as i16;
-                    let mx = if *flip { f.w - 1 - mx } else { mx };
-                    *px = px.mix(*color, mask.alpha(mx as usize, my));
-                }
+                let stride = usize::from(mask.w).div_ceil(2);
+                let bits = &mask.bits[(y - f.y) as usize * stride..][..stride];
+                let x = from - f.x;
+                let x = if *flip { f.w - 1 - x } else { x };
+                tint(bits, x as usize, *flip, *color, out);
             }
             Kind::Sprite {
                 sprite,
@@ -257,23 +285,23 @@ impl Item {
             } => {
                 let s = i16::from(*scale);
                 let cells = sprite.rows[((y - f.y) / s) as usize].as_bytes();
-                let mut last = (u8::MAX, None);
-                for (i, px) in out.iter_mut().enumerate() {
-                    let sx = (from - f.x + i as i16) / s;
-                    let sx = if *flip {
-                        cells.len() as i16 - 1 - sx
+                // One art pixel at a time; the first may be cut off.
+                let mut out = out;
+                let mut x = from - f.x;
+                while !out.is_empty() {
+                    let cell = x / s;
+                    let n = (((cell + 1) * s - x) as usize).min(out.len());
+                    let (run, rest) = core::mem::take(&mut out).split_at_mut(n);
+                    let i = if *flip {
+                        cells.len() - 1 - cell as usize
                     } else {
-                        sx
+                        cell as usize
                     };
-                    let Some(&c) = cells.get(sx as usize) else {
-                        continue;
-                    };
-                    if c != last.0 {
-                        last = (c, palette.iter().find(|p| p.0 == c).map(|p| p.1));
+                    if let Some((_, c)) = palette.iter().find(|p| p.0 == cells[i]) {
+                        flat(run, *c);
                     }
-                    if let Some(c) = last.1 {
-                        *px = c;
-                    }
+                    out = rest;
+                    x += n as i16;
                 }
             }
             Kind::Text {
@@ -320,12 +348,31 @@ fn glyph_row(
     let gy = ((y - top) / s) as usize;
     let from = left.max(x0);
     let to = (left + i16::from(g.w) * s).min(x0 + out.len() as i16);
-    for x in from..to {
-        let a = font.alpha(g, ((x - left) / s) as usize, gy);
-        if a != 0 {
-            let px = &mut out[(x - x0) as usize];
-            *px = px.mix(color, a);
+    if from >= to {
+        return;
+    }
+    let out = &mut out[(from - x0) as usize..(to - x0) as usize];
+    let stride = font.stride(g);
+    let bits = &font.bits[g.offset as usize + gy * stride..][..stride];
+    if !font.mono && s == 1 {
+        return tint(bits, (from - left) as usize, false, color, out);
+    }
+    // One font pixel at a time; the first may be cut off.
+    let mut out = out;
+    let mut x = from - left;
+    while !out.is_empty() {
+        let cell = (x / s) as usize;
+        let n = (((cell as i16 + 1) * s - x) as usize).min(out.len());
+        let (run, rest) = core::mem::take(&mut out).split_at_mut(n);
+        if !font.mono {
+            for px in run {
+                tint(bits, cell, false, color, core::slice::from_mut(px));
+            }
+        } else if bits[cell / 8] & (0x80 >> (cell & 7)) != 0 {
+            flat(run, color);
         }
+        out = rest;
+        x += n as i16;
     }
 }
 
@@ -360,32 +407,58 @@ fn cover(x: i32, e: Option<(i32, i32)>) -> u32 {
     })
 }
 
+/// The part of `out`, which starts at pixel `from`, that lies wholly
+/// between two edges. Everything in it has the same coverage.
+fn solid(e: Option<(i32, i32)>, from: i16, len: usize) -> Range<usize> {
+    let Some((l, r)) = e else { return 0..0 };
+    let at = |x: i32| (x - i32::from(from)).clamp(0, len as i32) as usize;
+    let (a, b) = (at((l + 15) >> 4), at(r >> 4));
+    a..b.max(a)
+}
+
 fn round_row(f: Rect, r: &Round, y: i16, from: i16, out: &mut [Color]) {
     let cap = f.w.min(f.h) / 2;
     let radius = r.radius.map(|v| i16::from(v).min(cap));
     let outer = edges(f, radius, y);
-    let Some((w, line)) = r.line else {
-        if let Some(c) = r.fill {
-            for (i, px) in out.iter_mut().enumerate() {
-                *px = px.mix(c, cover(i32::from(from) + i as i32, outer));
-            }
+    if let Some(c) = r.fill {
+        let full = solid(outer, from, out.len());
+        flat(&mut out[full.clone()], c);
+        for i in (0..full.start).chain(full.end..out.len()) {
+            out[i] = out[i].mix(c, cover(i32::from(from) + i as i32, outer));
         }
-        return;
-    };
+    }
+    let Some((w, line)) = r.line else { return };
     let w = i16::from(w);
     let inner = Rect::new(f.x + w, f.y + w, f.w - 2 * w, f.h - 2 * w);
     let inside = edges(inner, radius.map(|v| (v - w).max(0)), y);
     let level = y < f.y + w || y >= f.bottom() - w;
     let dash = |v: i16| v.rem_euclid(13) < 8;
-    for (i, px) in out.iter_mut().enumerate() {
+    // No outline inside the inner edge.
+    let hole = solid(inside, from, out.len());
+    for i in (0..hole.start).chain(hole.end..out.len()) {
         let x = from + i as i16;
         let (o, n) = (cover(i32::from(x), outer), cover(i32::from(x), inside));
-        if let Some(c) = r.fill {
-            *px = px.mix(c, o);
-        }
         if o > n && (!r.dashed || dash(if level { x - f.x } else { y - f.y })) {
-            *px = px.mix(line, o - n);
+            out[i] = out[i].mix(line, o - n);
         }
+    }
+}
+
+/// The items that touch one rectangle, so painting it row by row does not
+/// look at the whole scene each time.
+pub(crate) struct Picked([u32; MAX_ITEMS.div_ceil(32)]);
+
+impl Picked {
+    /// Bottom item first.
+    fn iter(&self) -> impl Iterator<Item = usize> {
+        self.0.iter().enumerate().flat_map(|(i, word)| {
+            let mut left = *word;
+            core::iter::from_fn(move || {
+                let bit = (left != 0).then(|| left.trailing_zeros() as usize)?;
+                left &= left - 1;
+                Some(i * 32 + bit)
+            })
+        })
     }
 }
 
@@ -649,23 +722,48 @@ impl Scene {
         self.items.is_empty()
     }
 
-    /// Paints pixels `area.x..area.right()` of row `y`.
-    pub(crate) fn row(&self, area: Rect, y: i16, out: &mut [Color]) {
-        let on = |i: &&Item| {
-            y >= i.area.y
-                && y < i.area.bottom()
-                && i.area.x < area.right()
-                && i.area.right() > area.x
-        };
+    /// The items needed to paint any row of `area`.
+    pub(crate) fn pick(&self, area: Rect) -> Picked {
+        let mut words = [0; _];
+        for (i, item) in self.items.iter().enumerate() {
+            if item.area.clip(area).is_empty() {
+                continue;
+            }
+            // Nothing below a plain rectangle that covers the area shows.
+            if item.opaque() && item.area.clip(area) == area {
+                words = [0; _];
+            }
+            words[i / 32] |= 1 << (i % 32);
+        }
+        Picked(words)
+    }
+
+    /// Whether row `y` of the picked area is certain to look like the row
+    /// above, which must be in the area too.
+    pub(crate) fn repeats(&self, picked: &Picked, y: i16) -> bool {
+        picked.iter().all(|i| self.items[i].repeats(y))
+    }
+
+    /// Paints pixels `x..` of row `y`, which lie inside the picked area.
+    pub(crate) fn row(&self, picked: &Picked, x: i16, y: i16, out: &mut [Color]) {
+        let right = x + out.len() as i16;
+        let on = |a: Rect| y >= a.y && y < a.bottom();
         // Nothing below the last plain rectangle that spans the row shows.
-        let first = self.items.iter().rposition(|i| {
-            on(&i) && i.opaque() && i.area.x <= area.x && i.area.right() >= area.right()
-        });
+        let mut first = None;
+        for i in picked.iter() {
+            let item = &self.items[i];
+            if item.opaque() && on(item.area) && item.area.x <= x && item.area.right() >= right {
+                first = Some(i);
+            }
+        }
         if first.is_none() {
             out.fill(Color(0));
         }
-        for item in self.items[first.unwrap_or(0)..].iter().filter(on) {
-            item.row(y, area.x, out);
+        for i in picked.iter().skip_while(|i| Some(*i) < first) {
+            let item = &self.items[i];
+            if on(item.area) {
+                item.row(y, x, out);
+            }
         }
     }
 }

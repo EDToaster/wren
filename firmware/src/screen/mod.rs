@@ -30,11 +30,9 @@ bind_interrupts!(struct Irqs {
 static STOP: Signal<ThreadModeRawMutex, ()> = Signal::new();
 static ASLEEP: Signal<ThreadModeRawMutex, bool> = Signal::new();
 static WAKE: Signal<ThreadModeRawMutex, ()> = Signal::new();
-static REPORTS: Queue<(Contact, u64), 8> = Queue::new();
-
-fn input_ready() -> bool {
-    STOP.signaled() || MODEL.signaled() || LOOK.signaled() || !REPORTS.is_empty()
-}
+// Touch reports every 10 ms and waits here while a frame is finished.
+// Overflow cancels the gesture, so hold several full frames' worth.
+static REPORTS: Queue<(Contact, u64), 24> = Queue::new();
 
 #[embassy_executor::task]
 pub(crate) async fn run(mut panel: Panel, mut touch: Touch) -> ! {

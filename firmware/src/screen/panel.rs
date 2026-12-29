@@ -20,7 +20,7 @@ use wren_ui::{
     panel::{self, MADCTL, STRIP_PIXELS},
 };
 
-use super::{Irqs, WAKE, wait_stopped};
+use super::{Irqs, STOP, WAKE, wait_stopped};
 
 fn disable_pwm() {
     if !wait_stopped(|| pac::PWM1.events_stopped().read() != 0) {
@@ -255,10 +255,12 @@ impl Panel {
         if let Some(mut area) = ui.next_area(STRIP_PIXELS) {
             let mut n = panel::paint(ui, area, &mut a.pixels, yield_now).await;
             loop {
-                // Finish the prepared strip, then pick up new input before
-                // painting more. An initial frame clears all of GRAM with
-                // the backlight off; do not interrupt it for animation.
-                if self.awake && super::input_ready() {
+                // Finish every frame, whatever is typed meanwhile, or fast
+                // layer changes leave parts of several pictures on screen.
+                // The next frame shows the newest state and skips the rest.
+                // Only shutdown stops early, and never the first frame,
+                // which clears all of GRAM with the backlight off.
+                if self.awake && STOP.signaled() {
                     self.send(a, area, n).await?;
                     break;
                 }

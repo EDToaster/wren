@@ -61,17 +61,9 @@ impl Font {
         }
         ((pen + 8) >> 4) as i16
     }
-    /// Coverage of 32 at a bitmap position of `g`.
-    #[inline(always)]
-    pub(crate) fn alpha(&self, g: &Glyph, x: usize, y: usize) -> u32 {
-        let w = usize::from(g.w);
-        let at = g.offset as usize;
-        if self.mono {
-            let byte = self.bits[at + y * w.div_ceil(8) + x / 8];
-            if byte & (0x80 >> (x & 7)) != 0 { 32 } else { 0 }
-        } else {
-            nibble(self.bits, at + y * w.div_ceil(2), x)
-        }
+    /// Bytes from one row of `g` to the next.
+    pub(crate) const fn stride(&self, g: &Glyph) -> usize {
+        (g.w as usize).div_ceil(if self.mono { 8 } else { 2 })
     }
 }
 
@@ -86,19 +78,49 @@ pub struct Mask {
     pub bits: &'static [u8],
 }
 
-impl Mask {
-    #[inline(always)]
-    pub(crate) fn alpha(&self, x: usize, y: usize) -> u32 {
-        nibble(self.bits, y * usize::from(self.w).div_ceil(2), x)
+/// 4-bit coverage as 32nds, exact at both ends.
+const ALPHA: [u8; 16] = {
+    let mut t = [0; 16];
+    let mut v = 0;
+    while v < 16 {
+        t[v] = ((v * 32 + 7) / 15) as u8;
+        v += 1;
     }
-}
+    t
+};
 
-#[inline(always)]
-fn nibble(bits: &[u8], row: usize, x: usize) -> u32 {
-    let byte = bits[row + x / 2];
-    let v = u32::from(if x & 1 == 0 { byte >> 4 } else { byte & 15 });
-    // 0..=15 to 0..=32, exact at both ends.
-    (v * 32 + 7) / 15
+/// Lays `color` over `out` through a row of 4-bit coverage, starting at
+/// pixel `x` of the row and going backwards if `flip`.
+pub(crate) fn tint(bits: &[u8], x: usize, flip: bool, color: Color, out: &mut [Color]) {
+    let put = |px: &mut Color, v: u8| match v {
+        0 => {}
+        15 => *px = color,
+        v => *px = px.mix(color, u32::from(ALPHA[usize::from(v)])),
+    };
+    if flip {
+        for (px, x) in out.iter_mut().zip((0..=x).rev()) {
+            let byte = bits[x / 2];
+            put(px, if x & 1 == 0 { byte >> 4 } else { byte & 15 });
+        }
+        return;
+    }
+    let mut out = out;
+    let mut bytes = bits[x / 2..].iter();
+    if x & 1 == 1
+        && let Some((px, rest)) = core::mem::take(&mut out).split_first_mut()
+    {
+        put(px, bytes.next().map_or(0, |b| b & 15));
+        out = rest;
+    }
+    for (pair, byte) in out.chunks_mut(2).zip(bytes) {
+        // Much of a shape's rectangle is empty.
+        if *byte != 0 {
+            put(&mut pair[0], byte >> 4);
+            if let Some(px) = pair.get_mut(1) {
+                put(px, byte & 15);
+            }
+        }
+    }
 }
 
 /// Pixel art written as text: one string per row, one character per pixel.

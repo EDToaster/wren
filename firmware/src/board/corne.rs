@@ -58,6 +58,11 @@ async fn mpsl_task(mpsl: &'static Radio) -> ! {
 pub(crate) fn init<const CENTRAL: bool>(spawner: Spawner) -> Board {
     apply_errata();
     crate::panic::on_boot();
+    // Off after reset, and the HAL leaves it off. Without it the CPU keeps
+    // waiting for flash, which costs both time and power.
+    embassy_nrf::pac::NVMC
+        .icachecnf()
+        .modify(|w| w.set_cacheen(true));
     let p = embassy_nrf::init(config());
     let hw_pins: hw::Pins = hw::take!(p);
     #[cfg(feature = "screen")]

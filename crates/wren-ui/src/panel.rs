@@ -1,6 +1,6 @@
 //! The 1.69" Waveshare module's wire formats. No bus or executor dependencies.
 
-use crate::{Color, HEIGHT, Rect, Ui, WIDTH};
+use crate::{Color, HEIGHT, Rect, Scene, Ui, WIDTH, color::to_wire, scene::Picked};
 
 /// ST7789V2 §8.12, figure 33: MV exchanges row and column, MX mirrors
 /// the physical column. Logical (x,y) writes portrait (239-y,20+x).
@@ -44,7 +44,7 @@ pub fn window(area: Rect) -> [u8; 11] {
 pub const STRIP_PIXELS: usize = WIDTH as usize * 12;
 /// Return control to the keyboard between partial rows, even on a
 /// full-width repaint with overlapping masks and text.
-const SPAN: usize = 56;
+const SPAN: usize = WIDTH as usize / 2;
 
 /// Paint one small piece at a time into the DMA buffer. The caller
 /// yields between pieces. Returns the bytes ready to send.
@@ -54,21 +54,35 @@ pub async fn paint(
     out: &mut [u8; STRIP_PIXELS * 2],
     mut yield_now: impl AsyncFnMut(),
 ) -> usize {
-    let mut buf = [Color(0); SPAN];
-    let mut pos = 0;
-    for y in area.y..area.bottom() {
-        for x in (area.x..area.right()).step_by(SPAN) {
-            let w = (area.right() - x).min(SPAN as i16);
-            let pixels = &mut buf[..w as usize];
-            ui.paint_row(Rect::new(x, y, w, 1), y, pixels);
-            for c in pixels {
-                out[pos..pos + 2].copy_from_slice(&c.0.to_be_bytes());
-                pos += 2;
-            }
+    let len = area.w as usize * area.h as usize * 2;
+    let scene = ui.scene();
+    let picked = scene.pick(area);
+    yield_now().await;
+    let stride = area.w as usize * 2;
+    for (i, y) in (area.y..area.bottom()).enumerate() {
+        let (above, row) = out[..(i + 1) * stride].split_at_mut(i * stride);
+        // Flat areas and scaled pixel art are mostly repeated rows.
+        if i != 0 && scene.repeats(&picked, y) {
+            row.copy_from_slice(&above[(i - 1) * stride..]);
+            yield_now().await;
+            continue;
+        }
+        for (x, bytes) in (area.x..).step_by(SPAN).zip(row.chunks_mut(SPAN * 2)) {
+            span(scene, &picked, x, y, bytes);
             yield_now().await;
         }
     }
-    pos
+    len
+}
+
+/// Not part of [`paint`], so it is compiled here, for speed, and not with
+/// the caller, for size.
+#[inline(never)]
+fn span(scene: &Scene, picked: &Picked, x: i16, y: i16, bytes: &mut [u8]) {
+    let mut buf = [Color(0); SPAN];
+    let pixels = &mut buf[..bytes.len() / 2];
+    scene.row(picked, x, y, pixels);
+    to_wire(pixels, bytes);
 }
 
 #[cfg(test)]
