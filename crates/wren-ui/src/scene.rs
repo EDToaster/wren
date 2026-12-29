@@ -15,6 +15,12 @@ pub const MAX_ITEMS: usize = 128;
 /// Most touch targets one scene can hold.
 pub const MAX_TARGETS: usize = 16;
 const MAX_DIRTY: usize = 12;
+/// Widest piece to paint at once. A wider one would run into the refresh.
+const COLUMNS: i16 = 28;
+/// What starting a row costs, in pixels.
+const ROW: i16 = 16;
+/// What starting an item costs, in pixels.
+const ITEM: i16 = 24;
 /// Longest text one item can hold, in bytes.
 pub const MAX_TEXT: usize = 20;
 
@@ -64,7 +70,7 @@ impl Rect {
             self.bottom().min(o.bottom()) - y,
         )
     }
-    fn union(self, o: Self) -> Self {
+    pub(crate) fn union(self, o: Self) -> Self {
         let (x, y) = (self.x.min(o.x), self.y.min(o.y));
         Self::new(
             x,
@@ -73,7 +79,7 @@ impl Rect {
             self.bottom().max(o.bottom()) - y,
         )
     }
-    fn area(self) -> i32 {
+    pub(crate) fn area(self) -> i32 {
         i32::from(self.w) * i32::from(self.h)
     }
 }
@@ -232,29 +238,61 @@ impl Item {
         matches!(self.kind, Kind::Fill(_))
     }
 
-    /// Whether rows `y - 1` and `y` of this item are certain to look alike.
-    fn repeats(&self, y: i16) -> bool {
-        let on = |y: i16| y >= self.area.y && y < self.area.bottom();
-        if !on(y) || !on(y - 1) {
-            return on(y) == on(y - 1);
-        }
-        let f = self.full;
-        let same_cell = |from: i16, scale: u8| {
-            let s = i16::from(scale);
-            (y - from).rem_euclid(s) != 0
-        };
+    /// Lays this item over `band`, all of it inside the item, where `out`
+    /// holds the pixels of `area` row by row. Shows what [`Item::row`] does,
+    /// without starting over on every row.
+    #[inline(never)]
+    fn band(&self, band: Rect, area: Rect, out: &mut [Color]) {
+        let start = |y: i16| (y - area.y) as usize * area.w as usize + (band.x - area.x) as usize;
+        let w = band.w as usize;
         match &self.kind {
-            Kind::Fill(_) => true,
-            Kind::Round(r) => {
-                // Between the corners and the level parts of the outline.
-                let [a, b, c, d] = r.radius;
-                let w = r.line.map_or(0, |l| l.0);
-                let (top, bottom) = (a.max(b).max(w), c.max(d).max(w));
-                !r.dashed && y > f.y + i16::from(top) && y < f.bottom() - i16::from(bottom)
+            Kind::Fill(c) => {
+                for y in band.y..band.bottom() {
+                    flat(&mut out[start(y)..][..w], *c);
+                }
             }
-            Kind::Sprite { scale, .. } => same_cell(f.y, *scale),
-            Kind::Text { scale, base, .. } => same_cell(*base, *scale),
-            Kind::Mask { .. } => false,
+            Kind::Text {
+                font,
+                color,
+                text,
+                spacing,
+                scale,
+                pen,
+                base,
+            } => {
+                let s = i32::from(*scale);
+                let mut at = i32::from(*pen) * 16;
+                for c in text.bytes() {
+                    let Some(g) = font.glyph(c) else { continue };
+                    let left = ((at + 8) >> 4) as i16 + i16::from(g.x) * s as i16;
+                    at += i32::from(g.advance) * s + i32::from(*spacing) * 16;
+                    if left > band.right() {
+                        break;
+                    }
+                    if left + i16::from(g.w) * s as i16 <= band.x {
+                        continue;
+                    }
+                    let top = base - i16::from(g.top) * s as i16;
+                    let end = top + i16::from(g.h) * s as i16;
+                    if font.mono {
+                        let s = s as i16;
+                        mono_glyph(font, g, (left, top), s, band, |y, x, end| {
+                            let at = start(y) + (x - band.x) as usize;
+                            flat(&mut out[at..at + (end - x) as usize], *color);
+                        });
+                        continue;
+                    }
+                    for y in top.max(band.y)..end.min(band.bottom()) {
+                        let row = &mut out[start(y)..][..w];
+                        glyph_row(font, g, *color, left, *base, s as i16, y, band.x, row);
+                    }
+                }
+            }
+            _ => {
+                for y in band.y..band.bottom() {
+                    self.row(y, band.x, &mut out[start(y)..][..w]);
+                }
+            }
         }
     }
 
@@ -329,6 +367,48 @@ impl Item {
     }
 }
 
+/// Calls `run` with the row, left and right edge of every run of ink
+/// inside `band`.
+#[inline(always)]
+fn mono_glyph(
+    font: &Font,
+    g: &Glyph,
+    (left, top): (i16, i16),
+    s: i16,
+    band: Rect,
+    mut run: impl FnMut(i16, i16, i16),
+) {
+    let stride = font.stride(g);
+    let bits = &font.bits[g.offset as usize..][..stride * usize::from(g.h)];
+    // The cells that touch the band; the first and last may be cut off.
+    let cells = |from: i16, to: i16, n: u8| {
+        let end = (to + s - 1).div_euclid(s).min(i16::from(n));
+        (from.max(0) / s, end)
+    };
+    let (first, last) = cells(band.x - left, band.right() - left, g.w);
+    let (above, below) = cells(band.y - top, band.bottom() - top, g.h);
+    for gy in above..below {
+        let row = &bits[gy as usize * stride..][..stride];
+        let ink = |x: i16| row[x as usize / 8] & (0x80 >> (x & 7)) != 0;
+        let y = top + gy * s;
+        let rows = y.max(band.y)..(y + s).min(band.bottom());
+        let mut x = first;
+        while x < last {
+            let from = x;
+            while x < last && ink(x) {
+                x += 1;
+            }
+            if x > from {
+                let (from, to) = (left + from * s, left + x * s);
+                for y in rows.clone() {
+                    run(y, from.max(band.x), to.min(band.right()));
+                }
+            }
+            x += 1;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn glyph_row(
     font: &Font,
@@ -377,11 +457,12 @@ fn glyph_row(
 }
 
 /// Left and right edge of a rounded rectangle on row `y`, in 1/16 pixels.
-fn edges(f: Rect, radius: [i16; 4], y: i16) -> Option<(i32, i32)> {
+/// Only columns `x..to` matter; a corner outside them counts as square.
+fn edges(f: Rect, radius: [i16; 4], y: i16, x: i16, to: i16) -> Option<(i32, i32)> {
     if y < f.y || y >= f.bottom() || f.w <= 0 {
         return None;
     }
-    let inset = |top: i16, bottom: i16| {
+    let inset = |top: i16, bottom: i16, beyond: i16| {
         let (r, d) = if y - f.y < top {
             (top, y - f.y)
         } else if f.bottom() - 1 - y < bottom {
@@ -389,13 +470,16 @@ fn edges(f: Rect, radius: [i16; 4], y: i16) -> Option<(i32, i32)> {
         } else {
             return 0;
         };
+        if beyond >= r {
+            return 0;
+        }
         // Distance from the circle's centre to the middle of the row.
         let (r16, d16) = (i32::from(r) * 16, i32::from(r - d) * 16 - 8);
         r16 - ((r16 * r16 - d16 * d16).max(0) as u32).isqrt() as i32
     };
     Some((
-        i32::from(f.x) * 16 + inset(radius[0], radius[3]),
-        i32::from(f.right()) * 16 - inset(radius[1], radius[2]),
+        i32::from(f.x) * 16 + inset(radius[0], radius[3], x - f.x),
+        i32::from(f.right()) * 16 - inset(radius[1], radius[2], f.right() - to),
     ))
 }
 
@@ -407,45 +491,70 @@ fn cover(x: i32, e: Option<(i32, i32)>) -> u32 {
     })
 }
 
-/// The part of `out`, which starts at pixel `from`, that lies wholly
-/// between two edges. Everything in it has the same coverage.
-fn solid(e: Option<(i32, i32)>, from: i16, len: usize) -> Range<usize> {
-    let Some((l, r)) = e else { return 0..0 };
+/// The part of `len` pixels from pixel `from` that lies wholly between two
+/// edges, and the part that lies there at all.
+fn spans(e: Option<(i32, i32)>, from: i16, len: usize) -> [Range<usize>; 2] {
+    let Some((l, r)) = e else { return [0..0, 0..0] };
     let at = |x: i32| (x - i32::from(from)).clamp(0, len as i32) as usize;
     let (a, b) = (at((l + 15) >> 4), at(r >> 4));
-    a..b.max(a)
+    let (c, d) = (at(l >> 4), at((r + 15) >> 4));
+    [a..b.max(a), c..d.max(c)]
 }
 
 fn round_row(f: Rect, r: &Round, y: i16, from: i16, out: &mut [Color]) {
     let cap = f.w.min(f.h) / 2;
+    let to = from + out.len() as i16;
     let radius = r.radius.map(|v| i16::from(v).min(cap));
-    let outer = edges(f, radius, y);
+    let outer = edges(f, radius, y, from, to);
+    let [full, any] = spans(outer, from, out.len());
     if let Some(c) = r.fill {
-        let full = solid(outer, from, out.len());
         flat(&mut out[full.clone()], c);
-        for i in (0..full.start).chain(full.end..out.len()) {
+        for i in (any.start..full.start).chain(full.end..any.end) {
             out[i] = out[i].mix(c, cover(i32::from(from) + i as i32, outer));
         }
     }
     let Some((w, line)) = r.line else { return };
     let w = i16::from(w);
     let inner = Rect::new(f.x + w, f.y + w, f.w - 2 * w, f.h - 2 * w);
-    let inside = edges(inner, radius.map(|v| (v - w).max(0)), y);
+    let inside = edges(inner, radius.map(|v| (v - w).max(0)), y, from, to);
     let level = y < f.y + w || y >= f.bottom() - w;
     let dash = |v: i16| v.rem_euclid(13) < 8;
-    // No outline inside the inner edge.
-    let hole = solid(inside, from, out.len());
-    for i in (0..hole.start).chain(hole.end..out.len()) {
-        let x = from + i as i16;
-        let (o, n) = (cover(i32::from(x), outer), cover(i32::from(x), inside));
-        if o > n && (!r.dashed || dash(if level { x - f.x } else { y - f.y })) {
-            out[i] = out[i].mix(line, o - n);
+    let [hole, near] = spans(inside, from, out.len());
+    // No outline inside the inner edge, and all of it between the edges.
+    let sides = if near.is_empty() {
+        [any, 0..0]
+    } else {
+        [any.start..hole.start, hole.end.max(any.start)..any.end]
+    };
+    for side in sides {
+        let solid = if r.dashed {
+            side.end..side.end
+        } else if side.start < near.start || near.is_empty() {
+            full.start.max(side.start)..full.end.min(if near.is_empty() {
+                side.end
+            } else {
+                near.start
+            })
+        } else {
+            near.end.max(full.start)..full.end.min(side.end)
+        };
+        let solid = if solid.is_empty() {
+            side.end..side.end
+        } else {
+            solid
+        };
+        flat(&mut out[solid.clone()], line);
+        for i in (side.start..solid.start).chain(solid.end..side.end) {
+            let x = from + i as i16;
+            let (o, n) = (cover(i32::from(x), outer), cover(i32::from(x), inside));
+            if o > n && (!r.dashed || dash(if level { x - f.x } else { y - f.y })) {
+                out[i] = out[i].mix(line, o - n);
+            }
         }
     }
 }
 
-/// The items that touch one rectangle, so painting it row by row does not
-/// look at the whole scene each time.
+/// The items that touch one rectangle.
 pub(crate) struct Picked([u32; MAX_ITEMS.div_ceil(32)]);
 
 impl Picked {
@@ -738,10 +847,50 @@ impl Scene {
         Picked(words)
     }
 
-    /// Whether row `y` of the picked area is certain to look like the row
-    /// above, which must be in the area too.
-    pub(crate) fn repeats(&self, picked: &Picked, y: i16) -> bool {
-        picked.iter().all(|i| self.items[i].repeats(y))
+    /// Paints `area` into `out` row by row, one item at a time, bottom item
+    /// first. Yields about every `slice` pixels of work, counting
+    /// plain rectangles for less. A yield costs as much as a small item, so many
+    /// of those share one.
+    pub(crate) async fn paint(
+        &self,
+        area: Rect,
+        out: &mut [Color],
+        slice: i16,
+        mut yield_now: impl AsyncFnMut(),
+    ) {
+        let picked = self.pick(area);
+        let mut spent = 0;
+        let mut items = picked.iter().map(|i| &self.items[i]).peekable();
+        if !items
+            .peek()
+            .is_some_and(|i| i.opaque() && i.area.clip(area) == area)
+        {
+            for part in out.chunks_mut(slice as usize * 8) {
+                flat(part, Color(0));
+                yield_now().await;
+            }
+        }
+        for item in items {
+            let ink = item.area.clip(area);
+            let row = if item.opaque() {
+                ink.w / 8 + 4
+            } else {
+                ink.w + ROW
+            };
+            let mut y = ink.y;
+            while y < ink.bottom() {
+                let mut rows = (slice - spent) / row;
+                if rows < (ink.bottom() - y).min(4) {
+                    yield_now().await;
+                    spent = 0;
+                    rows = (slice / row).max(1);
+                }
+                let band = Rect::new(ink.x, y, ink.w, rows.min(ink.bottom() - y));
+                item.band(band, area, out);
+                spent += band.h * row + ITEM;
+                y += band.h;
+            }
+        }
     }
 
     /// Paints pixels `x..` of row `y`, which lie inside the picked area.
@@ -788,7 +937,7 @@ impl Shown {
         let _ = self.dirty.push(Rect::FULL);
     }
 
-    fn mark(&mut self, r: Rect) {
+    pub(crate) fn mark(&mut self, r: Rect) {
         let mut r = r.clip(Rect::FULL);
         if r.is_empty() {
             return;
@@ -836,22 +985,33 @@ impl Shown {
         }
     }
 
-    /// Takes up to `pixels` of the changed area.
+    /// Takes up to `pixels` of the changed area, in columns from the left:
+    /// the way the panel refreshes, so that a repaint can keep up with it.
     pub(crate) fn take(&mut self, pixels: usize) -> Option<Rect> {
-        let d = self.dirty.first_mut()?;
-        let rows = ((pixels / d.w as usize) as i16).max(1);
-        let part = Rect::new(d.x, d.y, d.w, d.h.min(rows));
-        d.y += part.h;
-        d.h -= part.h;
-        if d.is_empty() {
-            self.dirty.remove(0);
-        }
-        Some(part)
+        take(&mut self.dirty, pixels)
+    }
+
+    /// What [`Self::take`] will return, up to the last.
+    pub(crate) fn pieces(&self, pixels: usize) -> impl Iterator<Item = Rect> + Clone + use<> {
+        let mut dirty = self.dirty.clone();
+        core::iter::from_fn(move || take(&mut dirty, pixels))
     }
 
     pub(crate) fn is_clean(&self) -> bool {
         self.dirty.is_empty()
     }
+}
+
+fn take(dirty: &mut heapless::Vec<Rect, MAX_DIRTY>, pixels: usize) -> Option<Rect> {
+    let (i, d) = dirty.iter_mut().enumerate().min_by_key(|(_, d)| d.x)?;
+    let columns = ((pixels / d.h as usize) as i16).clamp(1, COLUMNS);
+    let part = Rect::new(d.x, d.y, d.w.min(columns), d.h);
+    d.x += part.w;
+    d.w -= part.w;
+    if d.is_empty() {
+        dirty.swap_remove(i);
+    }
+    Some(part)
 }
 
 #[cfg(test)]
@@ -915,5 +1075,80 @@ mod tests {
         assert_eq!(width, 12, "drawn in the font that has `!`");
         let width = s.text_fit(&fonts, 100, (0, 10), Align::Left, Color(0), "ab");
         assert_eq!(width, 2);
+    }
+
+    // The outline one pixel at a time, without any shortcuts.
+    /// Left and right edge of a rounded rectangle on row `y`, in 1/16 pixels.
+    fn plain_edges(f: Rect, radius: [i16; 4], y: i16) -> Option<(i32, i32)> {
+        if y < f.y || y >= f.bottom() || f.w <= 0 {
+            return None;
+        }
+        let inset = |top: i16, bottom: i16| {
+            let (r, d) = if y - f.y < top {
+                (top, y - f.y)
+            } else if f.bottom() - 1 - y < bottom {
+                (bottom, f.bottom() - 1 - y)
+            } else {
+                return 0;
+            };
+            // Distance from the circle's centre to the middle of the row.
+            let (r16, d16) = (i32::from(r) * 16, i32::from(r - d) * 16 - 8);
+            r16 - ((r16 * r16 - d16 * d16).max(0) as u32).isqrt() as i32
+        };
+        Some((
+            i32::from(f.x) * 16 + inset(radius[0], radius[3]),
+            i32::from(f.right()) * 16 - inset(radius[1], radius[2]),
+        ))
+    }
+
+    fn plain_row(f: Rect, r: &Round, y: i16, from: i16, out: &mut [Color]) {
+        let cap = f.w.min(f.h) / 2;
+        let radius = r.radius.map(|v| i16::from(v).min(cap));
+        let outer = plain_edges(f, radius, y);
+        let w = r.line.map_or(0, |l| i16::from(l.0));
+        let inner = Rect::new(f.x + w, f.y + w, f.w - 2 * w, f.h - 2 * w);
+        let inside = plain_edges(inner, radius.map(|v| (v - w).max(0)), y);
+        let level = y < f.y + w || y >= f.bottom() - w;
+        for (x, px) in (from..).zip(out) {
+            let (o, n) = (cover(i32::from(x), outer), cover(i32::from(x), inside));
+            if let Some(c) = r.fill {
+                *px = px.mix(c, o);
+            }
+            let along = if level { x - f.x } else { y - f.y };
+            if let Some((_, c)) = r.line
+                && o > n
+                && (!r.dashed || along.rem_euclid(13) < 8)
+            {
+                *px = px.mix(c, o - n);
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_corners_and_outlines_match_a_plain_painter() {
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) % n) as i16
+        };
+        for _ in 0..20_000 {
+            let f = Rect::new(next(30) - 5, 0, 1 + next(60), 1 + next(40));
+            let style = Round {
+                fill: (next(3) != 0).then_some(Color(0x1234)),
+                line: (next(3) != 0).then(|| (next(6) as u8, Color(0xfedc))),
+                radius: core::array::from_fn(|_| next(34) as u8),
+                dashed: next(4) == 0,
+            };
+            // `Item::row` only asks for pixels inside the rectangle.
+            let from = f.x + next(f.w as u32);
+            let len = 1 + next((f.right() - from) as u32) as usize;
+            for y in 0..f.h {
+                let mut fast = [Color(0x8410); 64];
+                let mut plain = fast;
+                round_row(f, &style, y, from, &mut fast[..len]);
+                plain_row(f, &style, y, from, &mut plain[..len]);
+                assert_eq!(fast, plain, "row {y} of {f:?} from {from}, {style:?}");
+            }
+        }
     }
 }

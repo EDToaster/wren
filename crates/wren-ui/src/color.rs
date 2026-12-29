@@ -1,5 +1,6 @@
 /// An RGB565 colour.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(transparent)]
 pub struct Color(pub u16);
 
 impl Color {
@@ -46,37 +47,16 @@ pub(crate) fn flat(out: &mut [Color], c: Color) {
     }
 }
 
-/// Writes pixels in the order the panel reads them, high byte first.
-#[inline(always)]
-pub(crate) fn to_wire(pixels: &[Color], out: &mut [u8]) {
-    let (pairs, last) = pixels.as_chunks();
-    let (words, rest) = out.as_chunks_mut();
-    for ([a, b], out) in pairs.iter().zip(words) {
-        let v = u32::from(a.0) | u32::from(b.0) << 16;
-        // Swaps the bytes of both halves; a single instruction.
-        *out = ((v & 0x00ff_00ff) << 8 | v >> 8 & 0x00ff_00ff).to_le_bytes();
-    }
-    if let ([c], [hi, lo]) = (last, rest) {
-        [*hi, *lo] = c.0.to_be_bytes();
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Color, flat, to_wire};
+    use super::{Color, flat};
 
     #[test]
-    fn fills_and_swaps_every_length() {
+    fn fills_every_length() {
         for n in 0..20 {
             let mut px = [Color(0); 20];
             flat(&mut px[..n], Color(0x1234));
             assert!(px[..n].iter().all(|c| c.0 == 0x1234) && px[n..].iter().all(|c| c.0 == 0));
-            let px: [Color; 20] = core::array::from_fn(|i| Color(i as u16 * 0x0b07 + 0x80));
-            let mut out = [0; 40];
-            to_wire(&px[..n], &mut out[..n * 2]);
-            let want = px[..n].iter().flat_map(|c| c.0.to_be_bytes());
-            assert!(out[..n * 2].iter().copied().eq(want));
-            assert!(out[n * 2..].iter().all(|b| *b == 0));
         }
     }
 
