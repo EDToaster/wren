@@ -82,4 +82,6 @@ pub use rpc_handler::{
     RpcRuntimeState, RpcSideEffect, encode_response_or_error, handle_rpc_payload,
     handle_rpc_request,
 };
-pub use satellite::{MAX_SUBRATE_SPAN, SPLIT_LATENCY, SatellitePower, Search, SplitPace};
+pub use satellite::{
+    MAX_SUBRATE_SPAN, SPLIT_LATENCY, SatellitePower, Search, SplitPace, pace_granted,
+};

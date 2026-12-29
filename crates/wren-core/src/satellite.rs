@@ -20,6 +20,14 @@ pub const SPLIT_LATENCY: u16 = 4;
 /// 7.8.123).
 pub const MAX_SUBRATE_SPAN: u16 = 500;
 
+/// Least time a half that links stays on before the shared idle timer can put
+/// it to sleep.
+const LINK_GRACE_MS: u64 = 60_000;
+
+/// How long after a sleep command a half that is still linked is told again.
+/// Longer than a half takes to acknowledge it and turn off.
+const SLEEP_RETRY_MS: u64 = 5_000;
+
 /// How often each end of a split link uses its radio.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -68,16 +76,36 @@ impl SplitPace {
     /// earlier ones did not work, or `None` after the last.
     pub fn attempt(self, failed: u8) -> Option<(u16, u16)> {
         let first = (self.factor, self.latency);
-        let second = (self.fallback, SPLIT_LATENCY);
+        let second = if self.fallback == self.factor {
+            (self.factor, self.latency.min(SPLIT_LATENCY))
+        } else {
+            (self.fallback, SPLIT_LATENCY)
+        };
+        let last = (self.fallback, 0);
         [
             Some(first),
             (second != first).then_some(second),
-            Some((self.fallback, 0)),
+            (last != second).then_some(last),
         ]
         .into_iter()
         .flatten()
         .nth(usize::from(failed))
     }
+}
+
+/// Whether a link that ran at `before` (subrate factor and peripheral
+/// latency) and now runs at `now` was given what a completed request for
+/// `asked` can expect.
+///
+/// The controllers may settle on a lower latency than the most they were
+/// allowed. That is good enough unless it leaves a half listening as often
+/// as with [`SPLIT_LATENCY`], for which [`SplitPace::fallback`] is better.
+pub fn pace_granted(asked: (u16, u16), before: (u16, u16), now: (u16, u16)) -> bool {
+    now == asked
+        || (now != before
+            && now.0 == asked.0
+            && now.1 < asked.1
+            && (asked.1 <= SPLIT_LATENCY || now.1 > SPLIT_LATENCY))
 }
 
 /// How hard a central looks for halves that are not linked.
@@ -140,6 +168,8 @@ impl Search {
 pub struct SatellitePower {
     last_activity_ms: u64,
     state: PowerState,
+    /// When the halves were last told to sleep.
+    told_ms: u64,
 }
 
 impl SatellitePower {
@@ -148,26 +178,45 @@ impl SatellitePower {
         Self {
             last_activity_ms: now_ms,
             state: PowerState::Active,
+            told_ms: now_ms,
         }
     }
 
-    /// Reports a key event, or a half that linked. A half that just woke
-    /// must not be sent back to sleep for the time it was off.
+    /// Reports a half that linked. One that just woke starts a new idle
+    /// period, and none is sent to sleep for the time it was off. Otherwise
+    /// the timer runs on, so that a link that comes and goes does not keep
+    /// the halves awake.
+    pub fn on_link(&mut self, now_ms: u64, policy: &PowerPolicy) {
+        if self.state == PowerState::CoordinatedSleep {
+            self.on_activity(now_ms);
+        } else if policy.sleep_enabled() {
+            let timeout = u64::from(policy.sleep_timeout_ms);
+            let earliest = (now_ms + LINK_GRACE_MS.min(timeout)).saturating_sub(timeout);
+            self.last_activity_ms = self.last_activity_ms.max(earliest);
+        }
+    }
+
+    /// Reports a key event.
     pub fn on_activity(&mut self, now_ms: u64) {
         self.last_activity_ms = self.last_activity_ms.max(now_ms);
         self.state = PowerState::Active;
     }
 
     /// Brings the tier up to date. Returns `true` when the linked halves are
-    /// to be told to sleep, once per idle period.
+    /// to be told to sleep: once per idle period, and again while one of them
+    /// stays linked regardless.
     #[must_use]
     pub fn tick(&mut self, now_ms: u64, policy: &PowerPolicy, linked: bool) -> bool {
         if self.state == PowerState::CoordinatedSleep {
-            return false;
+            let again = linked && now_ms >= self.told_ms.saturating_add(SLEEP_RETRY_MS);
+            if again {
+                self.told_ms = now_ms;
+            }
+            return again;
         }
         let idle_ms = now_ms.saturating_sub(self.last_activity_ms);
         if linked && policy.sleep_enabled() && idle_ms >= u64::from(policy.sleep_timeout_ms) {
-            self.state = PowerState::CoordinatedSleep;
+            self.slept(now_ms);
             return true;
         }
         self.state = idle_tier(idle_ms, policy);
@@ -175,14 +224,15 @@ impl SatellitePower {
     }
 
     /// Records that the halves were told to sleep for another reason.
-    pub fn slept(&mut self) {
+    pub fn slept(&mut self, now_ms: u64) {
         self.state = PowerState::CoordinatedSleep;
+        self.told_ms = now_ms;
     }
 
     /// When [`SatellitePower::tick`] must be called next.
     pub fn next_deadline_ms(&self, policy: &PowerPolicy, linked: bool) -> Option<u64> {
         if self.state == PowerState::CoordinatedSleep {
-            return None;
+            return linked.then(|| self.told_ms.saturating_add(SLEEP_RETRY_MS));
         }
         let sleep = (linked && policy.sleep_enabled()).then_some(policy.sleep_timeout_ms);
         next_idle_tier_ms(self.state, policy)
@@ -267,6 +317,33 @@ mod tests {
         assert_eq!(shared.attempt(0), Some((16, 4)));
         assert_eq!(shared.attempt(1), Some((16, 0)));
         assert_eq!(shared.attempt(2), None);
+
+        // A dongle that idles deeper than its halves never has them skip
+        // more than they were asked to.
+        let deeper = SplitPace::split(16, 8);
+        assert_eq!(deeper.attempt(0), Some((16, 1)));
+        assert_eq!(deeper.attempt(1), Some((16, 0)));
+        assert_eq!(deeper.attempt(2), None);
+        let deepest = SplitPace::split(16, 1);
+        assert_eq!(deepest.attempt(0), Some((16, 0)));
+        assert_eq!(deepest.attempt(1), None);
+    }
+
+    #[test]
+    fn a_lower_latency_than_allowed_is_taken_unless_the_fallback_saves_more() {
+        let asked = (1, 79);
+        assert!(pace_granted(asked, (1, 4), (1, 79)));
+        assert!(pace_granted(asked, (1, 4), (1, 60)));
+        assert!(!pace_granted(asked, (1, 4), (1, 4)));
+        assert!(!pace_granted(asked, (1, 79), (1, 4)));
+        // The pace of an earlier tier is not an answer.
+        assert!(!pace_granted(asked, (1, 19), (1, 19)));
+
+        assert!(pace_granted((16, 4), (1, 4), (16, 4)));
+        assert!(pace_granted((16, 4), (1, 4), (16, 0)));
+        assert!(!pace_granted((16, 4), (1, 4), (4, 4)));
+        // Waking up is never settled while the half still skips more.
+        assert!(!pace_granted((1, 4), (1, 79), (1, 40)));
     }
 
     #[test]
@@ -286,7 +363,7 @@ mod tests {
             halves.pace(PowerState::CoordinatedSleep, &on, &POLICY),
             SplitPace::ACTIVE
         );
-        halves.slept();
+        halves.slept(15_000);
         assert_eq!(
             halves.pace(PowerState::Active, &on, &POLICY),
             SplitPace::ACTIVE
@@ -308,17 +385,41 @@ mod tests {
         assert!(halves.tick(3_600_000, &POLICY, true));
         assert_eq!(halves.state(), PowerState::CoordinatedSleep);
         assert!(!halves.tick(3_600_001, &POLICY, true));
-        assert_eq!(halves.next_deadline_ms(&POLICY, true), None);
+        assert_eq!(halves.next_deadline_ms(&POLICY, false), None);
+
+        // One that did not turn off is told again.
+        assert_eq!(halves.next_deadline_ms(&POLICY, true), Some(3_605_000));
+        assert!(!halves.tick(3_604_999, &POLICY, true));
+        assert!(!halves.tick(3_605_000, &POLICY, false));
+        assert!(halves.tick(3_605_000, &POLICY, true));
+        assert!(!halves.tick(3_605_001, &POLICY, true));
     }
 
     #[test]
     fn a_half_that_wakes_starts_a_new_idle_period() {
         let mut halves = SatellitePower::new(0);
         assert!(halves.tick(3_600_000, &POLICY, true));
-        halves.on_activity(9_000_000);
+        halves.on_link(9_000_000, &POLICY);
         assert!(!halves.tick(9_000_000, &POLICY, true));
         assert_eq!(halves.state(), PowerState::Active);
         assert_eq!(halves.next_deadline_ms(&POLICY, true), Some(9_002_000));
+    }
+
+    #[test]
+    fn a_relink_neither_keeps_the_halves_awake_nor_puts_them_to_sleep() {
+        let mut halves = SatellitePower::new(0);
+        for minute in 1..=59 {
+            halves.on_link(minute * 60_000, &POLICY);
+            assert!(!halves.tick(minute * 60_000, &POLICY, true));
+        }
+        assert!(halves.tick(3_600_000, &POLICY, true));
+
+        // Out of reach for longer than the timeout, but not asleep.
+        let mut halves = SatellitePower::new(0);
+        assert!(!halves.tick(8_000_000, &POLICY, false));
+        halves.on_link(8_000_000, &POLICY);
+        assert!(!halves.tick(8_059_999, &POLICY, true));
+        assert!(halves.tick(8_060_000, &POLICY, true));
     }
 
     #[test]

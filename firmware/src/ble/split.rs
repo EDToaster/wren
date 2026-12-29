@@ -36,7 +36,7 @@ use trouble_host::prelude::*;
 use wren_core::split_link::{RetryBackoff, SECURITY_RETRY_FOR_MS, SECURITY_RETRY_MS};
 use wren_core::{
     Admission, AdvMode, BondVerdict, MAX_SUBRATE_SPAN, SPLIT_LATENCY, ScanMode, SplitPace,
-    bond_admits, bond_verdict, slot_open,
+    bond_admits, bond_verdict, pace_granted, slot_open,
 };
 use wren_protocol::{
     SplitCentralCommand, SplitPeripheralEvent, decode_split_command, decode_split_event,
@@ -1225,9 +1225,6 @@ async fn central_link(
     let recheck = Signal::<NoopRawMutex, ()>::new();
     // Raised when the controller reports a completed subrate change.
     let subrated = Signal::<NoopRawMutex, ()>::new();
-    // The latency the link runs at; the stack does not keep it for a
-    // subrated link.
-    let link_latency = Cell::new(SPLIT_LATENCY);
     let up = Cell::new(false);
 
     let events = async {
@@ -1252,9 +1249,8 @@ async fn central_link(
                 }) => {
                     params_diag(id, conn_interval, peripheral_latency, supervision_timeout);
                     mtu_diag(id, conn);
-                    link_latency.set(peripheral_latency);
-                    // The stack resets its subrate factor to 1 on a
-                    // parameter change; let the reconciler look again.
+                    // A new interval resets the subrate factor to 1; let the
+                    // reconciler look again.
                     subrated.signal(());
                 }
                 Either::First(ConnectionEvent::SubratingParamsUpdated {
@@ -1270,7 +1266,6 @@ async fn central_link(
                         continuation_number,
                         supervision_timeout,
                     );
-                    link_latency.set(peripheral_latency);
                     subrated.signal(());
                 }
                 _ => {}
@@ -1420,7 +1415,7 @@ async fn central_link(
                 set_tx_power(stack, conn.handle().raw(), dbm).await;
                 let mut subrate = Subrate::new(id, pace_rx.get().await);
                 loop {
-                    let wait = subrate.step(stack, conn, link_latency.get()).await;
+                    let wait = subrate.step(stack, conn).await;
                     let pause = async {
                         match wait {
                             Some(pause) => Timer::after(pause).await,
@@ -1503,10 +1498,10 @@ fn count_retry(slot: u8) {
 }
 
 /// Drives a link's subrate factor and peripheral latency to the
-/// coordinator's wish and keeps them there. A request is only a proposal: the peer may take its time, refuse,
-/// or the controller may be busy with another procedure, so every outcome is
-/// checked against what the link reports, and a request still in flight is
-/// never mistaken for convergence.
+/// coordinator's wish and keeps them there. A request is only a proposal: the
+/// peer may take its time, refuse, or the controller may be busy with another
+/// procedure, so every outcome is checked against what the link reports, and
+/// a request still in flight is never mistaken for convergence.
 struct Subrate {
     /// Split slot, for diagnostics.
     slot: u8,
@@ -1515,6 +1510,10 @@ struct Subrate {
     /// The factor and latency last requested, and when they should have been
     /// realized.
     in_flight: Option<((u16, u16), Instant)>,
+    /// What the link ran at when that was requested.
+    before: (u16, u16),
+    /// A target, and the lower latency the link settled on for it.
+    granted: Option<((u16, u16), (u16, u16))>,
     /// Which [`SplitPace::attempt`] of `desired` is being tried.
     tier: u8,
     /// Requests at the current tier without reaching it.
@@ -1534,6 +1533,8 @@ impl Subrate {
             slot,
             desired,
             in_flight: None,
+            before: (1, SPLIT_LATENCY),
+            granted: None,
             tier: 0,
             attempts: 0,
             busy: 0,
@@ -1571,23 +1572,19 @@ impl Subrate {
     }
 
     /// Requests the desired pace unless the link has it and nothing else
-    /// is in flight. `latency` is what the link runs at now. Returns how long to wait before checking again, or
-    /// `None` once there is nothing left to do until a wish or link change.
-    async fn step(
-        &mut self,
-        stack: &BleStack<'_>,
-        conn: &Conn<'_>,
-        latency: u16,
-    ) -> Option<Duration> {
+    /// is in flight. Returns how long to wait before checking again, or `None`
+    /// once there is nothing left to do until a wish or link change.
+    async fn step(&mut self, stack: &BleStack<'_>, conn: &Conn<'_>) -> Option<Duration> {
         if self.unsupported || self.exhausted {
             return None;
         }
         // The link may run at a longer interval than was asked for.
-        let interval = conn.params().conn_interval.max(split_interval());
+        let params = conn.params();
+        let interval = params.conn_interval.max(split_interval());
         let interval_us = interval.as_micros() as u32;
         let current = (
             conn.subrating_params().map_or(1, |p| p.subrate_factor),
-            latency,
+            params.peripheral_latency,
         );
         let mut args = self.args(interval_us);
         let target = (args.0, args.2);
@@ -1605,13 +1602,19 @@ impl Subrate {
             if requested == target && now < due {
                 return Some(due - now);
             }
+            if requested == target && pace_granted(target, self.before, current) {
+                self.granted = Some((target, current));
+                self.in_flight = None;
+                self.attempts = 0;
+                return None;
+            }
             if requested == target {
                 // Accepted, but never realized within its bound.
                 count_retry(self.slot);
             }
             // Otherwise the wish changed under it: ask for the new pace
             // now, rather than waiting for the old one to land.
-        } else if current == target {
+        } else if current == target || self.granted == Some((target, current)) {
             self.attempts = 0;
             return None;
         }
@@ -1646,6 +1649,7 @@ impl Subrate {
         match result {
             Ok(()) => {
                 self.in_flight = Some(((factor, latency), Instant::now() + settle));
+                self.before = current;
                 self.attempts = self.attempts.saturating_add(1);
                 self.busy = 0;
                 Some(settle)

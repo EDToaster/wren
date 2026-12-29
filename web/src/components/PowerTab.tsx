@@ -229,7 +229,7 @@ export function PowerTab() {
             source={source.split}
             summary={`${ms(model.split.intervalMs)} · ${phys(model.split.centralTxPhy, model.split.centralRxPhy)}`}
             hint={
-              dongle ? "Estimates assume the dongle listens continuously. Both halves use the same check-in schedule. USB dongle draw is excluded." :
+              dongle ? "Estimates do not include the dongle's own idle tiers. Both halves use the same check-in schedule. USB dongle draw is excluded." :
               model.split.peripheralLatency > 0
                 ? `Idle, the right half attends 1 subrated event in ${model.split.peripheralLatency + 1}. The left half must attend all of them.`
                 : "No peripheral latency: the right half attends every subrated event."
@@ -447,7 +447,7 @@ function DongleCard({ saved }: { saved: DonglePower }) {
   return (
     <Card
       title="USB dongle"
-      subtitle="With all tiers off, the dongle always listens. The first key has no added delay, and the dongle keeps looking for sleeping halves. Save to Flash to keep changes."
+      subtitle="Turn on a tier to let the dongle rest when idle. With all off, it always listens, so the first key has no added delay. Save to Flash to keep changes."
       actions={
         <>
           <Button size="sm" variant="ghost" disabled={eq(draft, DEFAULT_DONGLE_POWER)} onClick={() => setDraft(DEFAULT_DONGLE_POWER)}>Load defaults</Button>
@@ -537,7 +537,7 @@ function TierControls({ policy, target, set, live, errors }: {
                   sliderMax={short ? 64 : 128}
                   suffix="×"
                   hint={target === "halves"
-                    ? `Checks in every ${interval}. Keys are still sent at once.`
+                    ? `At ×${policy[factor]}, an idle half listens every ${interval}. It still sends keys at once.`
                     : `Up to ${interval} of delay on the first key.`}
                 />
               )}

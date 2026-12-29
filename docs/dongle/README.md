@@ -30,7 +30,7 @@ The dongle and the halves save power separately, on the configurator's **Power**
 - **Dongle:** always on unless you turn on its short idle, deep idle or sleep. While it is on, it hears the first key after a pause at once and keeps looking for halves that are asleep.
 - **Halves:** short idle after 2 seconds, deep idle after 15 seconds and sleep after an hour, each of which can be changed or turned off. Both halves share these settings. A key wakes a sleeping half, which then takes a moment to reconnect.
 
-The sleep key puts only the halves to sleep while the dongle's own sleep is off.
+The sleep key puts only the halves to sleep. The dongle turns off with them only if its own sleep is on and no computer is connected over USB.
 
 ## Parts
 

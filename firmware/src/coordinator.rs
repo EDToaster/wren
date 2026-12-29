@@ -139,7 +139,9 @@ fn send_host_cmd(cmd: HostCmd) {
     }
 }
 fn sync_peer(slot: usize, policy: &PowerPolicy) {
-    // Replace stale policy hints atomically; this is the only sender.
+    // Replace stale policy hints atomically. A sleep command lost here is
+    // sent again by `SatellitePower::tick`, or not waited for by a central
+    // that turns off.
     SPLIT_CMD[slot].clear();
     command(
         slot,
@@ -469,11 +471,13 @@ impl Central<'_> {
                 SystemEvent::Bootloader(target) => {
                     reboot_to_bootloader(target.unwrap_or(LOCAL), self.links);
                 }
-                // Only the halves of a dongle that stays on.
+                // Only the halves of a dongle that stays on. Like its idle
+                // timer, the key leaves one with a USB computer on.
                 SystemEvent::SleepNow
-                    if cfg!(feature = "dongle") && !self.policy().sleep_enabled() =>
+                    if cfg!(feature = "dongle")
+                        && (!self.policy().sleep_enabled() || self.power.usb_connected()) =>
                 {
-                    self.halves.slept();
+                    self.halves.slept(t);
                     sleep_halves(self.links);
                 }
                 SystemEvent::SleepNow => {
@@ -517,7 +521,7 @@ impl Central<'_> {
         }
         self.ack[i] = false;
         if up {
-            self.halves.on_activity(t);
+            self.halves.on_link(t, &self.config.power_policy);
             sync_peer(i, &self.config.power_policy);
         } else {
             // BLE hosts stop showing a stale level, as with ZMK.
