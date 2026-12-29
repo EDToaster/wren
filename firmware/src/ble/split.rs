@@ -34,7 +34,10 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use heapless::Vec;
 use trouble_host::prelude::*;
 use wren_core::split_link::{RetryBackoff, SECURITY_RETRY_FOR_MS, SECURITY_RETRY_MS};
-use wren_core::{Admission, AdvMode, BondVerdict, ScanMode, bond_admits, bond_verdict, slot_open};
+use wren_core::{
+    Admission, AdvMode, BondVerdict, MAX_SUBRATE_SPAN, SPLIT_LATENCY, ScanMode, SplitPace,
+    bond_admits, bond_verdict, slot_open,
+};
 use wren_protocol::{
     SplitCentralCommand, SplitPeripheralEvent, decode_split_command, decode_split_event,
     encode_split_command, encode_split_event, key_batches, reconcile_key_batch, uuid,
@@ -81,13 +84,6 @@ const SUPERVISION_TIMEOUT: Duration = Duration::from_secs(6);
 /// Bounds of the supervision timeout of a subrated link.
 const MIN_SUBRATED_SUPERVISION_MS: u32 = 4_000;
 const MAX_SUPERVISION_MS: u32 = 32_000;
-/// Product of subrate factor and (peripheral latency + 1) a link may have
-/// (Core 6.0 Vol 4 Part E 7.8.123).
-const MAX_SUBRATE_SPAN: u16 = 500;
-/// Peripheral latency of the split link. Only central-to-peripheral
-/// commands wait for it: a half with a key event to send transmits in the
-/// next event regardless, but an idle half may sleep through four events.
-const SPLIT_LATENCY: u16 = 4;
 
 /// Bounds for one-shot waits. None of these is a polling period.
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -108,10 +104,10 @@ const NOTIFY_HOLD: Duration = Duration::from_millis(10);
 const BATCH: usize = 8;
 /// Slack on top of the time a subrate procedure needs before it is retried.
 const SUBRATE_SETTLE_MARGIN: Duration = Duration::from_millis(100);
-/// Longest pause between attempts at a subrate the link has not reached.
+/// Longest pause between attempts at a pace the link has not reached.
 const MAX_SUBRATE_BACKOFF: Duration = Duration::from_secs(10);
-/// Requests at one latency that the controller accepted but the link never
-/// reached (or that were refused) before moving on: from latency 4 to 0,
+/// Requests that the controller accepted but the link never reached (or
+/// that were refused) before moving on to the next [`SplitPace::attempt`],
 /// then to backing off.
 const TIER_ATTEMPTS: u8 = 3;
 /// Pause before a request the controller turned down because another link
@@ -1002,23 +998,30 @@ async fn connector<'a>(
         return;
     };
     let mut radio = stack.central();
-    let mut mode = scan_rx.get().await;
+    let mut search = scan_rx.get().await;
     let mut backoff = RetryBackoff::new();
     loop {
         let mut known = Vec::<Address, SLOTS>::new();
         let mut wanted = 0u8;
+        let (mut paired, mut open) = (false, false);
         for (index, slot) in slots.iter().enumerate() {
             if slot.busy.get() {
                 continue;
             }
             match slot.peer.get() {
-                Some(addr) => {
+                Some(addr) if search.paired != ScanMode::Stopped => {
                     let _ = known.push(addr);
                     wanted |= 0x10 << index;
+                    paired = true;
                 }
-                None => wanted |= 1 << index,
+                None if search.open != ScanMode::Stopped => {
+                    wanted |= 1 << index;
+                    open = true;
+                }
+                _ => {}
             }
         }
+        let mode = search.mode(paired, open);
         let attempt = async {
             let Some((interval, window)) = scan_timing(mode).filter(|_| wanted != 0) else {
                 return core::future::pending().await;
@@ -1079,12 +1082,12 @@ async fn connector<'a>(
                 if let Either::Second(next) =
                     select(Timer::after(pause(&mut backoff)), scan_rx.changed()).await
                 {
-                    mode = next;
+                    search = next;
                 }
             }
             Either3::Second(next) => {
                 WANTED.store(0, Ordering::Relaxed);
-                mode = next;
+                search = next;
             }
             Either3::Third(()) => WANTED.store(0, Ordering::Relaxed),
         }
@@ -1145,8 +1148,7 @@ async fn slot_task<'a>(
     freed: &Signal<NoopRawMutex, ()>,
 ) {
     let id = index as u8;
-    let (Some(mut tx_rx), Some(mut subrate_rx)) =
-        (bus::SPLIT_TX.receiver(), bus::SUBRATE.receiver())
+    let (Some(mut tx_rx), Some(mut pace_rx)) = (bus::SPLIT_TX.receiver(), bus::PACE.receiver())
     else {
         return;
     };
@@ -1186,7 +1188,7 @@ async fn slot_task<'a>(
             slot,
             &mut guard,
             &mut tx_rx,
-            &mut subrate_rx,
+            &mut pace_rx,
             &conn,
         )
         .await;
@@ -1209,7 +1211,7 @@ async fn central_link(
     slot: &Slot<'_>,
     guard: &mut Guard,
     tx_rx: &mut StateRx<i8>,
-    subrate_rx: &mut StateRx<u16>,
+    pace_rx: &mut StateRx<SplitPace>,
     conn: &Conn<'_>,
 ) -> bool {
     if !guard.begin(conn) {
@@ -1223,6 +1225,9 @@ async fn central_link(
     let recheck = Signal::<NoopRawMutex, ()>::new();
     // Raised when the controller reports a completed subrate change.
     let subrated = Signal::<NoopRawMutex, ()>::new();
+    // The latency the link runs at; the stack does not keep it for a
+    // subrated link.
+    let link_latency = Cell::new(SPLIT_LATENCY);
     let up = Cell::new(false);
 
     let events = async {
@@ -1247,6 +1252,7 @@ async fn central_link(
                 }) => {
                     params_diag(id, conn_interval, peripheral_latency, supervision_timeout);
                     mtu_diag(id, conn);
+                    link_latency.set(peripheral_latency);
                     // The stack resets its subrate factor to 1 on a
                     // parameter change; let the reconciler look again.
                     subrated.signal(());
@@ -1264,6 +1270,7 @@ async fn central_link(
                         continuation_number,
                         supervision_timeout,
                     );
+                    link_latency.set(peripheral_latency);
                     subrated.signal(());
                 }
                 _ => {}
@@ -1411,27 +1418,21 @@ async fn central_link(
             let control = async {
                 let dbm = tx_rx.get().await;
                 set_tx_power(stack, conn.handle().raw(), dbm).await;
-                let mut subrate = Subrate::new(id, subrate_rx.get().await);
+                let mut subrate = Subrate::new(id, pace_rx.get().await);
                 loop {
-                    let wait = subrate.step(stack, conn).await;
+                    let wait = subrate.step(stack, conn, link_latency.get()).await;
                     let pause = async {
                         match wait {
                             Some(pause) => Timer::after(pause).await,
                             None => core::future::pending().await,
                         }
                     };
-                    match select4(
-                        tx_rx.changed(),
-                        subrate_rx.changed(),
-                        subrated.wait(),
-                        pause,
-                    )
-                    .await
+                    match select4(tx_rx.changed(), pace_rx.changed(), subrated.wait(), pause).await
                     {
                         Either4::First(dbm) => {
                             set_tx_power(stack, conn.handle().raw(), dbm).await;
                         }
-                        Either4::Second(factor) => subrate.want(factor),
+                        Either4::Second(pace) => subrate.want(pace),
                         // Converged or not, `step` checks what the link has.
                         Either4::Third(()) | Either4::Fourth(()) => {}
                     }
@@ -1501,21 +1502,22 @@ fn count_retry(slot: u8) {
     });
 }
 
-/// Drives a link's subrate factor to the coordinator's wish and keeps it
-/// there. A request is only a proposal: the peer may take its time, refuse,
+/// Drives a link's subrate factor and peripheral latency to the
+/// coordinator's wish and keeps them there. A request is only a proposal: the peer may take its time, refuse,
 /// or the controller may be busy with another procedure, so every outcome is
 /// checked against what the link reports, and a request still in flight is
 /// never mistaken for convergence.
 struct Subrate {
     /// Split slot, for diagnostics.
     slot: u8,
-    /// The factor the coordinator wants.
-    desired: u16,
-    /// The factor last requested, and when it should have been realized.
-    in_flight: Option<(u16, Instant)>,
-    /// Peripheral latency requests carry; drops to 0 if 4 does not work.
-    latency: u16,
-    /// Attempts at the current latency without reaching `desired`.
+    /// The pace the coordinator wants.
+    desired: SplitPace,
+    /// The factor and latency last requested, and when they should have been
+    /// realized.
+    in_flight: Option<((u16, u16), Instant)>,
+    /// Which [`SplitPace::attempt`] of `desired` is being tried.
+    tier: u8,
+    /// Requests at the current tier without reaching it.
     attempts: u8,
     /// Consecutive requests turned down as busy.
     busy: u8,
@@ -1527,12 +1529,12 @@ struct Subrate {
 }
 
 impl Subrate {
-    fn new(slot: u8, desired: u16) -> Self {
+    fn new(slot: u8, desired: SplitPace) -> Self {
         Self {
             slot,
             desired,
             in_flight: None,
-            latency: SPLIT_LATENCY,
+            tier: 0,
             attempts: 0,
             busy: 0,
             exhausted: false,
@@ -1540,56 +1542,82 @@ impl Subrate {
         }
     }
 
-    fn want(&mut self, factor: u16) {
-        if factor != self.desired {
-            self.desired = factor;
-            self.latency = SPLIT_LATENCY;
+    fn want(&mut self, pace: SplitPace) {
+        if pace != self.desired {
+            self.desired = pace;
+            self.tier = 0;
             self.attempts = 0;
             self.exhausted = false;
         }
     }
 
-    /// Requests the desired factor unless the link has it and nothing else
-    /// is in flight. Returns how long to wait before checking again, or
+    /// The arguments for the current tier, on a link with the given interval.
+    fn args(&self, interval_us: u32) -> (u16, u16, u16, u32) {
+        let (factor, latency) = self
+            .desired
+            .attempt(self.tier)
+            .unwrap_or((self.desired.fallback, 0));
+        subrate_args(interval_us, factor, latency)
+    }
+
+    /// Whether there is another tier, having moved on to it.
+    fn next_tier(&mut self) -> bool {
+        let more = self.desired.attempt(self.tier + 1).is_some();
+        if more {
+            self.tier += 1;
+            self.attempts = 0;
+        }
+        more
+    }
+
+    /// Requests the desired pace unless the link has it and nothing else
+    /// is in flight. `latency` is what the link runs at now. Returns how long to wait before checking again, or
     /// `None` once there is nothing left to do until a wish or link change.
-    async fn step(&mut self, stack: &BleStack<'_>, conn: &Conn<'_>) -> Option<Duration> {
+    async fn step(
+        &mut self,
+        stack: &BleStack<'_>,
+        conn: &Conn<'_>,
+        latency: u16,
+    ) -> Option<Duration> {
         if self.unsupported || self.exhausted {
             return None;
         }
         // The link may run at a longer interval than was asked for.
         let interval = conn.params().conn_interval.max(split_interval());
         let interval_us = interval.as_micros() as u32;
-        let current = conn.subrating_params().map_or(1, |p| p.subrate_factor);
-        let mut args = subrate_args(interval_us, self.desired, self.latency);
+        let current = (
+            conn.subrating_params().map_or(1, |p| p.subrate_factor),
+            latency,
+        );
+        let mut args = self.args(interval_us);
+        let target = (args.0, args.2);
         // Kept until a new request is accepted: a request the controller
         // turns down as busy leaves the old one in flight.
         let earlier = self.in_flight;
         if let Some((requested, due)) = earlier {
             let now = Instant::now();
-            if requested == args.0 && current == requested {
+            if requested == target && current == requested {
                 // Confirmed by the link.
                 self.in_flight = None;
                 self.attempts = 0;
                 return None;
             }
-            if requested == args.0 && now < due {
+            if requested == target && now < due {
                 return Some(due - now);
             }
-            if requested == args.0 {
+            if requested == target {
                 // Accepted, but never realized within its bound.
                 count_retry(self.slot);
             }
-            // Otherwise the wish changed under it: ask for the new factor
+            // Otherwise the wish changed under it: ask for the new pace
             // now, rather than waiting for the old one to land.
-        } else if current == args.0 {
+        } else if current == target {
             self.attempts = 0;
             return None;
         }
         if self.attempts >= TIER_ATTEMPTS {
-            if self.latency > 0 {
-                self.latency = 0;
-                self.attempts = 0;
-                args = subrate_args(interval_us, self.desired, 0);
+            if self.next_tier() {
+                args = self.args(interval_us);
             } else if args.0 > 1 {
                 self.exhausted = true;
                 return None;
@@ -1611,13 +1639,13 @@ impl Subrate {
             ))
             .await;
         // The procedure takes a few subrated events at the larger of the
-        // old and new factors, each of which the peer may skip up to its
-        // latency.
-        let slowest = u32::from(factor.max(current)) * (u32::from(latency) + 1);
+        // old and new paces, counting those the peer may skip.
+        let span = |(factor, latency)| u32::from(factor) * (u32::from(latency) + 1);
+        let slowest = span((factor, latency)).max(span(current));
         let settle = interval * 3 * slowest + SUBRATE_SETTLE_MARGIN;
         match result {
             Ok(()) => {
-                self.in_flight = Some((factor, Instant::now() + settle));
+                self.in_flight = Some(((factor, latency), Instant::now() + settle));
                 self.attempts = self.attempts.saturating_add(1);
                 self.busy = 0;
                 Some(settle)
@@ -1641,9 +1669,7 @@ impl Subrate {
                 let refused = e == bt_hci::param::Error::INVALID_HCI_PARAMETERS
                     || e == bt_hci::param::Error::UNSUPPORTED
                     || e == bt_hci::param::Error::UNSUPPORTED_LMP_LL_PARAMETER_VALUE;
-                if refused && self.latency > 0 {
-                    self.latency = 0;
-                    self.attempts = 0;
+                if refused && self.next_tier() {
                     return Some(Duration::from_ticks(0));
                 }
                 self.attempts = self.attempts.saturating_add(1);

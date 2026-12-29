@@ -9,6 +9,7 @@ import {
   type Components,
   type DeviceInfo,
   type DisplaySettings,
+  type DonglePower,
   type HoldTapProfile,
   type LinkDiagnostics,
   type DeviceStatus,
@@ -51,6 +52,7 @@ export interface DeviceConfig {
   profiles: HoldTapProfile[];
   combos: ComboDef[];
   power: PowerPolicy;
+  donglePower: DonglePower | null;
   local: Component | null;
   display: Awaited<ReturnType<WrenClient["display"]>> | null;
 }
@@ -91,6 +93,7 @@ export interface DeviceState {
   setKey(layer: number, index: number, action: Action): Promise<boolean>;
   setProfile(p: HoldTapProfile): Promise<boolean>;
   setCombo(c: ComboDef): Promise<boolean>;
+  setDonglePower(p: DonglePower): Promise<boolean>;
   setPower(p: PowerPolicy): Promise<boolean>;
   refreshDisplay(): Promise<void>;
   setDisplay(base: DisplaySettings, draft: DisplaySettings): Promise<boolean>;
@@ -130,7 +133,7 @@ function makeTransport(kind: TransportKind, pick: PickDevice): WrenTransport {
     case "ble":
       return new WebBleTransport();
     case "mock":
-      return new MockWrenTransport({ latencyMs: 6 });
+      return new MockWrenTransport({ latencyMs: 6, dongle: new URLSearchParams(location.search).get("mock") !== "left" });
   }
 }
 
@@ -158,7 +161,7 @@ async function optionalRead<T>(request: Promise<T>): Promise<T | null> {
 
 async function loadConfig(client: WrenClient, onProgress: (p: number) => void): Promise<DeviceConfig> {
   const info = await client.deviceInfo();
-  const total = info.layer_count + info.hold_tap_profile_count + info.combo_count + 3;
+  const total = info.layer_count + info.hold_tap_profile_count + info.combo_count + 4;
   let done = 0;
   const tick = () => onProgress(++done / total);
   const layers: Action[][] = [];
@@ -180,9 +183,11 @@ async function loadConfig(client: WrenClient, onProgress: (p: number) => void): 
   tick();
   const components = await optionalRead(client.components());
   tick();
+  const donglePower = components?.local === "Dongle" ? await optionalRead(client.donglePower()) : null;
+  tick();
   const display = await optionalRead(client.display());
   tick();
-  return { info, layers, profiles, combos, power, local: components?.local ?? null, display };
+  return { info, layers, profiles, combos, power, donglePower, local: components?.local ?? null, display };
 }
 
 export function DeviceProvider({ children }: { children: ReactNode }) {
@@ -357,6 +362,11 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     [mutate],
   );
 
+  const setDonglePower = useCallback(
+    (p: DonglePower) => mutate((c) => c.setDonglePower(p), () => setConfig((cfg) => cfg && { ...cfg, donglePower: p })),
+    [mutate],
+  );
+
   const setPower = useCallback(
     (p: PowerPolicy) => mutate((c) => c.setPowerPolicy(p), () => setConfig((cfg) => cfg && { ...cfg, power: p })),
     [mutate],
@@ -491,6 +501,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     setProfile,
     setCombo,
     setPower,
+    setDonglePower,
     refreshDisplay,
     setDisplay,
     setOutputMode,

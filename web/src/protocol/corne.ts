@@ -9,7 +9,7 @@
  */
 import { CORNE_KEY_COUNT, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_LAYERS, MOD_LSHIFT, PROTOCOL_VERSION } from "./constants";
 import { kc } from "./keycodes";
-import type { Action, ComboDef, Component, DeviceInfo, HoldTapProfile, PowerPolicy } from "./types";
+import type { Action, ComboDef, Component, DeviceInfo, DonglePower, HoldTapProfile, PowerPolicy } from "./types";
 
 // ---- Action shorthands -----------------------------------------------------
 export const KP = (name: string, mods = 0): Action => ({ kind: "Key", code: kc(name), mods });
@@ -166,6 +166,14 @@ export function blankCombo(id: number): ComboDef {
 export function defaultCombos(): ComboDef[] {
   return Array.from({ length: MAX_COMBOS }, (_, i) => blankCombo(i));
 }
+
+export const DEFAULT_DONGLE_POWER: Readonly<DonglePower> = Object.freeze({
+  short_idle_ms: 0,
+  deep_idle_ms: 0,
+  sleep_timeout_ms: 0,
+  short_idle_subrate: 4,
+  deep_idle_subrate: 16,
+});
 
 export const DEFAULT_POWER_POLICY: Readonly<PowerPolicy> = Object.freeze({
   short_idle_ms: 2_000,

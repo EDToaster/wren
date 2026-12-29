@@ -28,9 +28,9 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 use wren_protocol::{
-    Action, CodecError, ComboDef, ComboKeys, DisplaySettings, HoldTapProfile, LayerKeys,
-    MAX_BT_PROFILES, MAX_COMBO_KEYS, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_KEYS, MAX_LAYERS,
-    PROTOCOL_VERSION, PowerPolicy, RpcError,
+    Action, CodecError, ComboDef, ComboKeys, DisplaySettings, DonglePower, HoldTapProfile,
+    LayerKeys, MAX_BT_PROFILES, MAX_COMBO_KEYS, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_KEYS,
+    MAX_LAYERS, PROTOCOL_VERSION, PowerPolicy, RpcError,
 };
 
 use crate::corne::{
@@ -115,6 +115,9 @@ pub struct DynamicConfig {
     /// are stored.
     #[serde(skip)]
     pub display: DisplaySettings,
+    /// The dongle's own idle tiers, stored apart like the display settings.
+    #[serde(skip)]
+    pub dongle_power: DonglePower,
 }
 
 impl Default for DynamicConfig {
@@ -196,6 +199,7 @@ impl DynamicConfig {
             combos,
             power_policy: PowerPolicy::DEFAULT,
             display: DisplaySettings::default(),
+            dongle_power: DonglePower::DEFAULT,
         }
     }
 
@@ -411,6 +415,7 @@ impl DynamicConfig {
             self.validate_combo(combo)?;
         }
         validate_power_policy(&self.power_policy)?;
+        validate_dongle_power(&self.dongle_power)?;
         validate_display(&self.display)
     }
 
@@ -453,6 +458,19 @@ impl DynamicConfig {
     ///   trailing bytes.
     /// - [`ConfigError::Invalid`] if [`DynamicConfig::validate`] fails.
     pub fn decode(bytes: &[u8]) -> Result<Self, ConfigError> {
+        let mut config = Self::corne_default();
+        config.decode_from(bytes)?;
+        Ok(config)
+    }
+
+    /// [`DynamicConfig::decode`] into `self`, which any error leaves alone.
+    /// Takes less stack than returning the config.
+    ///
+    /// # Errors
+    ///
+    /// As for [`DynamicConfig::decode`].
+    #[inline(never)]
+    pub fn decode_from(&mut self, bytes: &[u8]) -> Result<(), ConfigError> {
         // The version is the first field, so it can be checked before the
         // rest of a possibly incompatible schema is parsed.
         let (found, _) = postcard::take_from_bytes::<u16>(bytes)
@@ -466,7 +484,8 @@ impl DynamicConfig {
             return Err(ConfigError::Codec(CodecError::TrailingBytes));
         }
         config.validate().map_err(ConfigError::Invalid)?;
-        Ok(config)
+        *self = config;
+        Ok(())
     }
 }
 
@@ -545,8 +564,8 @@ pub fn validate_action(action: &Action) -> Result<(), RpcError> {
 ///   [`ALLOWED_TX_POWER_DBM`].
 /// - `short_idle_subrate` and `deep_idle_subrate` are within
 ///   [`MIN_SUBRATE`]`..=`[`MAX_SUBRATE`].
-/// - `short_idle_ms < deep_idle_ms`, and `deep_idle_ms < sleep_timeout_ms`
-///   unless `sleep_timeout_ms` is 0 (sleep disabled).
+/// - `short_idle_ms`, `deep_idle_ms` and `sleep_timeout_ms` increase in that
+///   order, not counting those that are 0 (tier disabled).
 /// - `debounce_press_ms <= `[`MAX_DEBOUNCE_PRESS_MS`] and
 ///   `debounce_release_ms <= `[`MAX_DEBOUNCE_RELEASE_MS`].
 /// - `battery_report_interval_s >= `[`MIN_BATTERY_REPORT_INTERVAL_S`].
@@ -556,14 +575,17 @@ pub fn validate_action(action: &Action) -> Result<(), RpcError> {
 /// [`RpcError::InvalidParameter`] if any rule is violated.
 pub fn validate_power_policy(policy: &PowerPolicy) -> Result<(), RpcError> {
     let tx_power_ok = |dbm: i8| ALLOWED_TX_POWER_DBM.contains(&dbm);
-    let subrate_ok = |factor: u16| (MIN_SUBRATE..=MAX_SUBRATE).contains(&factor);
 
     let valid = tx_power_ok(policy.split_tx_power_dbm)
         && tx_power_ok(policy.host_tx_power_dbm)
-        && subrate_ok(policy.short_idle_subrate)
-        && subrate_ok(policy.deep_idle_subrate)
-        && policy.short_idle_ms < policy.deep_idle_ms
-        && (!policy.sleep_enabled() || policy.deep_idle_ms < policy.sleep_timeout_ms)
+        && tiers_ok(
+            [
+                policy.short_idle_ms,
+                policy.deep_idle_ms,
+                policy.sleep_timeout_ms,
+            ],
+            [policy.short_idle_subrate, policy.deep_idle_subrate],
+        )
         && policy.debounce_press_ms <= MAX_DEBOUNCE_PRESS_MS
         && policy.debounce_release_ms <= MAX_DEBOUNCE_RELEASE_MS
         && policy.battery_report_interval_s >= MIN_BATTERY_REPORT_INTERVAL_S;
@@ -573,6 +595,37 @@ pub fn validate_power_policy(policy: &PowerPolicy) -> Result<(), RpcError> {
     } else {
         Err(RpcError::InvalidParameter)
     }
+}
+
+/// Checks a [`DonglePower`] by the same rules as the tiers in
+/// [`validate_power_policy`].
+///
+/// # Errors
+///
+/// [`RpcError::InvalidParameter`] if any rule is violated.
+pub fn validate_dongle_power(power: &DonglePower) -> Result<(), RpcError> {
+    tiers_ok(
+        [
+            power.short_idle_ms,
+            power.deep_idle_ms,
+            power.sleep_timeout_ms,
+        ],
+        [power.short_idle_subrate, power.deep_idle_subrate],
+    )
+    .then_some(())
+    .ok_or(RpcError::InvalidParameter)
+}
+
+/// Whether the enabled (nonzero) idle times increase and the subrate factors
+/// are in range.
+fn tiers_ok(times_ms: [u32; 3], subrates: [u16; 2]) -> bool {
+    times_ms
+        .into_iter()
+        .filter(|&ms| ms != 0)
+        .is_sorted_by(|a, b| a < b)
+        && subrates
+            .iter()
+            .all(|factor| (MIN_SUBRATE..=MAX_SUBRATE).contains(factor))
 }
 
 /// Checks [`DisplaySettings`] apart from the screen index, which only the

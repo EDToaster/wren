@@ -30,7 +30,7 @@ export function describeRequest(req: RpcRequest): string {
   if (kind === "SetKey") return `SetKey L${req.layer} #${req.key_index} ${req.action.kind}`;
   if (kind === "SetHoldTapProfile") return `SetHoldTapProfile id=${req.profile.id}`;
   if (kind === "SetCombo") return `SetCombo id=${req.combo.id}`;
-  if (kind === "SetPowerPolicy") return "SetPowerPolicy";
+  if (kind === "SetPowerPolicy" || kind === "SetDonglePower") return kind;
   return `${kind} ${keys.map((k) => `${k}=${String((rest as Record<string, unknown>)[k])}`).join(" ")}`;
 }
 

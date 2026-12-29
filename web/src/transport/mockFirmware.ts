@@ -5,8 +5,10 @@
  * diagnostics.
  */
 import {
+  halfCheckInEvents,
   BATTERY_UNKNOWN,
   isConnected,
+  DEFAULT_DONGLE_POWER,
   DEFAULT_POWER_POLICY,
   MOCK_DEVICE_INFO,
   defaultCombos,
@@ -15,6 +17,7 @@ import {
   validateAction,
   validateCombo,
   validateHoldTapProfile,
+  validateDonglePower,
   validatePowerPolicy,
   type Action,
   type ComboDef,
@@ -22,6 +25,7 @@ import {
   type DeviceInfo,
   type DeviceLimits,
   type DisplaySettings,
+  type DonglePower,
   type HoldTapProfile,
   type HostLinkDiag,
   type LinkDiagnostics,
@@ -40,6 +44,7 @@ export interface DynamicConfig {
   profiles: HoldTapProfile[];
   combos: ComboDef[];
   power: PowerPolicy;
+  donglePower: DonglePower;
   display: DisplaySettings;
 }
 
@@ -49,6 +54,7 @@ export function defaultDynamicConfig(): DynamicConfig {
     profiles: defaultHoldTapProfiles(),
     combos: defaultCombos(),
     power: { ...DEFAULT_POWER_POLICY },
+    donglePower: { ...DEFAULT_DONGLE_POWER },
     display: {
       screen: 0, brightness_pct: 80, off_after_min: 10,
       host_names: ["", "", "", "", ""],
@@ -63,12 +69,16 @@ function cloneConfig(c: DynamicConfig): DynamicConfig {
     profiles: c.profiles.map((p) => ({ ...p })),
     combos: c.combos.map((x) => ({ ...x, keys: [...x.keys], action: { ...x.action } })),
     power: { ...c.power },
+    donglePower: { ...c.donglePower },
     display: structuredClone(c.display),
   };
 }
 
 export interface MockFirmwareOptions {
   now?: () => number;
+  /** Default demo has a USB dongle. Set false for a left-central keyboard. */
+  dongle?: boolean;
+  legacyDonglePower?: boolean;
   /** Simulate the activity-driven power state machine (default true). */
   simulatePower?: boolean;
   /**
@@ -164,6 +174,8 @@ export class MockFirmware {
   private readonly now: () => number;
   private readonly bootAt: number;
   private lastActivity: number;
+  private readonly dongle: boolean;
+  private readonly legacyDonglePower: boolean;
   private readonly simulatePower: boolean;
   private readonly legacyDiagnostics: MockFirmwareOptions["legacyDiagnostics"];
   private readonly legacyReconnect: MockFirmwareOptions["legacyReconnect"];
@@ -182,6 +194,8 @@ export class MockFirmware {
     this.bootAt = this.now();
     this.lastActivity = this.bootAt;
     this.accountedAt = this.bootAt;
+    this.dongle = opts.dongle ?? true;
+    this.legacyDonglePower = opts.legacyDonglePower ?? false;
     this.simulatePower = opts.simulatePower ?? true;
     this.legacyDiagnostics = opts.legacyDiagnostics;
     this.legacyReconnect = opts.legacyReconnect ?? opts.legacyDiagnostics;
@@ -225,9 +239,9 @@ export class MockFirmware {
       return;
     }
     const p = this.ram.power;
-    const shortAt = this.lastActivity + p.short_idle_ms;
-    const deepAt = this.lastActivity + p.deep_idle_ms;
-    const sleepAt = p.sleep_timeout_ms === 0 ? Infinity : this.lastActivity + p.sleep_timeout_ms;
+    const sleepAt = p.sleep_timeout_ms ? this.lastActivity + p.sleep_timeout_ms : Infinity;
+    const deepAt = p.deep_idle_ms ? this.lastActivity + p.deep_idle_ms : sleepAt;
+    const shortAt = p.short_idle_ms ? this.lastActivity + p.short_idle_ms : deepAt;
     const overlap = (start: number, end: number) => Math.max(0, Math.min(now, end) - Math.max(from, start));
     c.activeMs = add(c.activeMs, overlap(-Infinity, shortAt));
     c.shortIdleMs = add(c.shortIdleMs, overlap(shortAt, deepAt));
@@ -243,37 +257,48 @@ export class MockFirmware {
     const idle = this.now() - this.lastActivity;
     const p = this.ram.power;
     if (p.sleep_timeout_ms !== 0 && idle >= p.sleep_timeout_ms) return "CoordinatedSleep";
-    if (idle >= p.deep_idle_ms) return "DeepIdle";
-    if (idle >= p.short_idle_ms) return "ShortIdle";
+    if (p.deep_idle_ms && idle >= p.deep_idle_ms) return "DeepIdle";
+    if (p.short_idle_ms && idle >= p.short_idle_ms) return "ShortIdle";
     return "Active";
+  }
+
+  private idleFactor(p: DonglePower): number {
+    if (!this.simulatePower) return 1;
+    const idle = this.now() - this.lastActivity;
+    if (p.deep_idle_ms && idle >= p.deep_idle_ms) return p.deep_idle_subrate;
+    if (p.short_idle_ms && idle >= p.short_idle_ms) return p.short_idle_subrate;
+    return 1;
+  }
+
+  // The mock always has a USB host, so dongle sleep cannot start.
+  private linkFactor(): number {
+    return this.idleFactor(this.dongle && !this.legacyDonglePower ? this.ram.donglePower : this.ram.power);
   }
 
   status(): LiveStatus {
     const power_state = this.powerState();
-    const p = this.ram.power;
-    const subrate = power_state === "ShortIdle" ? p.short_idle_subrate : power_state === "DeepIdle" ? p.deep_idle_subrate : 1;
     const minutes = (this.now() - this.bootAt) / 60_000;
     const usb = true;
     const { left, right } = this.components();
-    const split = left || right;
+    const split = (this.dongle && left) || right;
     return {
       power_state,
       output_mode: this.outputMode,
       usb_connected: usb,
-      ble_connected: power_state !== "CoordinatedSleep",
+      ble_connected: this.dongle || power_state !== "CoordinatedSleep",
       active_bt_profile: 0,
       split_connected: split,
       active_layer_mask: 0b001,
       central_battery_pct: left ? Math.max(0, 94 - Math.floor(minutes / 20)) : BATTERY_UNKNOWN,
       peripheral_battery_pct: right ? Math.max(0, 88 - Math.floor(minutes / 25)) : BATTERY_UNKNOWN,
-      split_subrate_factor: split ? subrate : 0,
+      split_subrate_factor: split ? this.linkFactor() : 0,
       config_dirty: this.dirty,
     };
   }
 
   components(): Components {
     const awake = this.powerState() !== "CoordinatedSleep";
-    return { local: "Dongle", left: awake && !this.leftInBootloader, right: awake && !this.rightInBootloader };
+    return { local: this.dongle ? "Dongle" : "Left", left: awake && !this.leftInBootloader, right: awake && !this.rightInBootloader };
   }
 
   diagnostics(): LinkDiagnostics {
@@ -281,17 +306,17 @@ export class MockFirmware {
     const state = this.powerState();
     const awake = state !== "CoordinatedSleep";
     const { left, right } = this.components();
-    const connected = left || right;
-    const p = this.ram.power;
-    const factor = state === "ShortIdle" ? p.short_idle_subrate : state === "DeepIdle" ? p.deep_idle_subrate : 1;
+    const connected = (this.dongle && left) || right;
+    const factor = this.linkFactor();
+    const latency = this.dongle && !this.legacyDonglePower ? Math.max(1, Math.floor(halfCheckInEvents(this.idleFactor(this.ram.power)) / factor)) - 1 : MOCK_SPLIT_PERIPHERAL_LATENCY;
     const c = this.counters;
     return {
       active_slot: 0,
-      hosts: MOCK_HOSTS.map((h) => ({ ...(awake ? h : NO_HOST) })),
+      hosts: MOCK_HOSTS.map((h) => ({ ...(this.dongle || awake ? h : NO_HOST) })),
       split: {
         connected,
         conn_interval_us: connected ? SPLIT_INTERVAL_US : 0,
-        peripheral_latency: connected ? MOCK_SPLIT_PERIPHERAL_LATENCY : 0,
+        peripheral_latency: connected ? latency : 0,
         supervision_timeout_ms: connected
           ? Math.min(SPLIT_MAX_SUPERVISION_MS, Math.max(SPLIT_SUPERVISION_MS, Math.round((SPLIT_INTERVAL_US * factor * 3) / 1000)))
           : 0,
@@ -336,7 +361,7 @@ export class MockFirmware {
     const lim = this.limits;
     // Read-only telemetry must not look like key activity, or reading it would
     // itself keep the simulated keyboard out of its idle tiers.
-    if (!["GetStatus", "GetStatusWithBattery", "Ping", "GetDiagnostics", "GetReconnectDiagnostics", "GetComponents", "GetDisplay"].includes(req.kind)) {
+    if (!["GetStatus", "GetStatusWithBattery", "Ping", "GetDiagnostics", "GetReconnectDiagnostics", "GetComponents", "GetDisplay", "GetPowerPolicy", "GetDonglePower"].includes(req.kind)) {
       this.touch();
     }
 
@@ -391,6 +416,15 @@ export class MockFirmware {
         this.dirty = true;
         return { kind: "Ok" };
       }
+      case "GetDonglePower":
+      case "SetDonglePower":
+        if (this.legacyDonglePower) return err("CodecError");
+        if (!this.dongle) return err("Unsupported");
+        if (req.kind === "GetDonglePower") return { kind: "DonglePower", policy: { ...this.ram.donglePower } };
+        if (validateDonglePower(req.policy).length) return err("InvalidParameter");
+        this.ram.donglePower = { ...req.policy };
+        this.dirty = true;
+        return { kind: "Ok" };
       case "GetPowerPolicy":
         return { kind: "PowerPolicy", policy: { ...this.ram.power } };
       case "SetPowerPolicy": {
@@ -400,8 +434,10 @@ export class MockFirmware {
         return { kind: "Ok" };
       }
       case "GetDisplay":
+        if (!this.dongle) return err("Unsupported");
         return { kind: "Display", screens: screens.length, settings: structuredClone(this.ram.display) };
       case "SetDisplay": {
+        if (!this.dongle) return err("Unsupported");
         const { screen, brightness_pct } = req.settings;
         if (screen >= screens.length || brightness_pct < 1 || brightness_pct > 100) return err("InvalidParameter");
         this.ram.display = structuredClone(req.settings);
@@ -418,14 +454,14 @@ export class MockFirmware {
         this.dirty = false;
         return { kind: "Ok" };
       case "SetOutputMode":
-        if (req.mode === "Auto") return err("Unsupported");
+        if (this.dongle && req.mode === "Auto") return err("Unsupported");
         this.outputMode = req.mode;
         return { kind: "Ok" };
       case "EnterBootloader":
         if (!isConnected(this.components(), req.component)) return err("NotConnected");
-        if (req.component === "Left") this.leftInBootloader = true;
+        if (req.component === this.components().local) this.rebootRequested = true;
+        else if (req.component === "Left") this.leftInBootloader = true;
         else if (req.component === "Right") this.rightInBootloader = true;
-        else this.rebootRequested = true;
         return { kind: "Ok" };
       case "GetComponents":
         return { kind: "Components", components: this.components() };

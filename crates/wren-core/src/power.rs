@@ -15,7 +15,10 @@
 //! | `Active` | any activity | 1 |
 //! | `ShortIdle` | `short_idle_ms` | `short_idle_subrate` |
 //! | `DeepIdle` | `deep_idle_ms` | `deep_idle_subrate` |
-//! | `CoordinatedSleep` | `sleep_timeout_ms` (0 disables it) | link closed, System OFF |
+//! | `CoordinatedSleep` | `sleep_timeout_ms` | link closed, System OFF |
+//!
+//! A time of 0 skips its tier. On a dongle these are the dongle's own tiers;
+//! the halves' are tracked by [`SatellitePower`](crate::SatellitePower).
 //!
 //! Activity is a key event on either half, or USB being plugged or
 //! unplugged. Only the central commands the subrate, and only while the
@@ -823,10 +826,8 @@ impl PowerManager {
             Phase::Running => {}
         }
         let idle_for = |ms: u32| self.last_activity_ms.saturating_add(u64::from(ms));
-        let tier = tier_rank(self.state);
         [
-            (tier < tier_rank(PowerState::ShortIdle)).then(|| idle_for(policy.short_idle_ms)),
-            (tier < tier_rank(PowerState::DeepIdle)).then(|| idle_for(policy.deep_idle_ms)),
+            next_idle_tier_ms(self.state, policy).map(idle_for),
             self.auto_sleep_allowed(policy)
                 .then(|| idle_for(policy.sleep_timeout_ms)),
             self.scan.deadline_ms(SCAN_WINDOWS),
@@ -974,15 +975,10 @@ impl PowerManager {
     /// The tier the idle time calls for.
     fn tier(&self, now_ms: u64, policy: &PowerPolicy) -> PowerState {
         let idle_ms = now_ms.saturating_sub(self.last_activity_ms);
-        let idle_for = |threshold_ms: u32| idle_ms >= u64::from(threshold_ms);
-        if self.auto_sleep_allowed(policy) && idle_for(policy.sleep_timeout_ms) {
+        if self.auto_sleep_allowed(policy) && idle_ms >= u64::from(policy.sleep_timeout_ms) {
             PowerState::CoordinatedSleep
-        } else if idle_for(policy.deep_idle_ms) {
-            PowerState::DeepIdle
-        } else if idle_for(policy.short_idle_ms) {
-            PowerState::ShortIdle
         } else {
-            PowerState::Active
+            idle_tier(idle_ms, policy)
         }
     }
 
@@ -1051,11 +1047,7 @@ impl PowerManager {
         }
         self.emit_radio_duty(out);
         if self.role == PowerRole::Central && self.split_connected {
-            let subrate = match tier {
-                PowerState::ShortIdle => policy.short_idle_subrate,
-                PowerState::DeepIdle => policy.deep_idle_subrate,
-                PowerState::Active | PowerState::CoordinatedSleep => 1,
-            };
+            let subrate = tier_subrate(tier, policy);
             if self.split_subrate != Some(subrate) {
                 self.split_subrate = Some(subrate);
                 push(out, PowerCommand::SetSplitSubrate(subrate));
@@ -1107,13 +1099,35 @@ impl PowerManager {
     }
 }
 
-/// Position of a tier in the idle progression.
-const fn tier_rank(state: PowerState) -> u8 {
+/// The tier short of sleep that `idle_ms` without activity calls for.
+pub(crate) fn idle_tier(idle_ms: u64, policy: &PowerPolicy) -> PowerState {
+    let reached = |ms: u32| ms != 0 && idle_ms >= u64::from(ms);
+    if reached(policy.deep_idle_ms) {
+        PowerState::DeepIdle
+    } else if reached(policy.short_idle_ms) {
+        PowerState::ShortIdle
+    } else {
+        PowerState::Active
+    }
+}
+
+/// The idle time at which the next enabled tier short of sleep follows
+/// `state`.
+pub(crate) fn next_idle_tier_ms(state: PowerState, policy: &PowerPolicy) -> Option<u32> {
+    let enabled = |ms: u32| (ms != 0).then_some(ms);
     match state {
-        PowerState::Active => 0,
-        PowerState::ShortIdle => 1,
-        PowerState::DeepIdle => 2,
-        PowerState::CoordinatedSleep => 3,
+        PowerState::Active => enabled(policy.short_idle_ms).or(enabled(policy.deep_idle_ms)),
+        PowerState::ShortIdle => enabled(policy.deep_idle_ms),
+        PowerState::DeepIdle | PowerState::CoordinatedSleep => None,
+    }
+}
+
+/// The split link subrate factor `policy` sets for `state`.
+pub(crate) const fn tier_subrate(state: PowerState, policy: &PowerPolicy) -> u16 {
+    match state {
+        PowerState::ShortIdle => policy.short_idle_subrate,
+        PowerState::DeepIdle => policy.deep_idle_subrate,
+        PowerState::Active | PowerState::CoordinatedSleep => 1,
     }
 }
 

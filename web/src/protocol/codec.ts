@@ -25,6 +25,7 @@ import {
   type ComboDef,
   type DeviceInfo,
   type DisplaySettings,
+  type DonglePower,
   type HoldTapProfile,
   type HostLinkDiag,
   type LinkDiagnostics,
@@ -210,12 +211,16 @@ export function readComboDef(r: R): ComboDef {
 
 // ---- PowerPolicy -----------------------------------------------------------
 
-export function writePowerPolicy(w: W, p: PowerPolicy): void {
+export function writeDonglePower(w: W, p: DonglePower): void {
   w.u32(p.short_idle_ms);
   w.u32(p.deep_idle_ms);
   w.u32(p.sleep_timeout_ms);
   w.u16(p.short_idle_subrate);
   w.u16(p.deep_idle_subrate);
+}
+
+export function writePowerPolicy(w: W, p: PowerPolicy): void {
+  writeDonglePower(w, p);
   w.i8(p.split_tx_power_dbm);
   w.i8(p.host_tx_power_dbm);
   w.u16(p.battery_report_interval_s);
@@ -223,13 +228,19 @@ export function writePowerPolicy(w: W, p: PowerPolicy): void {
   w.u8(p.debounce_release_ms);
 }
 
-export function readPowerPolicy(r: R): PowerPolicy {
+export function readDonglePower(r: R): DonglePower {
   return {
     short_idle_ms: r.u32(),
     deep_idle_ms: r.u32(),
     sleep_timeout_ms: r.u32(),
     short_idle_subrate: r.u16(),
     deep_idle_subrate: r.u16(),
+  };
+}
+
+export function readPowerPolicy(r: R): PowerPolicy {
+  return {
+    ...readDonglePower(r),
     split_tx_power_dbm: r.i8(),
     host_tx_power_dbm: r.i8(),
     battery_report_interval_s: r.u16(),
@@ -469,6 +480,7 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
     case "GetDeviceInfo":
     case "GetStatus":
     case "GetStatusWithBattery":
+    case "GetDonglePower":
     case "GetPowerPolicy":
     case "SaveConfig":
     case "ResetDefaults":
@@ -495,6 +507,9 @@ export function writeRpcRequest(w: W, req: RpcRequest): void {
     case "SetCombo":
       writeComboDef(w, req.combo);
       return;
+    case "SetDonglePower":
+      writeDonglePower(w, req.policy);
+      return;
     case "SetPowerPolicy":
       writePowerPolicy(w, req.policy);
       return;
@@ -520,6 +535,7 @@ export function readRpcRequest(r: R): RpcRequest {
     case "GetDeviceInfo":
     case "GetStatus":
     case "GetStatusWithBattery":
+    case "GetDonglePower":
     case "GetPowerPolicy":
     case "SaveConfig":
     case "ResetDefaults":
@@ -539,6 +555,8 @@ export function readRpcRequest(r: R): RpcRequest {
       return { kind, profile: readHoldTapProfile(r) };
     case "SetCombo":
       return { kind, combo: readComboDef(r) };
+    case "SetDonglePower":
+      return { kind, policy: readDonglePower(r) };
     case "SetPowerPolicy":
       return { kind, policy: readPowerPolicy(r) };
     case "SetDisplay":
@@ -578,6 +596,9 @@ export function writeRpcResponse(w: W, res: RpcResponse): void {
       return;
     case "Combo":
       writeComboDef(w, res.combo);
+      return;
+    case "DonglePower":
+      writeDonglePower(w, res.policy);
       return;
     case "PowerPolicy":
       writePowerPolicy(w, res.policy);
@@ -627,6 +648,8 @@ export function readRpcResponse(r: R): RpcResponse {
       return { kind, profile: readHoldTapProfile(r) };
     case "Combo":
       return { kind, combo: readComboDef(r) };
+    case "DonglePower":
+      return { kind, policy: readDonglePower(r) };
     case "PowerPolicy":
       return { kind, policy: readPowerPolicy(r) };
     case "Display":
@@ -769,6 +792,8 @@ export const encodeHoldTapProfile = (v: HoldTapProfile) => encodeWith(writeHoldT
 export const decodeHoldTapProfile = (b: Uint8Array) => decodeWith(readHoldTapProfile, b);
 export const encodeComboDef = (v: ComboDef) => encodeWith(writeComboDef, v);
 export const decodeComboDef = (b: Uint8Array) => decodeWith(readComboDef, b);
+export const encodeDonglePower = (v: DonglePower) => encodeWith(writeDonglePower, v);
+export const decodeDonglePower = (b: Uint8Array) => decodeWith(readDonglePower, b);
 export const encodePowerPolicy = (v: PowerPolicy) => encodeWith(writePowerPolicy, v);
 export const decodePowerPolicy = (b: Uint8Array) => decodeWith(readPowerPolicy, b);
 export const encodeDeviceInfo = (v: DeviceInfo) => encodeWith(writeDeviceInfo, v);

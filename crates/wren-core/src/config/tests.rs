@@ -5,14 +5,14 @@ use std::vec;
 use std::vec::Vec;
 
 use wren_protocol::{
-    Action, CodecError, ComboDef, ComboKeys, Component, HoldTapFlavor, HoldTapProfile, KeyCode,
-    MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_KEYS, MAX_LAYERS, Modifiers, PROTOCOL_VERSION,
+    Action, CodecError, ComboDef, ComboKeys, Component, DonglePower, HoldTapFlavor, HoldTapProfile,
+    KeyCode, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_KEYS, MAX_LAYERS, Modifiers, PROTOCOL_VERSION,
     PowerPolicy, RpcError,
 };
 
 use super::{
     ALLOWED_TX_POWER_DBM, ConfigError, DEFAULT_COMBO_TIMEOUT_MS, DynamicConfig, validate_action,
-    validate_power_policy,
+    validate_dongle_power, validate_power_policy,
 };
 
 // ---------------------------------------------------------------------
@@ -607,6 +607,16 @@ fn power_policy_ranges_are_enforced() {
             sleep_timeout_ms: 3,
             ..default
         },
+        // A disabled tier takes no part in the order.
+        PowerPolicy {
+            deep_idle_ms: 0,
+            ..default
+        },
+        PowerPolicy {
+            short_idle_ms: 0,
+            deep_idle_ms: 0,
+            ..default
+        },
         PowerPolicy {
             debounce_press_ms: 0,
             debounce_release_ms: 0,
@@ -660,6 +670,12 @@ fn power_policy_ranges_are_enforced() {
             short_idle_ms: 5_000,
             deep_idle_ms: 5_000,
             sleep_timeout_ms: 0,
+            ..default
+        },
+        // short_idle_ms < sleep_timeout_ms with deep idle disabled
+        PowerPolicy {
+            deep_idle_ms: 0,
+            sleep_timeout_ms: default.short_idle_ms,
             ..default
         },
         // deep_idle_ms < sleep_timeout_ms when sleep is enabled
@@ -784,9 +800,51 @@ fn used_layers_ends_at_the_highest_layer_with_a_key() {
 // ---------------------------------------------------------------------
 
 #[test]
-fn display_settings_stay_out_of_the_config_blob() {
+fn dongle_power_follows_the_same_rules() {
+    let off = DonglePower::DEFAULT;
+    assert_eq!(validate_dongle_power(&off), Ok(()));
+    let sleep_only = DonglePower {
+        sleep_timeout_ms: 60_000,
+        ..off
+    };
+    assert_eq!(validate_dongle_power(&sleep_only), Ok(()));
+
+    for power in [
+        DonglePower {
+            short_idle_ms: 60_000,
+            ..sleep_only
+        },
+        DonglePower {
+            short_idle_ms: 2,
+            deep_idle_ms: 1,
+            ..off
+        },
+        DonglePower {
+            short_idle_subrate: 0,
+            ..off
+        },
+        DonglePower {
+            deep_idle_subrate: 501,
+            ..off
+        },
+    ] {
+        let config = DynamicConfig {
+            dongle_power: power,
+            ..DynamicConfig::corne_default()
+        };
+        assert_eq!(
+            validate_dongle_power(&power),
+            Err(RpcError::InvalidParameter)
+        );
+        assert_eq!(config.validate(), Err(RpcError::InvalidParameter));
+    }
+}
+
+#[test]
+fn separately_stored_settings_stay_out_of_the_config_blob() {
     let mut config = DynamicConfig::corne_default();
     config.display.screen = 1;
+    config.dongle_power.deep_idle_ms = 1;
     let bytes = encode(&config);
     assert_eq!(bytes.len(), DynamicConfig::CORNE_DEFAULT_ENCODED_LEN);
     assert_eq!(
@@ -849,6 +907,7 @@ fn encoded_size_bounds_are_exact() {
             layer[..usize::from(key_count)].fill(widest_action);
         }
         let config = DynamicConfig {
+            dongle_power: DonglePower::DEFAULT,
             version: u16::MAX,
             key_count,
             layers,
