@@ -33,8 +33,9 @@ pub const fn line(raw: u32) -> i32 {
 /// One repaint, from its first piece to its last.
 #[derive(Clone, Copy, Debug)]
 pub struct Repaint {
-    left: i32,
     right: i32,
+    /// How long before the refresh reaches the right edge the writing has
+    /// to start.
     lines: i32,
     /// Whether the refresh is known to stay clear of the rest.
     clear: bool,
@@ -45,16 +46,15 @@ impl Repaint {
     /// A repaint of `pieces`, in the order they are written.
     pub fn new(pieces: impl Iterator<Item = Rect> + Clone) -> Self {
         let bounds = pieces.clone().reduce(Rect::union).unwrap_or_default();
-        // The refresh passes a piece before it passes the right edge, so a
-        // piece needs as much more room as it lies away from that edge.
+        // The refresh reaches a piece before it reaches the right edge, so
+        // the piece needs as much more room as it starts away from there.
         let (mut pixels, mut lines) = (0, 0);
         for (piece, n) in pieces.zip(1..) {
             pixels += piece.area();
-            let after = i32::from(bounds.right() - piece.right());
+            let after = i32::from(bounds.right() - piece.x);
             lines = lines.max(pixels / PIXELS + PIECE * n + after + 1);
         }
         Self {
-            left: i32::from(bounds.x) + FIRST,
             right: i32::from(bounds.right()) + FIRST,
             lines,
             clear: false,
@@ -79,7 +79,7 @@ impl Repaint {
         match self.seen {
             None => {
                 // All of it fits in front of the refresh.
-                if line + self.lines + APART <= self.left {
+                if line + self.lines + APART <= self.right {
                     self.clear = true;
                     return 0;
                 }
@@ -87,7 +87,7 @@ impl Repaint {
                     return behind - line;
                 }
                 // The next refresh must not catch up with the end.
-                let room = LINES - line + self.right - APART - 28;
+                let room = LINES - line + self.right - APART;
                 if self.lines > room && line > behind + LATE {
                     return LINES - line + behind;
                 }
@@ -142,7 +142,7 @@ mod tests {
                 }
             }
             // 32 Mbit/s, and as measured 0.2 ms around each piece.
-            let end = t + f64::from(piece.area()) / 131.0 / speed + 3.0;
+            let end = t + f64::from(piece.area()) / 131.0 / speed + 3.0 / speed;
             for x in piece.x..piece.right() {
                 let pass = passes(x, t);
                 assert!(
@@ -217,8 +217,9 @@ mod tests {
                 rig.ui.set_model(&model, rig.now);
                 rig.ui.refresh(rig.now);
                 let pieces: Vec<_> = rig.ui.pieces(STRIP_PIXELS).collect();
-                for now in 0..LINES * 4 {
-                    check(&pieces, f64::from(now) / 4.0, 1.0);
+                // Some room is left for a panel that refreshes faster.
+                for (now, speed) in (0..LINES * 4).flat_map(|n| [(n, 1.0), (n, 0.98)]) {
+                    check(&pieces, f64::from(now) / 4.0, speed);
                 }
             }
         }

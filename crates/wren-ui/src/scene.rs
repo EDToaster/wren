@@ -15,8 +15,9 @@ pub const MAX_ITEMS: usize = 128;
 /// Most touch targets one scene can hold.
 pub const MAX_TARGETS: usize = 16;
 const MAX_DIRTY: usize = 12;
-/// Widest piece to paint at once. A wider one would run into the refresh.
-const COLUMNS: i16 = 28;
+/// Widest piece to paint at once. The refresh has to pass all of a piece
+/// first, so wider ones wait longer, and narrower ones cost more commands.
+const COLUMNS: i16 = 40;
 /// What starting a row costs, in pixels.
 const ROW: i16 = 16;
 /// What starting an item costs, in pixels.
