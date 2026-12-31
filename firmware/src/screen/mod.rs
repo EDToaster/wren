@@ -89,18 +89,21 @@ async fn display(
             deadline(wake),
         )
         .await;
-        let look = match event {
+        // Whatever woke us, take the newest of both: a frame drawn now must
+        // not show a state that is already replaced.
+        let (status, look) = match event {
             Either5::First(()) => return Ok(()),
-            Either5::Second(model) => {
-                ui.set_model(&model, Instant::now().as_millis());
-                LOOK.try_take()
-            }
-            Either5::Third(look) => Some(look),
-            _ => None,
+            Either5::Second(status) => (Some(status), LOOK.try_take()),
+            Either5::Third(look) => (MODEL.try_take(), Some(look)),
+            _ => (MODEL.try_take(), LOOK.try_take()),
         };
+        if let Some(status) = status {
+            ui.set_status(&status, Instant::now().as_millis());
+        }
         if let Some(look) = look {
             ui.set_screen(look.screen);
             ui.set_backlight(look.brightness, look.off_after_min);
+            ui.set_names(&look.names);
         }
         while let Ok((point, at)) = REPORTS.try_receive() {
             match point {

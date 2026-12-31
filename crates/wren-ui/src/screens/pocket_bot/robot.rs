@@ -105,7 +105,8 @@ pub(super) fn draw(cx: &Cx<'_>, s: &mut Scene, theme: Theme) {
     };
     s.fill(Rect::new(x + 24, 92, 12, if base { 4 } else { 8 }), antenna);
     if base {
-        let up = cx.wpm > 0 && cx.blink((14_000 / u64::from(cx.wpm)).clamp(95, 400));
+        let wpm = cx.wpm();
+        let up = wpm > 0 && cx.blink((14_000 / u64::from(wpm)).clamp(95, 400));
         s.fill(Rect::new(x + 52, if up { 124 } else { 128 }, 8, 12), PAPER);
         s.fill(Rect::new(x + 12, 108, 36, 20), Color::hex(0x161920));
         let blink = cx.pulse(4100, 150);

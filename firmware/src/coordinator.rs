@@ -161,14 +161,17 @@ fn timing(p: &PowerPolicy) {
         .sender()
         .send((p.debounce_press_ms, p.debounce_release_ms));
 }
-fn sleep_halves(links: [bool; 2]) {
+/// Starts a sleep handshake: acknowledgements of any earlier one no
+/// longer count.
+fn sleep_halves(links: [bool; 2], ack: &mut [bool; 2]) {
+    *ack = [false; 2];
     for (slot, up) in links.into_iter().enumerate() {
         if up {
             command(slot, Command::EnterSleep)
         }
     }
 }
-fn apply(commands: PowerCommands, links: [bool; 2]) -> bool {
+fn apply(commands: PowerCommands, links: [bool; 2], ack: &mut [bool; 2]) -> bool {
     for cmd in commands {
         match cmd {
             // A dongle sets both of these once a turn, in `Central::radio`.
@@ -179,7 +182,7 @@ fn apply(commands: PowerCommands, links: [bool; 2]) -> bool {
             PowerCommand::SetHostTxPower(dbm) => HOST_TX.sender().send(dbm),
             PowerCommand::SetScanDuty(mode) => SCAN.sender().send(Search::both(mode)),
             PowerCommand::SetAdvDuty(mode) => ADV.sender().send(mode),
-            PowerCommand::SendSplitSleep => sleep_halves(links),
+            PowerCommand::SendSplitSleep => sleep_halves(links, ack),
             PowerCommand::SampleBattery => SAMPLE.signal(()),
             PowerCommand::EnterSystemOff => return true,
         }
@@ -218,10 +221,15 @@ struct Central<'a> {
 #[cfg(feature = "screen")]
 #[derive(Default)]
 struct Screen {
-    /// The model last published.
-    shown: Option<wren_ui::Model>,
+    /// The status last published.
+    shown: Option<wren_ui::Status>,
     /// The look last published.
     look: Option<bus::screen::Look>,
+    /// `look` and `layers` follow the configuration as it is now; cleared
+    /// wherever it may change.
+    config_seen: bool,
+    /// Layers the keymap uses, as of `config_seen`.
+    layers: u8,
     /// Host slots with a bond, as `host_hid` last published them.
     bonds: u8,
     pairing: wren_core::PairingWindow,
@@ -279,9 +287,13 @@ impl Central<'_> {
                 .halves
                 .tick(t, &self.config.power_policy, self.linked())
         {
-            sleep_halves(self.links);
+            sleep_halves(self.links, &mut self.ack);
         }
-        apply(self.power.tick(t, &self.policy()), self.links)
+        apply(
+            self.power.tick(t, &self.policy()),
+            self.links,
+            &mut self.ack,
+        )
     }
     /// Sets how a dongle uses its radio towards the halves.
     fn radio(&mut self, t: u64) {
@@ -350,7 +362,11 @@ impl Central<'_> {
         // Selecting a profile asks for its host now: burst, as after a wake.
         if !self.profile.select(slot) {
             let policy = &self.policy();
-            return apply(self.power.burst_advertising(t, policy), self.links);
+            return apply(
+                self.power.burst_advertising(t, policy),
+                self.links,
+                &mut self.ack,
+            );
         }
         let policy = &self.policy();
         self.rpc.status.active_bt_profile = slot;
@@ -361,6 +377,7 @@ impl Central<'_> {
         if apply(
             self.power.on_host_connected(usb, ble, t, policy),
             self.links,
+            &mut self.ack,
         ) {
             return true;
         }
@@ -369,7 +386,7 @@ impl Central<'_> {
         } else {
             self.power.burst_advertising(t, policy)
         };
-        if apply(cmds, self.links) {
+        if apply(cmds, self.links, &mut self.ack) {
             return true;
         }
         // If the transport remains BLE, host_hid releases the outgoing
@@ -398,7 +415,7 @@ impl Central<'_> {
             .power
             .on_host_connected(self.power.usb_connected(), up, t, &self.policy());
         self.sync_route();
-        if apply(cmds, self.links) {
+        if apply(cmds, self.links, &mut self.ack) {
             return true;
         }
         // A trusted reconnection ends the manual disconnect. Lift suppression
@@ -407,6 +424,7 @@ impl Central<'_> {
             && apply(
                 self.power.set_adv_suppressed(false, t, &self.policy()),
                 self.links,
+                &mut self.ack,
             )
     }
     fn emit(&mut self, out: EngineOutputs, t: u64) -> bool {
@@ -439,7 +457,7 @@ impl Central<'_> {
                             t,
                             &self.policy(),
                         );
-                        if apply(cmds, self.links) {
+                        if apply(cmds, self.links, &mut self.ack) {
                             return true;
                         }
                     }
@@ -449,7 +467,11 @@ impl Central<'_> {
                     self.manual_disconnect[usize::from(slot)] = false;
                     BLE_HID.clear();
                     send_host_cmd(HostCmd::Clear(slot));
-                    if apply(self.power.rearm_advertising(t, &self.policy()), self.links) {
+                    if apply(
+                        self.power.rearm_advertising(t, &self.policy()),
+                        self.links,
+                        &mut self.ack,
+                    ) {
                         return true;
                     }
                 }
@@ -478,10 +500,10 @@ impl Central<'_> {
                         && (!self.policy().sleep_enabled() || self.power.usb_connected()) =>
                 {
                     self.halves.slept(t);
-                    sleep_halves(self.links);
+                    sleep_halves(self.links, &mut self.ack);
                 }
                 SystemEvent::SleepNow => {
-                    if apply(self.power.request_sleep_now(t), self.links) {
+                    if apply(self.power.request_sleep_now(t), self.links, &mut self.ack) {
                         return true;
                     }
                 }
@@ -501,7 +523,7 @@ impl Central<'_> {
             let _ = self.discovery.on_activity(t, policy);
             self.halves.on_activity(t);
         }
-        if apply(self.power.on_activity(t, policy), self.links) {
+        if apply(self.power.on_activity(t, policy), self.links, &mut self.ack) {
             return true;
         }
         let out = self.engine.handle_key_event(key, pressed, t, self.config);
@@ -560,6 +582,7 @@ impl Central<'_> {
             self.power
                 .on_split_connected(self.links.iter().any(|&b| b), t, p),
             self.links,
+            &mut self.ack,
         )
     }
     fn ack_sleep(&mut self, slot: u8, t: u64) -> bool {
@@ -570,7 +593,7 @@ impl Central<'_> {
             .iter()
             .zip(self.ack)
             .all(|(&linked, ack)| !linked || ack)
-            && apply(self.power.on_sleep_ack(t), self.links)
+            && apply(self.power.on_sleep_ack(t), self.links, &mut self.ack)
     }
     async fn handle_rpc(&mut self, call: RpcCall) -> bool {
         self.power.fill_status(&mut self.rpc.status);
@@ -610,6 +633,10 @@ impl Central<'_> {
                 if matches!(req, RpcRequest::GetReconnectDiagnostics) {
                     self.rpc.reconnect = Some(diag::reconnect_snapshot());
                 }
+                #[cfg(feature = "screen")]
+                {
+                    self.screen.config_seen = false;
+                }
                 wren_core::handle_rpc_request(req, self.config, &mut self.rpc)
             }
             Err(err) => (RpcResponse::Error(err), RpcSideEffect::None),
@@ -623,7 +650,11 @@ impl Central<'_> {
                     sync_peer(i, p);
                 }
             }
-            sleep = apply(self.power.apply_policy(now(), &self.policy()), self.links);
+            sleep = apply(
+                self.power.apply_policy(now(), &self.policy()),
+                self.links,
+                &mut self.ack,
+            );
         }
         if effect.persists_config() {
             let ok = self.store.lock().await.save_config(self.config).await;
@@ -671,7 +702,11 @@ impl Central<'_> {
         // the search gave up: their keys cannot restart it.
         let _ = self.discovery.rearm_scan(t, &self.policy());
         // The dongle is in use, whether or not the halves are.
-        if apply(self.power.on_activity(t, &self.policy()), self.links) {
+        if apply(
+            self.power.on_activity(t, &self.policy()),
+            self.links,
+            &mut self.ack,
+        ) {
             return true;
         }
         match cmd {
@@ -695,8 +730,15 @@ impl Central<'_> {
                 // disconnected by hand.
                 self.manual_disconnect[usize::from(slot)] = false;
                 let p = &self.policy();
-                apply(self.power.set_adv_suppressed(false, t, p), self.links)
-                    || apply(self.power.rearm_advertising(t, p), self.links)
+                apply(
+                    self.power.set_adv_suppressed(false, t, p),
+                    self.links,
+                    &mut self.ack,
+                ) || apply(
+                    self.power.rearm_advertising(t, p),
+                    self.links,
+                    &mut self.ack,
+                )
             }
             Touch::StopPairing => {
                 let open = self.screen.pairing.current();
@@ -711,6 +753,7 @@ impl Central<'_> {
             Touch::SaveScreen(screen) => {
                 if usize::from(screen) < wren_ui::SCREENS.len() {
                     self.config.display.screen = screen;
+                    self.screen.config_seen = false;
                     // Only the screen choice: unsaved keymap edits stay
                     // unsaved. If it cannot be saved, it lasts until reset.
                     let _ = self.store.lock().await.save_screen(screen).await;
@@ -738,32 +781,39 @@ impl Central<'_> {
             self.screen.pairing_sent = window;
             bus::screen::PAIRING.signal(window);
         }
-        let d = &self.config.display;
-        let look = bus::screen::Look {
-            screen: d.screen,
-            brightness: d.brightness_pct,
-            off_after_min: d.off_after_min,
-        };
-        if self.screen.look != Some(look) {
-            self.screen.look = Some(look);
-            bus::screen::LOOK.signal(look);
+        // The keymap is scanned and the names copied only after a change.
+        if !self.screen.config_seen {
+            self.screen.config_seen = true;
+            self.screen.layers = self.config.used_layers();
+            let d = &self.config.display;
+            let look = bus::screen::Look {
+                screen: d.screen,
+                brightness: d.brightness_pct,
+                off_after_min: d.off_after_min,
+                names: wren_ui::Names {
+                    layers: d.layer_names.clone(),
+                    hosts: d.host_names.clone(),
+                },
+            };
+            if self.screen.look.as_ref() != Some(&look) {
+                bus::screen::LOOK.signal(look.clone());
+                self.screen.look = Some(look);
+            }
         }
-        let model = self.model();
-        if self.screen.shown.as_ref() != Some(&model) {
-            bus::screen::MODEL.signal(model.clone());
-            self.screen.shown = Some(model);
+        let status = self.status();
+        if self.screen.shown != Some(status) {
+            bus::screen::MODEL.signal(status);
+            self.screen.shown = Some(status);
         }
     }
     #[cfg(feature = "screen")]
-    fn model(&self) -> wren_ui::Model {
+    fn status(&self) -> wren_ui::Status {
         use wren_ui::{Half, HostLink, Mods};
-        let d = &self.config.display;
-        let mut model = wren_ui::Model {
+        let mut model = wren_ui::Status {
             layer: self.engine.highest_active_layer(),
             locked: self.engine.locked_layer(),
-            layer_count: self.config.used_layers(),
-            layer_names: d.layer_names.clone(),
-            hosts: Default::default(),
+            layer_count: self.screen.layers,
+            links: Default::default(),
             host: self.computer(),
             halves: Default::default(),
             keys: self.engine.pressed_keys(),
@@ -771,9 +821,8 @@ impl Central<'_> {
             suspended: crate::usb::host_asleep(),
         };
         let active = self.rpc.status.active_bt_profile;
-        for (i, host) in model.hosts.iter_mut().enumerate() {
-            host.name = d.host_names[i].clone();
-            host.link = match i.checked_sub(1) {
+        for (i, link) in model.links.iter_mut().enumerate() {
+            *link = match i.checked_sub(1) {
                 None if self.power.usb_connected() => HostLink::Ready,
                 None => HostLink::Away,
                 Some(p) if self.screen.pairing.slot() == Some(p as u8) => HostLink::Pairing,
@@ -884,7 +933,7 @@ pub async fn central(
     } else {
         c.power.start(t, &c.policy())
     };
-    apply(boot, c.links);
+    apply(boot, c.links, &mut c.ack);
     #[cfg(feature = "screen")]
     c.publish();
     loop {
@@ -957,7 +1006,7 @@ pub async fn central(
                     .power
                     .on_host_connected(usb, c.power.ble_connected(), t, &c.policy());
                 c.sync_route();
-                apply(cmds, c.links)
+                apply(cmds, c.links, &mut c.ack)
             }
             Either4::Third(call) => c.handle_rpc(call).await,
             Either4::First((t, e)) => match e {
@@ -995,7 +1044,13 @@ pub async fn central(
                     }
                     false
                 }
-                Event::Remote(slot, Remote::SleepAck) => c.ack_sleep(slot, t),
+                // Only from a linked half: an answer queued before its link
+                // dropped is not one to the handshake now under way.
+                Event::Remote(slot, Remote::SleepAck)
+                    if c.links.get(slot as usize) == Some(&true) =>
+                {
+                    c.ack_sleep(slot, t)
+                }
                 Event::Split(slot, up) => c.split(slot, up, t),
                 Event::Host(slot, up) => c.host_link(slot, up, t),
                 Event::Paired(slot) => {
@@ -1063,10 +1118,14 @@ pub async fn peripheral() -> PeripheralExit {
     // A key woke this half: the central is on its slow scan if it has been
     // up a while, and a short burst lands in its scan window sooner.
     if crate::panic::woke_from_off() {
-        let _ = apply(p.burst_advertising(now(), &policy), [false; 2]);
+        let _ = apply(
+            p.burst_advertising(now(), &policy),
+            [false; 2],
+            &mut [false; 2],
+        );
     }
     loop {
-        if apply(p.tick(now(), &policy), [false; 2]) {
+        if apply(p.tick(now(), &policy), [false; 2], &mut [false; 2]) {
             break;
         }
         tier.observe(p.state(), now());
@@ -1237,7 +1296,7 @@ pub async fn peripheral() -> PeripheralExit {
             Event::SleepAckSent if ack_timeout.is_some() => p.request_sleep_now(t),
             _ => continue,
         };
-        if apply(cmds, [false; 2]) {
+        if apply(cmds, [false; 2], &mut [false; 2]) {
             break;
         }
     }

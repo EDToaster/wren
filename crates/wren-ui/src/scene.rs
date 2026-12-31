@@ -24,6 +24,13 @@ const ROW: i16 = 16;
 const ITEM: i16 = 24;
 /// Longest text one item can hold, in bytes.
 pub const MAX_TEXT: usize = 20;
+/// Text of all items of one scene, in bytes. The busiest screens use about a
+/// tenth of it; running out drops the text and counts as an overflow.
+pub const TEXT_ARENA: usize = 768;
+// `Kind::Text` keeps where its text is in a u16 and how long in a u8.
+const _: () = assert!(TEXT_ARENA <= u16::MAX as usize && MAX_TEXT <= u8::MAX as usize);
+// Room for many long texts in one scene.
+const _: () = assert!(TEXT_ARENA >= 32 * MAX_TEXT);
 
 /// A rectangle in panel pixels.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -137,7 +144,9 @@ enum Kind {
     Text {
         font: &'static Font,
         color: Color,
-        text: heapless::String<MAX_TEXT>,
+        /// Where in [`Scene::text`] the text is.
+        start: u16,
+        len: u8,
         spacing: i8,
         scale: u8,
         pen: i16,
@@ -179,7 +188,15 @@ impl Digest {
 }
 
 impl Item {
-    fn digest(&self) -> u32 {
+    /// This item's text, from the scene's `text`.
+    fn text<'a>(&self, text: &'a str) -> &'a str {
+        match self.kind {
+            Kind::Text { start, len, .. } => &text[usize::from(start)..][..usize::from(len)],
+            _ => "",
+        }
+    }
+
+    fn digest(&self, text: &str) -> u32 {
         let mut d = Digest(0x811c_9dc5);
         for v in [self.full.x, self.full.y, self.full.w, self.full.h] {
             d.add(&v.to_le_bytes());
@@ -202,16 +219,16 @@ impl Item {
             Kind::Text {
                 font,
                 color,
-                text,
                 spacing,
                 scale,
                 pen,
                 base,
+                ..
             } => {
                 d.num(3);
                 d.num(addr(core::ptr::from_ref(*font).addr()));
                 d.num(u32::from(color.0));
-                d.add(text.as_bytes());
+                d.add(self.text(text).as_bytes());
                 d.add(&[*spacing as u8, *scale]);
                 d.num((*pen as u16 as u32) << 16 | *base as u16 as u32);
             }
@@ -243,7 +260,7 @@ impl Item {
     /// holds the pixels of `area` row by row. Shows what [`Item::row`] does,
     /// without starting over on every row.
     #[inline(never)]
-    fn band(&self, band: Rect, area: Rect, out: &mut [Color]) {
+    fn band(&self, text: &str, band: Rect, area: Rect, out: &mut [Color]) {
         let start = |y: i16| (y - area.y) as usize * area.w as usize + (band.x - area.x) as usize;
         let w = band.w as usize;
         match &self.kind {
@@ -255,15 +272,15 @@ impl Item {
             Kind::Text {
                 font,
                 color,
-                text,
                 spacing,
                 scale,
                 pen,
                 base,
+                ..
             } => {
                 let s = i32::from(*scale);
                 let mut at = i32::from(*pen) * 16;
-                for c in text.bytes() {
+                for c in self.text(text).bytes() {
                     let Some(g) = font.glyph(c) else { continue };
                     let left = ((at + 8) >> 4) as i16 + i16::from(g.x) * s as i16;
                     at += i32::from(g.advance) * s + i32::from(*spacing) * 16;
@@ -291,14 +308,14 @@ impl Item {
             }
             _ => {
                 for y in band.y..band.bottom() {
-                    self.row(y, band.x, &mut out[start(y)..][..w]);
+                    self.row(text, y, band.x, &mut out[start(y)..][..w]);
                 }
             }
         }
     }
 
     /// Lays this item over `out`, the pixels `x0..` of row `y`.
-    fn row(&self, y: i16, x0: i16, out: &mut [Color]) {
+    fn row(&self, text: &str, y: i16, x0: i16, out: &mut [Color]) {
         let from = self.area.x.max(x0);
         let to = self.area.right().min(x0 + out.len() as i16);
         if from >= to {
@@ -346,15 +363,15 @@ impl Item {
             Kind::Text {
                 font,
                 color,
-                text,
                 spacing,
                 scale,
                 pen,
                 base,
+                ..
             } => {
                 let s = i32::from(*scale);
                 let mut at = i32::from(*pen) * 16;
-                for c in text.bytes() {
+                for c in self.text(text).bytes() {
                     let Some(g) = font.glyph(c) else { continue };
                     let left = ((at + 8) >> 4) as i16 + i16::from(g.x) * s as i16;
                     at += i32::from(g.advance) * s + i32::from(*spacing) * 16;
@@ -575,6 +592,8 @@ impl Picked {
 /// The picture being described. Later items cover earlier ones.
 pub struct Scene {
     items: heapless::Vec<Item, MAX_ITEMS>,
+    /// The text of every text item, one after another.
+    text: heapless::String<TEXT_ARENA>,
     targets: heapless::Vec<(Rect, Target), MAX_TARGETS>,
     clip: Rect,
     overflow: bool,
@@ -591,6 +610,7 @@ impl Scene {
     pub const fn new() -> Self {
         Self {
             items: heapless::Vec::new(),
+            text: heapless::String::new(),
             targets: heapless::Vec::new(),
             clip: Rect::FULL,
             overflow: false,
@@ -599,6 +619,7 @@ impl Scene {
 
     pub(crate) fn clear(&mut self) {
         self.items.clear();
+        self.text.clear();
         self.targets.clear();
         self.clip = Rect::FULL;
         self.overflow = false;
@@ -659,20 +680,27 @@ impl Scene {
         spacing: i8,
         scale: u8,
     ) -> i16 {
+        if scale == 0 {
+            return 0;
+        }
         let width = font.width(text, spacing, scale);
         let pen = match align {
             Align::Left => x,
             Align::Center => x - width / 2,
             Align::Right => x - width,
         };
-        let mut kept = heapless::String::new();
+        // As much as one item holds, ending between characters.
+        let mut cut = text.len().min(MAX_TEXT);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut < text.len() {
+            self.overflow = true;
+        }
+        let kept = &text[..cut];
         let s = i32::from(scale);
         let (mut at, mut ink) = (i32::from(pen) * 16, None::<Rect>);
-        for c in text.bytes() {
-            if kept.push(char::from(c)).is_err() {
-                self.overflow = true;
-                break;
-            }
+        for c in kept.bytes() {
             let Some(g) = font.glyph(c) else { continue };
             let left = ((at + 8) >> 4) as i16 + i16::from(g.x) * s as i16;
             at += i32::from(g.advance) * s + i32::from(spacing) * 16;
@@ -687,21 +715,37 @@ impl Scene {
             }
         }
         if let Some(ink) = ink {
-            self.push(
-                ink,
-                ink,
-                Kind::Text {
-                    font,
-                    color,
-                    text: kept,
-                    spacing,
-                    scale,
-                    pen,
-                    base: y,
-                },
-            );
+            self.push_text(ink, kept, |start, len| Kind::Text {
+                font,
+                color,
+                start,
+                len,
+                spacing,
+                scale,
+                pen,
+                base: y,
+            });
         }
         width
+    }
+
+    /// [`Self::push`] for an item whose text goes in [`Self::text`].
+    fn push_text(&mut self, ink: Rect, text: &str, kind: impl FnOnce(u16, u8) -> Kind) {
+        let area = ink.clip(self.clip).clip(Rect::FULL);
+        if area.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        if self.items.is_full() || self.text.push_str(text).is_err() {
+            self.overflow = true;
+            return;
+        }
+        let item = Item {
+            area,
+            full: ink,
+            kind: kind(start as u16, text.len() as u8),
+        };
+        let _ = self.items.push(item);
     }
 
     /// Text in the first of `fonts` that fits `max` pixels, cut short with
@@ -774,6 +818,9 @@ impl Scene {
         scale: u8,
         flip: bool,
     ) {
+        if scale == 0 {
+            return;
+        }
         let s = i16::from(scale);
         let r = Rect::new(x, y, sprite.w() * s, sprite.h() * s);
         self.push(
@@ -812,7 +859,7 @@ impl Scene {
     /// Every piece of text with its ink bounds, for layout tests.
     pub fn texts(&self) -> impl Iterator<Item = (Rect, &str)> {
         self.items.iter().filter_map(|i| match &i.kind {
-            Kind::Text { text, .. } => Some((i.full, text.as_str())),
+            Kind::Text { .. } => Some((i.full, i.text(&self.text))),
             _ => None,
         })
     }
@@ -887,7 +934,7 @@ impl Scene {
                     rows = (slice / row).max(1);
                 }
                 let band = Rect::new(ink.x, y, ink.w, rows.min(ink.bottom() - y));
-                item.band(band, area, out);
+                item.band(&self.text, band, area, out);
                 spent += band.h * row + ITEM;
                 y += band.h;
             }
@@ -912,7 +959,7 @@ impl Scene {
         for i in picked.iter().skip_while(|i| Some(*i) < first) {
             let item = &self.items[i];
             if on(item.area) {
-                item.row(y, x, out);
+                item.row(&self.text, y, x, out);
             }
         }
     }
@@ -920,14 +967,17 @@ impl Scene {
 
 /// What the panel will show once every dirty rectangle has been painted.
 pub(crate) struct Shown {
-    items: heapless::Vec<(Rect, u32), MAX_ITEMS>,
+    /// The area and digest of each item of the last scene, in `..len`.
+    items: [(Rect, u32); MAX_ITEMS],
+    len: usize,
     dirty: heapless::Vec<Rect, MAX_DIRTY>,
 }
 
 impl Shown {
     pub(crate) const fn new() -> Self {
         Self {
-            items: heapless::Vec::new(),
+            items: [(Rect::new(0, 0, 0, 0), 0); MAX_ITEMS],
+            len: 0,
             dirty: heapless::Vec::new(),
         }
     }
@@ -965,24 +1015,38 @@ impl Shown {
 
     /// Notes what differs from the last scene. Items are matched in order,
     /// so a change in stacking counts as a change.
+    ///
+    /// The new list is written over the old one, not beside it: the old one
+    /// moves to the end, and the new one fills from the start what the
+    /// comparison has passed.
     pub(crate) fn update(&mut self, scene: &Scene) {
-        let old = core::mem::take(&mut self.items);
-        let mut from = 0;
-        for item in &scene.items {
-            let id = (item.area, item.digest());
-            match old[from..].iter().position(|o| *o == id) {
+        let len = core::mem::replace(&mut self.len, scene.items.len());
+        self.items.copy_within(..len, MAX_ITEMS - len);
+        // The old item to compare next, and how many new ones are written.
+        let (mut from, mut kept) = (MAX_ITEMS - len, 0);
+        for (n, item) in scene.items.iter().enumerate() {
+            let id = (item.area, item.digest(&scene.text));
+            match self.items[from..].iter().position(|o| *o == id) {
                 Some(skip) => {
-                    for gone in &old[from..from + skip] {
-                        self.mark(gone.0);
+                    for gone in from..from + skip {
+                        self.mark(self.items[gone].0);
                     }
                     from += skip + 1;
                 }
                 None => self.mark(id.0),
             }
-            let _ = self.items.push(id);
+            // Only over old items already passed. Both lists rarely come
+            // close to full; if they do, the rest is worked out again below.
+            if kept == n && n < from {
+                self.items[n] = id;
+                kept += 1;
+            }
         }
-        for gone in &old[from..] {
-            self.mark(gone.0);
+        for gone in from..MAX_ITEMS {
+            self.mark(self.items[gone].0);
+        }
+        for (slot, item) in self.items[kept..].iter_mut().zip(&scene.items[kept..]) {
+            *slot = (item.area, item.digest(&scene.text));
         }
     }
 
@@ -1018,6 +1082,269 @@ fn take(dirty: &mut heapless::Vec<Rect, MAX_DIRTY>, pixels: usize) -> Option<Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static PIXEL: Font = Font {
+        chars: b" .AW",
+        glyphs: &[
+            Glyph {
+                offset: 0,
+                w: 0,
+                h: 0,
+                x: 0,
+                top: 0,
+                advance: 32,
+            },
+            Glyph {
+                offset: 0,
+                w: 1,
+                h: 1,
+                x: 0,
+                top: 1,
+                advance: 32,
+            },
+            Glyph {
+                offset: 0,
+                w: 1,
+                h: 2,
+                x: 0,
+                top: 2,
+                advance: 32,
+            },
+            Glyph {
+                offset: 0,
+                w: 2,
+                h: 2,
+                x: 0,
+                top: 2,
+                advance: 48,
+            },
+        ],
+        bits: &[0xc0, 0xc0],
+        mono: true,
+        cap: 2,
+    };
+
+    #[test]
+    fn items_stay_small() {
+        // Text lives in the scene's arena, so an item is no bigger than the
+        // largest of its other kinds: 32 bytes with 32-bit pointers.
+        let words = 4 * size_of::<usize>();
+        assert!(size_of::<Item>() <= 16 + words, "{}", size_of::<Item>());
+        if size_of::<usize>() == 4 {
+            assert_eq!(size_of::<Item>(), 32);
+        }
+    }
+
+    #[test]
+    fn every_text_keeps_its_own_part_of_the_arena() {
+        let mut s = Scene::new();
+        let words = ["A", "AW.A", "", "W W", "AAAAAAAAAAAAAAAAAAAA"];
+        for (i, t) in words.iter().enumerate() {
+            s.text(&PIXEL, (0, 10 + i as i16 * 4), Align::Left, Color(1), t);
+        }
+        let texts: Vec<_> = s.texts().map(|(_, t)| t).collect();
+        // Text without ink draws nothing and takes no room.
+        assert_eq!(texts, ["A", "AW.A", "W W", "AAAAAAAAAAAAAAAAAAAA"]);
+        assert_eq!(s.text.len(), 28);
+        assert!(!s.overflowed());
+        s.clear();
+        assert!(s.text.is_empty() && s.texts().next().is_none());
+    }
+
+    #[test]
+    fn a_full_arena_is_an_overflow_not_a_cut() {
+        let mut s = Scene::new();
+        let text = "AAAAAAAAAAAAAAAAAAAA";
+        for _ in 0..TEXT_ARENA / text.len() {
+            s.text(&PIXEL, (0, 10), Align::Left, Color(1), text);
+        }
+        let left = TEXT_ARENA % text.len();
+        assert!(!s.overflowed());
+        s.text(&PIXEL, (0, 10), Align::Left, Color(1), &text[..left + 1]);
+        assert!(s.overflowed());
+        assert!(s.texts().all(|(_, t)| t == text));
+        s.text(&PIXEL, (0, 10), Align::Left, Color(1), &text[..left]);
+        assert_eq!(s.text.len(), TEXT_ARENA);
+    }
+
+    #[test]
+    fn zero_scale_draws_nothing() {
+        static SPRITE: Sprite = Sprite {
+            rows: &["ab", "ba"],
+        };
+        let mut s = Scene::new();
+        assert_eq!(
+            s.text_with(&PIXEL, (5, 5), Align::Left, Color(1), "AW", 0, 0),
+            0
+        );
+        s.sprite(&SPRITE, &[(b'a', Color(3))], (0, 0), 0, false);
+        assert!(s.is_empty() && !s.overflowed());
+        let mut out = [Color(7); WIDTH as usize];
+        let picked = s.pick(Rect::FULL);
+        s.row(&picked, 0, 0, &mut out);
+        assert!(out.iter().all(|c| *c == Color(0)));
+    }
+
+    #[test]
+    fn long_text_is_cut_between_characters() {
+        let mut s = Scene::new();
+        // 19 bytes of ASCII, then a two-byte character across the limit.
+        let text = "AAAAAAAAAAAAAAAAAAAé";
+        assert_eq!(text.len(), MAX_TEXT + 1);
+        s.text(&PIXEL, (0, 10), Align::Left, Color(1), text);
+        assert!(s.overflowed());
+        assert_eq!(
+            s.texts().next().map(|(_, t)| t),
+            Some(&text[..MAX_TEXT - 1])
+        );
+
+        // Characters the font lacks keep their bytes and draw nothing.
+        let mut s = Scene::new();
+        s.text(&PIXEL, (0, 10), Align::Left, Color(1), "AéW");
+        assert!(!s.overflowed());
+        assert_eq!(s.texts().next().map(|(_, t)| t), Some("AéW"));
+
+        // A limit that falls exactly between characters keeps all of them.
+        let mut s = Scene::new();
+        s.text(
+            &PIXEL,
+            (0, 10),
+            Align::Left,
+            Color(1),
+            "AAAAAAAAAAAAAAAAAAé",
+        );
+        assert!(!s.overflowed());
+    }
+
+    fn paint_now(s: &Scene, area: Rect) -> Vec<Color> {
+        use core::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+        let mut out = vec![Color(0x5555); area.area() as usize];
+        {
+            let job = pin!(s.paint(area, &mut out, 450, async || {}));
+            let Poll::Ready(()) = job.poll(&mut Context::from_waker(Waker::noop())) else {
+                unreachable!()
+            };
+        }
+        out
+    }
+
+    #[test]
+    fn a_covering_fill_hides_what_is_below_it() {
+        let area = Rect::new(10, 10, 20, 20);
+        let mut s = Scene::new();
+        s.fill(Rect::new(0, 0, 40, 40), Color(1));
+        s.text(&PIXEL, (12, 20), Align::Left, Color(2), "W");
+        // Covers the area, so only it and what is above it are painted.
+        s.fill(Rect::new(5, 5, 30, 30), Color(3));
+        s.round(
+            Rect::new(10, 10, 8, 8),
+            Round {
+                fill: Some(Color(4)),
+                radius: [4; 4],
+                ..Round::default()
+            },
+        );
+        // Opaque, but does not cover the area: no help.
+        s.fill(Rect::new(20, 10, 10, 20), Color(5));
+        assert_eq!(s.pick(area).iter().collect::<Vec<_>>(), [2, 3, 4]);
+        let out = paint_now(&s, area);
+        // Rounded corners let the fill below them show, never black.
+        assert_eq!(out[0], Color(3));
+        assert!(out.iter().all(|c| [3, 4, 5].contains(&c.0) || c.0 > 5));
+        assert_eq!(out[19], Color(5));
+
+        // Rounded, masked or partial items are never taken as covering.
+        let mut s = Scene::new();
+        s.fill(Rect::new(0, 0, 40, 40), Color(1));
+        s.round(
+            Rect::new(0, 0, 40, 40),
+            Round {
+                fill: Some(Color(4)),
+                radius: [6; 4],
+                ..Round::default()
+            },
+        );
+        assert_eq!(s.pick(Rect::new(0, 0, 40, 40)).iter().count(), 2);
+        assert_eq!(paint_now(&s, Rect::new(0, 0, 40, 40))[0], Color(1));
+        // Nothing opaque: painted over black.
+        let mut s = Scene::new();
+        s.text(&PIXEL, (12, 20), Align::Left, Color(2), "A");
+        assert!(paint_now(&s, area).iter().all(|c| [0, 2].contains(&c.0)));
+    }
+
+    /// The comparison as first written, with the old list on the side.
+    fn plain_update(old: &[(Rect, u32)], scene: &Scene) -> Vec<Rect> {
+        let mut shown = Shown::new();
+        let mut from = 0;
+        for item in &scene.items {
+            let id = (item.area, item.digest(&scene.text));
+            match old[from..].iter().position(|o| *o == id) {
+                Some(skip) => {
+                    for gone in &old[from..from + skip] {
+                        shown.mark(gone.0);
+                    }
+                    from += skip + 1;
+                }
+                None => shown.mark(id.0),
+            }
+        }
+        for gone in &old[from..] {
+            shown.mark(gone.0);
+        }
+        shown.dirty.to_vec()
+    }
+
+    #[test]
+    fn changes_are_found_in_place_as_they_were_beside() {
+        let mut seed = 11u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut shown = Shown::new();
+        let mut scene = Scene::new();
+        let mut last: Vec<(Rect, u32)> = Vec::new();
+        for round in 0..3_000 {
+            // From empty to full, and mostly small changes to the last one.
+            let n = match round % 7 {
+                0 => next(MAX_ITEMS as u32 + 1),
+                _ => scene.len() as u32,
+            };
+            let mut next_scene = Scene::new();
+            for i in 0..n as usize {
+                let keep = i < scene.len() && next(6) != 0;
+                let r = if keep {
+                    scene.items[i].full
+                } else {
+                    Rect::new(
+                        next(270) as i16,
+                        next(230) as i16,
+                        1 + next(9) as i16,
+                        1 + next(9) as i16,
+                    )
+                };
+                if keep && next(4) == 0 {
+                    next_scene.text(&PIXEL, (r.x, r.y + 2), Align::Left, Color(1), "AW");
+                } else {
+                    let c = if keep { 1 } else { next(3) as u16 };
+                    next_scene.fill(r, Color(c));
+                }
+            }
+            scene = next_scene;
+            shown.dirty.clear();
+            let want = plain_update(&last, &scene);
+            shown.update(&scene);
+            assert_eq!(shown.dirty.to_vec(), want, "round {round}");
+            last = (scene.items.iter())
+                .map(|i| (i.area, i.digest(&scene.text)))
+                .collect();
+            assert_eq!(shown.items[..shown.len], last[..], "round {round}");
+        }
+    }
 
     #[test]
     fn fitted_pixel_text_leaves_room_for_both_dots_at_the_drawn_scale() {
