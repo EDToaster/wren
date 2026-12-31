@@ -79,6 +79,11 @@ export class RpcChannel {
     return this.frame.packetSize;
   }
 
+  /** Responses partly received and still buffered. */
+  get partialResponses(): number {
+    return this.reassembler.pendingCount;
+  }
+
   onTraffic(cb: (e: TrafficEvent) => void): () => void {
     this.trafficListeners.add(cb);
     return () => this.trafficListeners.delete(cb);
@@ -93,9 +98,19 @@ export class RpcChannel {
     for (let i = 0; i < 255; i++) {
       const id = this.nextId;
       this.nextId = this.nextId >= 255 ? 1 : this.nextId + 1;
-      if (!this.pending.has(id)) return id;
+      if (!this.pending.has(id)) {
+        // Chunks of a response that came too late must not join this one.
+        this.forget(id);
+        return id;
+      }
     }
     throw new TransportError("no free msg_id");
+  }
+
+  /** Drops what has arrived of `msgId`'s response. */
+  private forget(msgId: number): void {
+    this.inPackets.delete(msgId);
+    this.reassembler.discard(msgId);
   }
 
   request(req: RpcRequest, opts: RequestOptions = {}): Promise<RpcResponse> {
@@ -113,6 +128,7 @@ export class RpcChannel {
     const response = new Promise<RpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(msgId);
+        this.forget(msgId);
         reject(new TransportError(`${req.kind} timed out after ${timeoutMs} ms`));
       }, timeoutMs);
       this.pending.set(msgId, { resolve, reject, timer });
@@ -126,6 +142,7 @@ export class RpcChannel {
         clearTimeout(p.timer);
         this.pending.delete(msgId);
       }
+      this.forget(msgId);
       throw e instanceof Error ? e : new TransportError(String(e));
     }
     return response;
@@ -174,6 +191,7 @@ export class RpcChannel {
       p.reject(new TransportError(reason));
     }
     this.pending.clear();
+    this.inPackets.clear();
     this.reassembler.reset();
   }
 }

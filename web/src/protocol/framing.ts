@@ -117,9 +117,17 @@ interface Partial {
 }
 
 /**
+ * Incomplete messages a reassembler keeps at once. Hosts send one request at
+ * a time, so more than this means chunks were dropped; the oldest go first.
+ */
+export const MAX_PARTIAL_MESSAGES = 16;
+
+/**
  * Reassembles framed packets (from any MTU) back into whole messages.
  * Multiple messages may be interleaved by `msg_id`. A `seq = 0` packet for an
- * in-flight `msg_id` restarts that message.
+ * in-flight `msg_id` restarts that message. At most
+ * {@link MAX_PARTIAL_MESSAGES} incomplete messages are kept; starting another
+ * evicts the one that started longest ago.
  */
 export class FrameReassembler {
   private partials = new Map<number, Partial>();
@@ -134,7 +142,13 @@ export class FrameReassembler {
         throw new FramingError(`total_chunks changed mid-message for msg_id ${h.msgId}`);
       }
       p = { total: h.totalChunks, chunks: new Array(h.totalChunks), received: 0 };
+      // Re-inserted so the map stays in start order for eviction.
+      this.partials.delete(h.msgId);
       this.partials.set(h.msgId, p);
+      for (const msgId of this.partials.keys()) {
+        if (this.partials.size <= MAX_PARTIAL_MESSAGES) break;
+        this.partials.delete(msgId);
+      }
     }
     if (p.chunks[h.seq] === undefined) p.received++;
     p.chunks[h.seq] = packet.slice(FRAME_HEADER_LEN, FRAME_HEADER_LEN + h.payloadLen);
@@ -150,6 +164,11 @@ export class FrameReassembler {
       off += c!.length;
     }
     return { msgId: h.msgId, payload };
+  }
+
+  /** Drops whatever has arrived of `msgId`'s message. */
+  discard(msgId: number): void {
+    this.partials.delete(msgId);
   }
 
   reset(): void {

@@ -206,9 +206,13 @@ pub struct Store {
     data: Aligned<DATA_BUFFER_LEN>,
     /// Encoded small values (bonds, peers, manifest).
     value: [u8; 128],
-    /// Encoded config blob.
-    blob: [u8; DynamicConfig::MAX_ENCODED_LEN],
 }
+
+/// Encoded config blob, outside [`Store`] so that only firmware which loads
+/// or saves a config links it: the split peripheral never does, and LTO
+/// leaves this out of its RAM.
+static BLOB: Mutex<ThreadModeRawMutex, [u8; DynamicConfig::MAX_ENCODED_LEN]> =
+    Mutex::new([0; DynamicConfig::MAX_ENCODED_LEN]);
 
 impl Store {
     /// Wraps the MPSL flash driver. Nothing is read until the first call.
@@ -245,7 +249,6 @@ impl Store {
             ),
             data: Aligned([0; DATA_BUFFER_LEN]),
             value: [0; 128],
-            blob: [0; DynamicConfig::MAX_ENCODED_LEN],
         }
     }
 
@@ -256,8 +259,11 @@ impl Store {
     /// version. Leaves the config where the caller keeps it rather than
     /// returning it through the caller's stack.
     pub async fn load_config_into(&mut self, cfg: &mut DynamicConfig) {
-        if let Some(blob) = self.stored_blob().await {
-            let _ = cfg.decode_from(blob);
+        {
+            let mut blob = BLOB.lock().await;
+            if let Some(len) = self.stored_blob(&mut *blob).await {
+                let _ = cfg.decode_from(&blob[..len]);
+            }
         }
         cfg.display = self.stored_display().await.unwrap_or_default();
         cfg.dongle_power = self.stored_dongle_power().await.unwrap_or_default();
@@ -280,11 +286,14 @@ impl Store {
             Err(StorageError::Flash(_)) => return false,
             stored => stored.ok().flatten(),
         };
-        let mut display = stored
-            .filter(|d| wren_core::config::validate_display(d).is_ok())
-            .unwrap_or_default();
+        let stored = stored.filter(|d| wren_core::config::validate_display(d).is_ok());
+        // What `save_display` would read back: not read twice.
+        if stored.as_ref().is_some_and(|d| d.screen == screen) {
+            return true;
+        }
+        let mut display = stored.unwrap_or_default();
         display.screen = screen;
-        self.save_display(&display).await
+        self.put(StorageKey::DISPLAY, &display).await.is_ok()
     }
 
     /// An unchanged value is not rewritten.
@@ -314,11 +323,12 @@ impl Store {
         self.put(StorageKey::DONGLE_POWER, power).await.is_ok()
     }
 
-    /// The saved config as encoded, if a whole one is stored.
-    async fn stored_blob(&mut self) -> Option<&[u8]> {
+    /// Reads the saved config, as encoded, into `blob` and returns its
+    /// length, if a whole one is stored.
+    async fn stored_blob(&mut self, blob: &mut [u8]) -> Option<usize> {
         let manifest = self.manifest().await.ok()??;
         let len = manifest.len as usize;
-        if len > self.blob.len() {
+        if len > blob.len() {
             return None;
         }
         for (index, start) in (0..len).step_by(CONFIG_FRAGMENT_LEN).enumerate() {
@@ -332,13 +342,12 @@ impl Store {
             if fragment.len() != end - start {
                 return None;
             }
-            self.blob[start..end].copy_from_slice(fragment);
+            blob[start..end].copy_from_slice(fragment);
         }
-        let blob = &self.blob[..len];
-        if crc32(blob) != manifest.crc {
+        if crc32(&blob[..len]) != manifest.crc {
             return None;
         }
-        Some(blob)
+        Some(len)
     }
 
     /// Persists `cfg` atomically, then its display and dongle power settings,
@@ -352,11 +361,12 @@ impl Store {
 
     /// [`Store::save_config`] with the failure reason.
     pub async fn try_save_config(&mut self, cfg: &DynamicConfig) -> Result<(), StorageError> {
+        let mut blob = BLOB.lock().await;
         let len = cfg
-            .encode(&mut self.blob)
+            .encode(&mut *blob)
             .map_err(|_| StorageError::Codec)?
             .len();
-        let crc = crc32(&self.blob[..len]);
+        let crc = crc32(&blob[..len]);
         let current = self.manifest().await?;
         if let Some(current) = current
             && current.len as usize == len
@@ -369,7 +379,7 @@ impl Store {
         for (index, start) in (0..len).step_by(CONFIG_FRAGMENT_LEN).enumerate() {
             let end = len.min(start + CONFIG_FRAGMENT_LEN);
             let key = StorageKey::config_fragment(bank, index as u8);
-            let fragment: &[u8] = &self.blob[start..end];
+            let fragment: &[u8] = &blob[start..end];
             self.map
                 .store_item(&mut self.data.0, &key, &fragment)
                 .await?;
@@ -580,14 +590,41 @@ impl Store {
     }
 }
 
-/// CRC-32 (IEEE 802.3, reflected, init and xorout `0xFFFFFFFF`).
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+/// CRC-32 of each low nibble: four steps of the reflected `0xEDB88320`
+/// polynomial at once.
+const CRC32_NIBBLE: [u32; 16] = {
+    let mut table = [0; 16];
+    let mut nibble = 0;
+    while nibble < 16 {
+        let mut crc = nibble as u32;
+        let mut bit = 0;
+        while bit < 4 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            bit += 1;
         }
+        table[nibble] = crc;
+        nibble += 1;
+    }
+    table
+};
+
+/// CRC-32 (IEEE 802.3, reflected, init and xorout `0xFFFFFFFF`), a nibble
+/// at a time. Changing it would make every stored config unreadable.
+const fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i] as u32;
+        crc = (crc >> 4) ^ CRC32_NIBBLE[(crc & 0xF) as usize];
+        crc = (crc >> 4) ^ CRC32_NIBBLE[(crc & 0xF) as usize];
+        i += 1;
     }
     !crc
 }
+
+// The standard check values of CRC-32/ISO-HDLC.
+const _: () = {
+    assert!(crc32(b"") == 0);
+    assert!(crc32(b"123456789") == 0xCBF4_3926);
+    assert!(crc32(b"The quick brown fox jumps over the lazy dog") == 0x414F_A339);
+};
