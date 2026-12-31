@@ -71,7 +71,7 @@ pub use debounce::{DebounceEvent, DebounceEvents, Debouncer};
 pub use keymap::{EngineOutputs, HidReport, KeymapEngine, ReportKind, ReportsEnabled, SystemEvent};
 pub use pairing::{
     Admission, BondVerdict, OpenWindow, PAIRING_WINDOW_MS, PairingWindow, bond_admits,
-    bond_verdict, slot_open,
+    bond_verdict, slot_open, unconfirmed_verdict,
 };
 pub use power::{
     ActiveTransport, AdvMode, PowerCommand, PowerCommands, PowerManager, PowerResidency, PowerRole,

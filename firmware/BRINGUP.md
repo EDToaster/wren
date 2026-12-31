@@ -122,6 +122,10 @@ satellite is disconnected; the dongle itself reports no battery. After discovery
 to restart the dongle's scan window; press a key on each sleeping satellite.
 A bond mismatch is not a signal to silently accept a replacement
 peer; replacing boards with stale split bonds needs deliberate re-provisioning.
+A half whose central never confirmed the pairing is the exception: it still
+pairs again by itself, even after a restart. It counts as confirmed, and
+closes, the first time the link carries data. A half paired by an older image
+starts out unconfirmed once, until it next links.
 
 ## Mixed XIAO and nice!nano pair
 
