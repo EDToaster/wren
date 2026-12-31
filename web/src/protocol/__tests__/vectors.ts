@@ -8,6 +8,7 @@ import {
   HMR_PROFILE,
   HML_PROFILE,
   MOCK_DEVICE_INFO,
+  defaultDisplaySettings,
   type Action,
   type ComboDef,
   type HostLinkDiag,
@@ -54,7 +55,7 @@ export const ACTION_VECTORS: [string, Action, string][] = [
 
 export const HML_HEX = "00 01 98 02 af 01 96 01 01 c0 9f f0 87 fc 71";
 export const HMR_HEX = "01 01 98 02 af 01 96 01 01 bf e0 8f f8 83 0e";
-export const DEFAULT_POWER_POLICY_HEX = "d0 0f 98 75 80 dd db 01 04 10 fc 00 ac 02 01 0a";
+export const DEFAULT_POWER_POLICY_HEX = "e0 d4 03 e0 a7 12 80 ba b7 03 04 10 fc 00 ac 02 01 0a";
 export const MOCK_DEVICE_INFO_HEX = "01 00 01 00 2a 08 08 10 00";
 
 export const SAMPLE_COMBO: ComboDef = {
@@ -243,6 +244,11 @@ export const REQUEST_VECTORS: [string, RpcRequest, string][] = [
   ["GetDonglePower", { kind: "GetDonglePower" }, "15"],
   ["SetDonglePower(default)", { kind: "SetDonglePower", policy: { ...DEFAULT_DONGLE_POWER } }, "16 00 00 00 04 10"],
   ["SetDisplay", { kind: "SetDisplay", settings: display }, `14 ${displayHex}`],
+  [
+    "SetDisplay(default)",
+    { kind: "SetDisplay", settings: defaultDisplaySettings() },
+    "14 01 64 00 00 04 44 45 53 4b 03 4d 41 43 00 00 04 42 61 73 65 03 4e 61 76 03 4e 75 6d 03 53 79 73 00 00 00 00",
+  ],
 ];
 
 export const RESPONSE_VECTORS: [string, RpcResponse, string][] = [

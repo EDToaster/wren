@@ -19,7 +19,7 @@ Two designs are built in, **Hedgerow** and **Pocket Bot**. Both show the active 
 | Hold a computer in the list | Pair a new computer in its place. The old one stays until the new one has paired |
 | Hold the computer for a second | Change design |
 
-Computers only find the dongle while a place is pairing. A touch that starts while the screen is dark only wakes it, even if a key is already waking it. Any touch also has the dongle look harder for halves that are away. Names, brightness and the time until the screen turns off are on the configurator's **Screen** tab.
+Computers only find the dongle while a place is pairing. A touch that starts while the screen is dark only wakes it, even if a key is already waking it. Any touch also has the dongle look harder for halves that are away. Names, brightness and the time until the screen turns off are on the configurator's **Screen** tab. A new dongle shows Pocket Bot at full brightness, never turns the screen off, and names the computers on BT1 and BT2 DESK and MAC.
 
 To add your own design, follow [Add a dongle screen](screens.md).
 
@@ -28,7 +28,7 @@ To add your own design, follow [Add a dongle screen](screens.md).
 The dongle and the halves save power separately, on the configurator's **Power** tab:
 
 - **Dongle:** always on unless you turn on its short idle, deep idle or sleep. While it is on, it hears the first key after a pause at once and keeps looking for halves that are asleep.
-- **Halves:** short idle after 2 seconds, deep idle after 15 seconds and sleep after an hour, each of which can be changed or turned off. Both halves share these settings. A key wakes a sleeping half, which then takes a moment to reconnect.
+- **Halves:** short idle after a minute, deep idle after five minutes and sleep after two hours, each of which can be changed or turned off. Both halves share these settings. A key wakes a sleeping half, which then takes a moment to reconnect.
 
 The sleep key puts only the halves to sleep. The dongle turns off with them only if its own sleep is on and no computer is connected over USB.
 
@@ -100,6 +100,7 @@ If the left half used to be the main keyboard, remove its old Bluetooth entry fr
 
 Plug the board into the computer over USB, then use one of these. The bootloader drive appears when it works.
 
+- **Dongle:** press the bootloader key at the top right of the system layer.
 - **Half linked to the dongle:** press the bootloader key on that half's side of the system layer.
 - **Half not linked:** hold its top outer key and all three thumb keys, and nothing else, for five seconds. On the left half the top outer key is Esc. This has not been tried on hardware yet.
 - **Firmware that keeps crashing:** after three crashes in a row with USB plugged in, the board goes to its bootloader by itself.

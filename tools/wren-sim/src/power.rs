@@ -114,12 +114,21 @@ struct Day {
 }
 impl Day {
     fn new(optimized: bool, host_ms: f64) -> Self {
+        // Pinned rather than the factory policy, whose idle tiers trade
+        // battery for staying awake: this compares the 2 s / 15 s / 1 h
+        // retuning and the scan changes against the old firmware.
         let policy = if optimized {
-            PowerPolicy::DEFAULT
+            PowerPolicy {
+                short_idle_ms: 2_000,
+                deep_idle_ms: 15_000,
+                sleep_timeout_ms: 3_600_000,
+                ..PowerPolicy::DEFAULT
+            }
         } else {
             PowerPolicy {
                 short_idle_ms: 5_000,
                 deep_idle_ms: 60_000,
+                sleep_timeout_ms: 3_600_000,
                 ..PowerPolicy::DEFAULT
             }
         };

@@ -9,7 +9,7 @@
  */
 import { CORNE_KEY_COUNT, MAX_COMBOS, MAX_HOLD_TAP_PROFILES, MAX_LAYERS, MOD_LSHIFT, PROTOCOL_VERSION } from "./constants";
 import { kc } from "./keycodes";
-import type { Action, ComboDef, Component, DeviceInfo, DonglePower, HoldTapProfile, PowerPolicy } from "./types";
+import type { Action, ComboDef, Component, DeviceInfo, DisplaySettings, DonglePower, HoldTapProfile, PowerPolicy } from "./types";
 
 // ---- Action shorthands -----------------------------------------------------
 export const KP = (name: string, mods = 0): Action => ({ kind: "Key", code: kc(name), mods });
@@ -136,7 +136,7 @@ const NUM: Action[] = [
 /** Hold the Nav or Num layer key, then the other one. */
 const SYSTEM: Action[] = [
   TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,
-  TRANS, TRANS, TRANS, TRANS, TRANS, BT_CLR,
+  BT_CLR, TRANS, TRANS, TRANS, TRANS, BOOT("Dongle"),
   TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,
   TRANS, TRANS, TRANS, TRANS, TRANS, BOOT("Left"),
   TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,
@@ -176,9 +176,9 @@ export const DEFAULT_DONGLE_POWER: Readonly<DonglePower> = Object.freeze({
 });
 
 export const DEFAULT_POWER_POLICY: Readonly<PowerPolicy> = Object.freeze({
-  short_idle_ms: 2_000,
-  deep_idle_ms: 15_000,
-  sleep_timeout_ms: 3_600_000,
+  short_idle_ms: 60_000,
+  deep_idle_ms: 300_000,
+  sleep_timeout_ms: 7_200_000,
   short_idle_subrate: 4,
   deep_idle_subrate: 16,
   split_tx_power_dbm: -4,
@@ -187,6 +187,20 @@ export const DEFAULT_POWER_POLICY: Readonly<PowerPolicy> = Object.freeze({
   debounce_press_ms: 1,
   debounce_release_ms: 10,
 });
+
+/**
+ * Dongle screen defaults, matching `DisplaySettings::default()`: screen 1 at
+ * 100 %, never turning off, Bluetooth profiles 0 and 1 named DESK and MAC.
+ */
+export function defaultDisplaySettings(): DisplaySettings {
+  return {
+    screen: 1,
+    brightness_pct: 100,
+    off_after_min: 0,
+    host_names: ["", "DESK", "MAC", "", ""],
+    layer_names: ["Base", "Nav", "Num", "Sys", "", "", "", ""],
+  };
+}
 
 export const MOCK_DEVICE_INFO: Readonly<DeviceInfo> = Object.freeze({
   protocol_version: PROTOCOL_VERSION,

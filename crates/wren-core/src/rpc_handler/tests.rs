@@ -592,8 +592,8 @@ fn set_display_edits_ram_and_get_display_reports_the_screen_count() {
     let (mut config, mut state) = setup();
     state.screens = 2;
     let mut settings = DisplaySettings {
-        screen: 1,
-        brightness_pct: 100,
+        screen: 0,
+        brightness_pct: 55,
         ..DisplaySettings::default()
     };
     settings.host_names[2] = "Work".try_into().unwrap();
@@ -617,22 +617,35 @@ fn set_display_edits_ram_and_get_display_reports_the_screen_count() {
 
 #[test]
 fn set_display_rejects_a_screen_the_firmware_lacks() {
-    // Without a screen only screen 0 is accepted.
+    // Without a screen only screen 0 is accepted, not even the factory
+    // screen 1.
+    assert_eq!(DisplaySettings::default().screen, 1);
     assert_rejected(
-        RpcRequest::SetDisplay(DisplaySettings {
-            screen: 1,
-            ..DisplaySettings::default()
-        }),
+        RpcRequest::SetDisplay(DisplaySettings::default()),
         RpcError::InvalidParameter,
     );
     assert_rejected(
         RpcRequest::SetDisplay(DisplaySettings {
+            screen: 0,
             brightness_pct: 0,
             ..DisplaySettings::default()
         }),
         RpcError::InvalidParameter,
     );
     let (mut config, mut state) = setup();
+    assert_eq!(
+        handle_rpc_request(
+            RpcRequest::SetDisplay(DisplaySettings {
+                screen: 0,
+                ..DisplaySettings::default()
+            }),
+            &mut config,
+            &mut state,
+        )
+        .0,
+        RpcResponse::Ok
+    );
+    state.screens = 2;
     assert_eq!(
         handle_rpc_request(
             RpcRequest::SetDisplay(DisplaySettings::default()),
@@ -642,7 +655,6 @@ fn set_display_rejects_a_screen_the_firmware_lacks() {
         .0,
         RpcResponse::Ok
     );
-    state.screens = 2;
     let (response, _) = handle_rpc_request(
         RpcRequest::SetDisplay(DisplaySettings {
             screen: 2,

@@ -197,7 +197,9 @@ const TRANSPORTS: [Transport; 4] = [
 
 #[test]
 fn largest_set_display_crosses_every_transport() {
+    // A board without a screen takes only screen 0.
     let settings = DisplaySettings {
+        screen: 0,
         host_names: core::array::from_fn(|_| "~".repeat(HOST_NAME_LEN).parse().unwrap()),
         layer_names: core::array::from_fn(|_| "~".repeat(LAYER_NAME_LEN).parse().unwrap()),
         ..DisplaySettings::default()
@@ -603,7 +605,7 @@ fn invalid_inputs_are_rejected_and_change_nothing() {
         ),
         (
             RpcRequest::SetPowerPolicy(PowerPolicy {
-                short_idle_ms: 60_000,
+                short_idle_ms: policy.deep_idle_ms,
                 ..policy
             }),
             RpcError::InvalidParameter,

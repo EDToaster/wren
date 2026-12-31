@@ -17,7 +17,8 @@ import {
   type StateEstimate,
 } from "./powerModel";
 
-const policy: PowerPolicy = { ...DEFAULT_POWER_POLICY };
+/** The 2 s / 15 s / 1 h tiers `tools/wren-sim` models, not the factory policy. */
+const policy: PowerPolicy = { ...DEFAULT_POWER_POLICY, short_idle_ms: 2_000, deep_idle_ms: 15_000, sleep_timeout_ms: 3_600_000 };
 const inputs = (patch: Partial<PowerModelInputs> = {}): PowerModelInputs => ({ ...DEFAULT_MODEL_INPUTS, ...patch });
 const byState = (rows: StateEstimate[]) => Object.fromEntries(rows.map((r) => [r.state, r])) as Record<StateEstimate["state"], StateEstimate>;
 
@@ -92,10 +93,12 @@ describe("daily projection", () => {
 
   it("restores a default time inside valid neighbours or makes room for it", () => {
     expect(enableTier({ ...policy, short_idle_ms: 0, deep_idle_ms: 1000 }, "short_idle_ms")).toEqual({ short_idle_ms: 900 });
-    expect(enableTier({ ...policy, short_idle_ms: 20_000, deep_idle_ms: 0 }, "deep_idle_ms")).toEqual({ deep_idle_ms: 21_000 });
+    expect(enableTier({ ...policy, short_idle_ms: 20_000, deep_idle_ms: 0 }, "deep_idle_ms")).toEqual({ deep_idle_ms: DEFAULT_POWER_POLICY.deep_idle_ms });
+    expect(enableTier({ ...policy, short_idle_ms: 400_000, deep_idle_ms: 0 }, "deep_idle_ms")).toEqual({ deep_idle_ms: 401_000 });
     expect(enableTier({ ...policy, short_idle_ms: 59_900, deep_idle_ms: 0, sleep_timeout_ms: 60_000 }, "deep_idle_ms"))
       .toEqual({ deep_idle_ms: 60_000, sleep_timeout_ms: 120_000 });
-    expect(enableTier({ ...policy, deep_idle_ms: 3_600_000, sleep_timeout_ms: 0 }, "sleep_timeout_ms")).toEqual({ sleep_timeout_ms: 3_660_000 });
+    expect(enableTier({ ...policy, sleep_timeout_ms: 0 }, "sleep_timeout_ms")).toEqual({ sleep_timeout_ms: DEFAULT_POWER_POLICY.sleep_timeout_ms });
+    expect(enableTier({ ...policy, deep_idle_ms: 7_200_000, sleep_timeout_ms: 0 }, "sleep_timeout_ms")).toEqual({ sleep_timeout_ms: 7_260_000 });
   });
 
   it("skips disabled tiers during pauses and absences, including sleep directly from active", () => {
@@ -128,7 +131,7 @@ describe("daily projection", () => {
     expect(sleep.central.boardUa).toBeCloseTo(19, 9);
   });
 
-  it("projects longer life for the retuned 2 s / 15 s defaults than the old 5 s / 60 s", () => {
+  it("projects longer life for the retuned 2 s / 15 s tiers than the old 5 s / 60 s", () => {
     const old = estimateBattery({ ...policy, short_idle_ms: 5_000, deep_idle_ms: 60_000 }, 110, DEFAULT_DAILY_PROFILE, inputs());
     const tuned = estimateBattery(policy, 110, DEFAULT_DAILY_PROFILE, inputs());
     expect(tuned.central.boardDays).toBeGreaterThan(old.central.boardDays);

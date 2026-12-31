@@ -227,7 +227,7 @@ describe("schema golden vectors", () => {
     expect(hex(encodePowerPolicy({ ...DEFAULT_POWER_POLICY }))).toBe(DEFAULT_POWER_POLICY_HEX);
     expect(decodePowerPolicy(fromHex(DEFAULT_POWER_POLICY_HEX))).toEqual(DEFAULT_POWER_POLICY);
     const extreme: PowerPolicy = { ...DEFAULT_POWER_POLICY, split_tx_power_dbm: -40, host_tx_power_dbm: 8, sleep_timeout_ms: 0 };
-    expect(hex(encodePowerPolicy(extreme))).toBe("d0 0f 98 75 00 04 10 d8 08 ac 02 01 0a");
+    expect(hex(encodePowerPolicy(extreme))).toBe("e0 d4 03 e0 a7 12 00 04 10 d8 08 ac 02 01 0a");
   });
 
   it("LinkDiagnostics matches the Rust fixture and rejects a wrong host count", () => {
@@ -472,7 +472,8 @@ describe("Corne defaults", () => {
     expect(num![39]).toEqual({ kind: "Key", code: kc("DEL"), mods: 0 });
     expect(num![40]).toEqual({ kind: "MomentaryLayer", layer: 3 });
     expect(system).toHaveLength(CORNE_KEY_COUNT);
-    expect(system![11]).toEqual({ kind: "BtClear" });
+    expect(system![6]).toEqual({ kind: "BtClear" });
+    expect(system![11]).toEqual({ kind: "BootloaderOn", component: "Dongle" });
     expect(system![23]).toEqual({ kind: "BootloaderOn", component: "Left" });
     expect(system![35]).toEqual({ kind: "BootloaderOn", component: "Right" });
     expect(maskToPositions(HML_PROFILE.hold_trigger_mask)).toEqual([6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 39, 40, 41]);
@@ -652,13 +653,13 @@ describe("MockWrenTransport end-to-end", () => {
     await t.connect();
     const c = new WrenClient(t);
     expect((await c.status()).split_subrate_factor).toBe(1);
-    now = 1_999;
+    now = 59_999;
     expect((await c.status()).power_state).toBe("Active");
-    now = 2_000;
+    now = 60_000;
     expect(await c.status()).toMatchObject({ power_state: "ShortIdle", split_subrate_factor: 4 });
-    now = 15_000;
+    now = 300_000;
     expect(await c.status()).toMatchObject({ power_state: "DeepIdle", split_subrate_factor: 16 });
-    now = 3_600_001;
+    now = 7_200_001;
     expect(await c.status()).toMatchObject({ power_state: "CoordinatedSleep", split_connected: false, peripheral_battery_mv: 0 });
   });
 
@@ -726,13 +727,13 @@ describe("MockWrenTransport end-to-end", () => {
     await t.connect();
     const c = new WrenClient(t);
     const boot = (await c.getDiagnostics())!;
-    now = 20_000;
+    now = 320_000;
     const later = (await c.getDiagnostics())!;
     expect((await c.status()).power_state).toBe("DeepIdle");
-    // 0–2 s Active, 2–15 s ShortIdle, 15–20 s DeepIdle under the default policy.
-    expect(later.active_ms - boot.active_ms).toBe(2_000);
-    expect(later.short_idle_ms - boot.short_idle_ms).toBe(13_000);
-    expect(later.deep_idle_ms - boot.deep_idle_ms).toBe(5_000);
+    // 0–60 s Active, 60–300 s ShortIdle, 300–320 s DeepIdle under the default policy.
+    expect(later.active_ms - boot.active_ms).toBe(60_000);
+    expect(later.short_idle_ms - boot.short_idle_ms).toBe(240_000);
+    expect(later.deep_idle_ms - boot.deep_idle_ms).toBe(20_000);
     expect(later.split).toMatchObject({ subrate_factor: 1, subrate_continuation: 0, peripheral_latency: 79 });
     expect((await c.status()).split_subrate_factor).toBe(1);
     expect(later.matrix_wakes).toBe(boot.matrix_wakes);

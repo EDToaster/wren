@@ -29,18 +29,23 @@ pub struct DisplaySettings {
 }
 
 impl Default for DisplaySettings {
-    /// Screen 0 at 80 %, off after 10 minutes, no host names, and the
-    /// layers of the factory keymap named Base, Nav, Num and Sys.
+    /// Screen 1 at 100 %, never turning off, Bluetooth profiles 0 and 1
+    /// named DESK and MAC, and the layers of the factory keymap named Base,
+    /// Nav, Num and Sys.
     fn default() -> Self {
+        let mut host_names: [String<HOST_NAME_LEN>; HOST_PLACES] = Default::default();
+        for (name, default) in host_names.iter_mut().zip(["", "DESK", "MAC"]) {
+            let _ = name.push_str(default);
+        }
         let mut layer_names: [String<LAYER_NAME_LEN>; crate::MAX_LAYERS] = Default::default();
         for (name, default) in layer_names.iter_mut().zip(["Base", "Nav", "Num", "Sys"]) {
             let _ = name.push_str(default);
         }
         Self {
-            screen: 0,
-            brightness_pct: 80,
-            off_after_min: 10,
-            host_names: Default::default(),
+            screen: 1,
+            brightness_pct: 100,
+            off_after_min: 0,
+            host_names,
             layer_names,
         }
     }
