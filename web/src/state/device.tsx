@@ -31,6 +31,7 @@ import {
 } from "../transport";
 
 import { desktop, NativeTransport, type NativeChoice, type PickDevice } from "../transport/native";
+import { startPolling } from "../lib/poll";
 import { mergeDisplay } from "./display";
 
 interface Picker {
@@ -230,7 +231,9 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
     const c = clientRef.current;
     if (!c) return;
     try {
-      setStatus(await c.status());
+      const status = await c.status();
+      // A reply that lands after a disconnect or reconnect belongs to a dead link.
+      if (clientRef.current === c) setStatus(status);
     } catch {
       /* transient — next poll retries */
     }
@@ -308,8 +311,7 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (phase !== "ready") return;
-    const id = setInterval(refreshStatus, STATUS_POLL_MS);
-    return () => clearInterval(id);
+    return startPolling(refreshStatus, STATUS_POLL_MS);
   }, [phase, refreshStatus]);
 
   /** Runs an RPC mutation with error reporting; returns success. */

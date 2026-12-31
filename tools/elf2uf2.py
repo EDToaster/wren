@@ -30,18 +30,33 @@ APP_FLASH_START = {
 APP_FLASH_END = 0x000EC000
 BLOCK_PAYLOAD_SIZE = 256
 
+ELF_HEADER_SIZE = 52
+PROGRAM_HEADER_SIZE = 32
+EM_ARM = 40
+PT_LOAD = 1
+
 
 def parse_elf_load_segments(elf: bytes, board: str) -> list[tuple[int, bytes]]:
     app_start = APP_FLASH_START[board]
-    if len(elf) < 52 or elf[:4] != b"\x7fELF":
+    if len(elf) < 4 or elf[:4] != b"\x7fELF":
         raise ValueError("input is not an ELF file")
+    if len(elf) < ELF_HEADER_SIZE:
+        raise ValueError(f"truncated ELF header ({len(elf)} of {ELF_HEADER_SIZE} bytes)")
     ei_class, ei_data = elf[4], elf[5]
-    if ei_class != 1 or ei_data != 1:
+    (e_machine,) = struct.unpack_from("<H", elf, 18)
+    if ei_class != 1 or ei_data != 1 or e_machine != EM_ARM:
         raise ValueError("expected 32-bit little-endian ARM ELF")
 
     e_phoff, _e_shoff, _e_flags, _e_ehsize, e_phentsize, e_phnum = struct.unpack_from(
         "<IIIHHH", elf, 28
     )
+    if e_phnum and e_phentsize < PROGRAM_HEADER_SIZE:
+        raise ValueError(f"program header entry size {e_phentsize} is below {PROGRAM_HEADER_SIZE}")
+    if e_phoff + e_phnum * e_phentsize > len(elf):
+        raise ValueError(
+            f"truncated ELF: {e_phnum} program headers at offset 0x{e_phoff:x} "
+            f"run past the end of the {len(elf)}-byte file"
+        )
 
     segments: list[tuple[int, bytes]] = []
     for idx in range(e_phnum):
@@ -49,8 +64,13 @@ def parse_elf_load_segments(elf: bytes, board: str) -> list[tuple[int, bytes]]:
         p_type, p_offset, p_vaddr, p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = (
             struct.unpack_from("<IIIIIIII", elf, off)
         )
-        if p_type != 1 or p_filesz == 0:
+        if p_type != PT_LOAD or p_filesz == 0:
             continue
+        if p_offset + p_filesz > len(elf):
+            raise ValueError(
+                f"truncated ELF: PT_LOAD segment {idx} (file offset 0x{p_offset:x}, "
+                f"{p_filesz} bytes) runs past the end of the {len(elf)}-byte file"
+            )
         # Use physical load address (p_paddr) so .data LMA in flash is placed correctly.
         load_addr = p_paddr
         data = elf[p_offset : p_offset + p_filesz]
@@ -65,6 +85,13 @@ def parse_elf_load_segments(elf: bytes, board: str) -> list[tuple[int, bytes]]:
         raise ValueError("ELF contains no loadable flash segments")
 
     segments.sort(key=lambda s: s[0])
+    for (prev_addr, prev_data), (addr, _data) in zip(segments, segments[1:]):
+        prev_end = prev_addr + len(prev_data)
+        if addr < prev_end:
+            raise ValueError(
+                f"PT_LOAD segments 0x{prev_addr:08x}..0x{prev_end:08x} and "
+                f"0x{addr:08x}.. overlap; one would overwrite the other in flash"
+            )
     if segments[0][0] != app_start:
         raise ValueError(
             f"image starts at 0x{segments[0][0]:08x}, but the {board} bootloader starts "

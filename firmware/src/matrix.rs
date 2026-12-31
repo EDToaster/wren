@@ -57,9 +57,10 @@ impl<'a> AsyncMatrix<'a> {
                 // the losing waits disarms their SENSE bits.
                 select_array(self.pins.rows.each_mut().map(|r| r.wait_for_high())).await;
                 diag::matrix_wake();
-            }
-            for col in &mut self.pins.cols {
-                col.set_low();
+                // Otherwise the previous scan already left every column low.
+                for col in &mut self.pins.cols {
+                    col.set_low();
+                }
             }
             let mut raw = [[false; 6]; 4];
             for (c, col) in self.pins.cols.iter_mut().enumerate() {

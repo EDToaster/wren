@@ -67,8 +67,8 @@ export function Welcome() {
         <ConnectCard
           title="USB / Bluetooth"
           body={desktop
-            ? "Connect the left half by USB or use a paired Wren keyboard through the system’s HID interface."
-            : "Plug in the left (central) half, or pick a Wren that is already paired over Bluetooth. Both connect through WebHID on macOS, Windows and Linux."}
+            ? "Connect the left half (or your dongle) by USB or use a paired Wren keyboard through the system’s HID interface."
+            : "Plug in the left (central) half or your dongle, or pick a Wren that is already paired over Bluetooth. Both connect through WebHID on macOS, Windows and Linux."}
           supported={hid}
           unsupported={!secure ? "Requires HTTPS or localhost." : "WebHID needs Chrome, Edge or Opera on desktop."}
           action={() => void connect("hid")}
@@ -96,7 +96,7 @@ export function Welcome() {
         />
       </div>
       <p className="connect-hint muted small">
-        {desktop ? "Only the left half stores your keymap. Connect it to read or change your settings." :
+        {desktop ? "Only the left half, or the dongle if you use one, stores your keymap. Connect it to read or change your settings." :
           "Paired keyboard missing from the picker? Update its firmware, then forget Wren in Bluetooth settings and pair it again."}
       </p>
     </div>
