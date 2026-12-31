@@ -113,6 +113,22 @@ impl ComboState {
         self.pending.first().map(|key| key.time_ms)
     }
 
+    /// Back to the power-on state, in place.
+    pub(super) fn reset(&mut self) {
+        let Self {
+            pending,
+            candidates,
+            fully_pressed,
+            deadline_ms,
+            active,
+        } = self;
+        pending.clear();
+        *candidates = 0;
+        *fully_pressed = None;
+        *deadline_ms = None;
+        active.clear();
+    }
+
     pub(super) fn is_idle(&self) -> bool {
         self.pending.is_empty() && self.active.is_empty()
     }
@@ -328,11 +344,9 @@ impl KeymapEngine {
     /// The candidate set after `key` joins the pending keys: the combos
     /// that contain `key` and every pending key and can still complete in
     /// time. 0 means `key` cannot join.
+    #[inline(never)]
     fn combo_candidates_with(&self, key: PendingKey, config: &DynamicConfig) -> u16 {
         let pending = &self.combos.pending;
-        // Bit 0 is always set, so `leading_zeros` is at most 7.
-        let layers = self.physical_layer_mask();
-        let layer_bit = 1u8 << (u8::BITS - 1 - layers.leading_zeros());
         let first = pending.first().copied().unwrap_or(key);
         let set = if pending.is_empty() {
             u16::MAX
@@ -340,17 +354,27 @@ impl KeymapEngine {
             self.combos.candidates
         };
 
-        candidates(set, config)
+        // Most keys belong to no combo; they are known without working out
+        // the layers, which walks every held position.
+        let fits = candidates(set, config)
             .filter(|(id, combo)| {
                 combo.enabled
                     && combo.keys.len() >= ComboDef::MIN_KEYS
                     && combo.keys.len() > pending.len()
-                    && combo.layer_mask & layer_bit != 0
                     && combo.keys.contains(&key.position)
                     && pending.iter().all(|k| combo.keys.contains(&k.position))
                     && key.time_ms < timeout_at(first, combo)
                     && !self.combos.is_active(*id)
             })
+            .fold(0, |set, (id, _)| set | 1 << id);
+        if fits == 0 {
+            return 0;
+        }
+        // Bit 0 is always set, so `leading_zeros` is at most 7.
+        let layers = self.physical_layer_mask();
+        let layer_bit = 1u8 << (u8::BITS - 1 - layers.leading_zeros());
+        candidates(fits, config)
+            .filter(|(_, combo)| combo.layer_mask & layer_bit != 0)
             .fold(0, |set, (id, _)| set | 1 << id)
     }
 

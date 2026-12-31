@@ -117,6 +117,7 @@
 //! its keys were pressed, even if its slot is edited before it is applied.
 
 mod combo;
+mod held;
 mod report;
 
 #[cfg(test)]
@@ -129,6 +130,7 @@ use wren_protocol::{
 
 use crate::config::DynamicConfig;
 use combo::ComboState;
+use held::{HeldSlots, bits};
 
 pub use report::{
     BOOT_REPORT_KEYS, EngineOutputs, HidReport, MAX_OUTPUT_REPORTS, MAX_SYSTEM_EVENTS, ReportKind,
@@ -293,7 +295,7 @@ enum Decision {
 pub struct KeymapEngine {
     /// Bit `i` set: physical key `i` is down.
     down: u64,
-    held: [Held; SLOT_COUNT],
+    held: HeldSlots,
     /// Layers switched on by [`Action::ToggleLayer`] or
     /// [`KeymapEngine::lock_layer`].
     toggled_layers: u8,
@@ -341,7 +343,7 @@ impl KeymapEngine {
     pub const fn new() -> Self {
         Self {
             down: 0,
-            held: [Held::Nothing; SLOT_COUNT],
+            held: HeldSlots::EMPTY,
             toggled_layers: 0,
             layer_mask: 1,
             press_order: 0,
@@ -472,11 +474,8 @@ impl KeymapEngine {
     /// when nothing is connected for a while. Notes what the keys down
     /// held, for [`KeymapEngine::step_back`].
     pub fn step_away(&mut self) -> Option<HidReport> {
-        self.away.copy_from_slice(&self.held[..MAX_KEYS]);
-        self.noted = (self.away.iter().enumerate())
-            .filter(|(_, held)| matches!(held, Held::Key { .. }))
-            .fold(0, |keys, (position, _)| keys | 1 << position)
-            & self.down;
+        self.away.copy_from_slice(self.held.physical());
+        self.noted = self.held.physical_key_positions() & self.down;
         self.let_go()
     }
 
@@ -486,14 +485,14 @@ impl KeymapEngine {
     /// left, and a key held by a combo, stay up until released.
     pub fn step_back(&mut self) {
         let keys = core::mem::take(&mut self.noted) & self.left_behind;
-        for (position, (held, away)) in self.held.iter_mut().zip(self.away).enumerate() {
-            if keys >> position & 1 == 1 {
-                *held = away;
-            }
+        for position in bits(keys.into()).filter(|position| *position < MAX_KEYS) {
+            self.held.set(position, self.away[position]);
         }
         self.left_behind &= !keys;
         self.down |= keys;
-        self.emit_report(&mut EngineOutputs::new());
+        // The computer that is back still has the report it was left with;
+        // only the engine's record of it is brought up to date here.
+        let _ = self.refresh_report();
     }
 
     /// The computer [`KeymapEngine::step_away`] left will not come back.
@@ -507,17 +506,23 @@ impl KeymapEngine {
         self.observed = 0;
         let held = &self.held;
         let mut kept = self.combos.keep_layer_combos(|id| {
-            matches!(held[usize::from(COMBO_POSITION_BASE + id)], Held::Layer(_))
+            matches!(
+                held.get(usize::from(COMBO_POSITION_BASE + id)),
+                Some(Held::Layer(_))
+            )
         });
-        for (position, held) in self.held.iter_mut().enumerate() {
-            // A layer whose release was dropped above is let go here.
-            let owner = matches!(held, Held::Layer(_))
+        // Every key or modifier is let go. Of the layers, only those still
+        // held by a key down or a combo kept stay; a layer whose release was
+        // dropped above is let go here.
+        let occupied = self.held.key_positions() | self.held.layer_positions();
+        for position in bits(occupied) {
+            let owner = matches!(self.held.get(position), Some(Held::Layer(_)))
                 && match position.checked_sub(MAX_KEYS) {
                     None => self.down >> position & 1 == 1,
                     Some(id) => self.combos.is_active(id as u8),
                 };
             if !owner {
-                *held = Held::Nothing;
+                self.held.set(position, Held::Nothing);
             } else if position < MAX_KEYS {
                 kept |= 1 << position;
             }
@@ -527,9 +532,7 @@ impl KeymapEngine {
         self.down &= kept;
         self.carried = self.down;
         self.update_layers();
-        let mut out = EngineOutputs::new();
-        self.emit_report(&mut out);
-        out.reports.last().copied()
+        self.refresh_report()
     }
 
     /// Notes that the physical keys in `keys` are up, as a split half
@@ -618,7 +621,45 @@ impl KeymapEngine {
     pub fn reset(&mut self) -> EngineOutputs {
         let mut out = EngineOutputs::new();
         let had_keys = !self.report.is_empty();
-        *self = Self::new();
+        // Field by field rather than `*self = Self::new()`, which builds the
+        // whole engine on the stack first. Naming every field makes a new
+        // one a compile error here until it is reset too.
+        let Self {
+            down,
+            held,
+            toggled_layers,
+            layer_mask,
+            press_order,
+            undecided,
+            captured,
+            observed,
+            last_tap_ms,
+            last_tap_position,
+            combos,
+            report,
+            left_behind,
+            lost,
+            carried,
+            noted,
+            away,
+        } = self;
+        *down = 0;
+        held.clear();
+        *toggled_layers = 0;
+        *layer_mask = 1;
+        *press_order = 0;
+        *undecided = None;
+        captured.clear();
+        *observed = 0;
+        *last_tap_ms = None;
+        *last_tap_position = None;
+        combos.reset();
+        *report = HidReport::EMPTY;
+        *left_behind = 0;
+        *lost = 0;
+        *carried = 0;
+        *noted = 0;
+        away.fill(Held::Nothing);
         if had_keys {
             out.push_report(HidReport::EMPTY);
         }
@@ -948,13 +989,14 @@ impl KeymapEngine {
             out.push_report(up);
         }
         self.press_order = self.press_order.wrapping_add(1);
-        if let Some(slot) = self.held.get_mut(usize::from(position)) {
-            *slot = Held::Key {
+        self.held.set(
+            usize::from(position),
+            Held::Key {
                 code,
                 mods,
                 order: self.press_order,
-            };
-        }
+            },
+        );
         self.emit_report(out);
     }
 
@@ -962,11 +1004,12 @@ impl KeymapEngine {
     /// usage, because the host has it down for the latest held key with that
     /// code and that key has a different chord, the current report without
     /// that usage.
+    #[inline(never)]
     fn retrigger_report(&self, code: KeyCode, mods: Modifiers) -> Option<HidReport> {
         let latest_chord = self
             .held
-            .iter()
-            .filter_map(|held| match *held {
+            .keys()
+            .filter_map(|(_, held)| match held {
                 Held::Key {
                     code: held_code,
                     mods,
@@ -1002,9 +1045,7 @@ impl KeymapEngine {
         if usize::from(layer) >= MAX_LAYERS {
             return;
         }
-        if let Some(slot) = self.held.get_mut(usize::from(position)) {
-            *slot = Held::Layer(layer);
-        }
+        self.held.set(usize::from(position), Held::Layer(layer));
         self.update_layers();
     }
 
@@ -1018,13 +1059,10 @@ impl KeymapEngine {
 
     /// Undoes whatever the press of `position` did.
     fn release(&mut self, position: u8, out: &mut EngineOutputs) {
-        let Some(slot) = self.held.get_mut(usize::from(position)) else {
-            return;
-        };
-        match core::mem::replace(slot, Held::Nothing) {
-            Held::Nothing => {}
-            Held::Key { .. } => self.emit_report(out),
-            Held::Layer(_) => self.update_layers(),
+        match self.held.take(usize::from(position)) {
+            None | Some(Held::Nothing) => {}
+            Some(Held::Key { .. }) => self.emit_report(out),
+            Some(Held::Layer(_)) => self.update_layers(),
         }
     }
 
@@ -1032,19 +1070,20 @@ impl KeymapEngine {
     /// without layers whose release is still queued behind an undecided
     /// hold-tap. Presses still queued are not known to be layers yet.
     fn physical_layer_mask(&self) -> u8 {
-        self.held
+        if self.held.layer_positions() == 0 {
+            return self.base_mask();
+        }
+        let released = self
+            .captured
             .iter()
-            .enumerate()
-            .fold(self.base_mask(), |mask, (position, held)| {
-                let released = self
-                    .captured
-                    .iter()
-                    .any(|event| !event.pressed && usize::from(event.position) == position);
-                match held {
-                    Held::Layer(layer) if !released => mask | 1 << layer,
-                    _ => mask,
-                }
-            })
+            .filter(|event| !event.pressed)
+            .fold(0u128, |set, event| {
+                set | 1u128.checked_shl(event.position.into()).unwrap_or(0)
+            });
+        self.held
+            .layers()
+            .filter(|(position, _)| released >> position & 1 == 0)
+            .fold(self.base_mask(), |mask, (_, layer)| mask | 1 << layer)
     }
 
     /// Layers active whatever keys are held.
@@ -1052,14 +1091,12 @@ impl KeymapEngine {
         1 | self.toggled_layers
     }
 
+    #[inline(never)]
     fn update_layers(&mut self) {
         self.layer_mask = self
             .held
-            .iter()
-            .fold(self.base_mask(), |mask, held| match held {
-                Held::Layer(layer) => mask | 1 << layer,
-                _ => mask,
-            });
+            .layers()
+            .fold(self.base_mask(), |mask, (_, layer)| mask | 1 << layer);
     }
 
     /// Queues the current report if it differs from the last one sent.
@@ -1069,6 +1106,16 @@ impl KeymapEngine {
             self.report = report;
             out.push_report(report);
         }
+    }
+
+    /// Makes the current report the last one sent and returns it, if it
+    /// differs from the last one sent.
+    fn refresh_report(&mut self) -> Option<HidReport> {
+        let report = self.build_report();
+        (report != self.report).then(|| {
+            self.report = report;
+            report
+        })
     }
 
     /// Derives the report from the keys currently held. Keys the host
@@ -1083,8 +1130,8 @@ impl KeymapEngine {
         let mut consumer: Option<(u32, u16)> = None;
         let newer = |order: u32, than: Option<u32>| than.is_none_or(|than| order > than);
 
-        for held in &self.held {
-            let Held::Key { code, mods, order } = *held else {
+        for (_, held) in self.held.keys() {
+            let Held::Key { code, mods, order } = held else {
                 continue;
             };
             if let Some(mask) = code.modifier_mask() {
@@ -1138,8 +1185,8 @@ impl KeymapEngine {
         let mut placed: Option<u32> = None;
         while let Some((order, usage)) = self
             .held
-            .iter()
-            .filter_map(|held| match *held {
+            .keys()
+            .filter_map(|(_, held)| match held {
                 Held::Key { code, order, .. } if !code.is_modifier() => {
                     Some((order, code.hid_usage()?))
                 }

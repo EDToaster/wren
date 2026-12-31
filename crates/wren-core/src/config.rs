@@ -170,37 +170,60 @@ impl DynamicConfig {
     /// - Every combo slot is disabled.
     /// - [`PowerPolicy::DEFAULT`].
     pub fn corne_default() -> Self {
-        let mut layers = [corne::widen_layer(&TRANSPARENT_LAYER); MAX_LAYERS];
-        layers[corne::LAYER_BASE as usize] = corne::widen_layer(&BASE_LAYER);
-        layers[corne::LAYER_NAV as usize] = corne::widen_layer(&NAV_LAYER);
-        layers[corne::LAYER_NUM as usize] = corne::widen_layer(&NUM_LAYER);
-        layers[corne::LAYER_SYSTEM as usize] = corne::widen_layer(&SYSTEM_LAYER);
-
-        let hold_tap_profiles = core::array::from_fn(|slot| match slot as u8 {
-            corne::HML_PROFILE_ID => HML_PROFILE,
-            corne::HMR_PROFILE_ID => HMR_PROFILE,
-            id => corne::unused_hold_tap_profile(id),
-        });
-
-        let combos = core::array::from_fn(|slot| ComboDef {
-            id: slot as u8,
-            enabled: false,
-            layer_mask: ComboDef::ALL_LAYERS,
-            timeout_ms: DEFAULT_COMBO_TIMEOUT_MS,
-            keys: ComboKeys::new(),
-            action: Action::NoOp,
-        });
-
-        Self {
+        let mut config = Self {
             version: PROTOCOL_VERSION,
             key_count: CorneMatrixMap::KEY_COUNT,
-            layers,
-            hold_tap_profiles,
-            combos,
+            layers: [[Action::NoOp; MAX_KEYS]; MAX_LAYERS],
+            hold_tap_profiles: [corne::unused_hold_tap_profile(0); MAX_HOLD_TAP_PROFILES],
+            combos: core::array::from_fn(|_| unused_combo(0)),
             power_policy: PowerPolicy::DEFAULT,
             display: DisplaySettings::default(),
             dongle_power: DonglePower::DEFAULT,
+        };
+        config.reset_to_default();
+        config
+    }
+
+    /// Turns `self` into [`DynamicConfig::corne_default`] in place, without
+    /// a second config on the stack.
+    pub fn reset_to_default(&mut self) {
+        let Self {
+            version,
+            key_count,
+            layers,
+            hold_tap_profiles,
+            combos,
+            power_policy,
+            display,
+            dongle_power,
+        } = self;
+        *version = PROTOCOL_VERSION;
+        *key_count = CorneMatrixMap::KEY_COUNT;
+        for (index, layer) in layers.iter_mut().enumerate() {
+            let keys = match index as u8 {
+                corne::LAYER_BASE => &BASE_LAYER,
+                corne::LAYER_NAV => &NAV_LAYER,
+                corne::LAYER_NUM => &NUM_LAYER,
+                corne::LAYER_SYSTEM => &SYSTEM_LAYER,
+                _ => &TRANSPARENT_LAYER,
+            };
+            let (used, unused) = layer.split_at_mut(keys.len());
+            used.copy_from_slice(keys);
+            unused.fill(Action::NoOp);
         }
+        for (slot, profile) in hold_tap_profiles.iter_mut().enumerate() {
+            *profile = match slot as u8 {
+                corne::HML_PROFILE_ID => HML_PROFILE,
+                corne::HMR_PROFILE_ID => HMR_PROFILE,
+                id => corne::unused_hold_tap_profile(id),
+            };
+        }
+        for (slot, combo) in combos.iter_mut().enumerate() {
+            *combo = unused_combo(slot as u8);
+        }
+        *power_policy = PowerPolicy::DEFAULT;
+        *display = DisplaySettings::default();
+        *dongle_power = DonglePower::DEFAULT;
     }
 
     /// The action stored at `key_index` on `layer`, or [`Action::NoOp`] if
@@ -296,10 +319,7 @@ impl DynamicConfig {
     /// [`RpcError::InvalidProfileId`] if `profile.id` is not below
     /// [`MAX_HOLD_TAP_PROFILES`].
     pub fn validate_hold_tap_profile(&self, profile: &HoldTapProfile) -> Result<(), RpcError> {
-        if profile.id as usize >= MAX_HOLD_TAP_PROFILES {
-            return Err(RpcError::InvalidProfileId);
-        }
-        Ok(())
+        validate_hold_tap_profile_id(profile)
     }
 
     /// Replaces the hold-tap profile in slot `profile.id`.
@@ -324,24 +344,10 @@ impl DynamicConfig {
     ///   `key_count`.
     /// - [`RpcError::InvalidParameter`] if a trigger key is listed twice, or
     ///   if the combo is enabled with fewer than [`ComboDef::MIN_KEYS`]
-    ///   trigger keys.
+    ///   trigger keys, or if its `timeout_ms` is 0.
     /// - Any error of [`validate_action`] for the combo's action.
     pub fn validate_combo(&self, combo: &ComboDef) -> Result<(), RpcError> {
-        if combo.id as usize >= MAX_COMBOS {
-            return Err(RpcError::InvalidComboId);
-        }
-        for (i, key) in combo.keys.iter().enumerate() {
-            if *key >= self.key_count || *key as usize >= MAX_KEYS {
-                return Err(RpcError::InvalidKeyIndex);
-            }
-            if combo.keys[..i].contains(key) {
-                return Err(RpcError::InvalidParameter);
-            }
-        }
-        if combo.enabled && combo.keys.len() < ComboDef::MIN_KEYS {
-            return Err(RpcError::InvalidParameter);
-        }
-        validate_action(&combo.action)
+        validate_combo_for(self.key_count, combo)
     }
 
     /// Replaces the combo in slot `combo.id`.
@@ -388,12 +394,7 @@ impl DynamicConfig {
     /// a slot whose `id` differs from its index, and a non-[`Action::NoOp`]
     /// action at or above `key_count` are [`RpcError::InvalidParameter`].
     pub fn validate(&self) -> Result<(), RpcError> {
-        if self.version != PROTOCOL_VERSION
-            || self.key_count == 0
-            || self.key_count as usize > MAX_KEYS
-        {
-            return Err(RpcError::InvalidParameter);
-        }
+        validate_header(self.version, self.key_count)?;
         let key_count = self.key_count as usize;
         for layer in &self.layers {
             let (used, unused) = layer.split_at(key_count);
@@ -402,21 +403,14 @@ impl DynamicConfig {
                 return Err(RpcError::InvalidParameter);
             }
         }
-        for (slot, profile) in self.hold_tap_profiles.iter().enumerate() {
-            if profile.id as usize != slot {
-                return Err(RpcError::InvalidParameter);
-            }
-            self.validate_hold_tap_profile(profile)?;
-        }
-        for (slot, combo) in self.combos.iter().enumerate() {
-            if combo.id as usize != slot {
-                return Err(RpcError::InvalidParameter);
-            }
-            self.validate_combo(combo)?;
-        }
-        validate_power_policy(&self.power_policy)?;
-        validate_dongle_power(&self.dongle_power)?;
-        validate_display(&self.display)
+        validate_rest(
+            self.key_count,
+            &self.hold_tap_profiles,
+            &self.combos,
+            &self.power_policy,
+            &self.dongle_power,
+            &self.display,
+        )
     }
 
     /// Number of layers in use: up to and including the highest layer with
@@ -466,6 +460,11 @@ impl DynamicConfig {
     /// [`DynamicConfig::decode`] into `self`, which any error leaves alone.
     /// Takes less stack than returning the config.
     ///
+    /// The blob is parsed twice: once to check it without keeping the
+    /// layers, then into `self`. Only the second pass writes, and it reads
+    /// the same bytes the first pass accepted, so no second config ever
+    /// sits on the stack.
+    ///
     /// # Errors
     ///
     /// As for [`DynamicConfig::decode`].
@@ -478,15 +477,164 @@ impl DynamicConfig {
         if found != PROTOCOL_VERSION {
             return Err(ConfigError::VersionMismatch { found });
         }
-        let (config, rest) = postcard::take_from_bytes::<Self>(bytes)
+        let checked = Checked::from_bytes(bytes)?;
+        checked.apply(self, bytes)
+    }
+}
+
+/// A stored config blob with each layer reduced to what
+/// [`DynamicConfig::validate`] needs to know about it. It reads the same
+/// fields, with the same types and in the same order, as `DynamicConfig`'s
+/// `Deserialize`.
+#[derive(Deserialize)]
+struct Checked {
+    version: u16,
+    key_count: u8,
+    #[serde(deserialize_with = "layers_serde::digest")]
+    layers: [layers_serde::LayerDigest; MAX_LAYERS],
+    hold_tap_profiles: [HoldTapProfile; MAX_HOLD_TAP_PROFILES],
+    combos: [ComboDef; MAX_COMBOS],
+    power_policy: PowerPolicy,
+}
+
+impl Checked {
+    /// Parses and validates a whole blob, with the same result
+    /// [`DynamicConfig::decode`] had when it decoded into a whole config.
+    #[inline(never)]
+    fn from_bytes(bytes: &[u8]) -> Result<Self, ConfigError> {
+        let (checked, rest) = postcard::take_from_bytes::<Self>(bytes)
             .map_err(|error| ConfigError::Codec(error.into()))?;
         if !rest.is_empty() {
             return Err(ConfigError::Codec(CodecError::TrailingBytes));
         }
-        config.validate().map_err(ConfigError::Invalid)?;
-        *self = config;
+        checked.validate().map_err(ConfigError::Invalid)?;
+        Ok(checked)
+    }
+
+    /// [`DynamicConfig::validate`] of the config this blob decodes to. The
+    /// settings stored apart decode to their defaults.
+    fn validate(&self) -> Result<(), RpcError> {
+        validate_header(self.version, self.key_count)?;
+        let key_count = self.key_count as usize;
+        for layer in &self.layers {
+            layer.validate(key_count)?;
+        }
+        validate_rest(
+            self.key_count,
+            &self.hold_tap_profiles,
+            &self.combos,
+            &self.power_policy,
+            &DonglePower::default(),
+            &DisplaySettings::default(),
+        )
+    }
+
+    /// Writes the checked config into `config`, reading the layers from
+    /// `bytes` again.
+    #[inline(never)]
+    fn apply(self, config: &mut DynamicConfig, bytes: &[u8]) -> Result<(), ConfigError> {
+        use serde::de::DeserializeSeed;
+
+        // `from_bytes` already parsed this prefix of `bytes` successfully
+        // with the same steps, so this cannot fail.
+        let mut de = postcard::Deserializer::from_bytes(bytes);
+        u16::deserialize(&mut de)
+            .and_then(|_| u8::deserialize(&mut de))
+            .and_then(|_| layers_serde::LayersSeed(&mut config.layers).deserialize(&mut de))
+            .map_err(|error| ConfigError::Codec(error.into()))?;
+        let Self {
+            version,
+            key_count,
+            layers: _,
+            hold_tap_profiles,
+            combos,
+            power_policy,
+        } = self;
+        config.version = version;
+        config.key_count = key_count;
+        config.hold_tap_profiles = hold_tap_profiles;
+        config.combos = combos;
+        config.power_policy = power_policy;
+        config.display = DisplaySettings::default();
+        config.dongle_power = DonglePower::default();
         Ok(())
     }
+}
+
+/// A factory (disabled) combo slot.
+fn unused_combo(id: u8) -> ComboDef {
+    ComboDef {
+        id,
+        enabled: false,
+        layer_mask: ComboDef::ALL_LAYERS,
+        timeout_ms: DEFAULT_COMBO_TIMEOUT_MS,
+        keys: ComboKeys::new(),
+        action: Action::NoOp,
+    }
+}
+
+/// The checks of [`DynamicConfig::validate`] that come before the layers.
+fn validate_header(version: u16, key_count: u8) -> Result<(), RpcError> {
+    if version != PROTOCOL_VERSION || key_count == 0 || key_count as usize > MAX_KEYS {
+        return Err(RpcError::InvalidParameter);
+    }
+    Ok(())
+}
+
+/// The checks of [`DynamicConfig::validate`] that come after the layers.
+fn validate_rest(
+    key_count: u8,
+    hold_tap_profiles: &[HoldTapProfile; MAX_HOLD_TAP_PROFILES],
+    combos: &[ComboDef; MAX_COMBOS],
+    power_policy: &PowerPolicy,
+    dongle_power: &DonglePower,
+    display: &DisplaySettings,
+) -> Result<(), RpcError> {
+    for (slot, profile) in hold_tap_profiles.iter().enumerate() {
+        if profile.id as usize != slot {
+            return Err(RpcError::InvalidParameter);
+        }
+        validate_hold_tap_profile_id(profile)?;
+    }
+    for (slot, combo) in combos.iter().enumerate() {
+        if combo.id as usize != slot {
+            return Err(RpcError::InvalidParameter);
+        }
+        validate_combo_for(key_count, combo)?;
+    }
+    validate_power_policy(power_policy)?;
+    validate_dongle_power(dongle_power)?;
+    validate_display(display)
+}
+
+/// [`DynamicConfig::validate_hold_tap_profile`], which needs no config.
+fn validate_hold_tap_profile_id(profile: &HoldTapProfile) -> Result<(), RpcError> {
+    if profile.id as usize >= MAX_HOLD_TAP_PROFILES {
+        return Err(RpcError::InvalidProfileId);
+    }
+    Ok(())
+}
+
+/// [`DynamicConfig::validate_combo`] for a board with `key_count` keys.
+fn validate_combo_for(key_count: u8, combo: &ComboDef) -> Result<(), RpcError> {
+    if combo.id as usize >= MAX_COMBOS {
+        return Err(RpcError::InvalidComboId);
+    }
+    for (i, key) in combo.keys.iter().enumerate() {
+        if *key >= key_count || *key as usize >= MAX_KEYS {
+            return Err(RpcError::InvalidKeyIndex);
+        }
+        if combo.keys[..i].contains(key) {
+            return Err(RpcError::InvalidParameter);
+        }
+    }
+    if combo.enabled && combo.keys.len() < ComboDef::MIN_KEYS {
+        return Err(RpcError::InvalidParameter);
+    }
+    if combo.timeout_ms == 0 {
+        return Err(RpcError::InvalidParameter);
+    }
+    validate_action(&combo.action)
 }
 
 /// Checks that an [`Action`] only references things that exist.
@@ -654,9 +802,9 @@ mod layers_serde {
 
     use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
     use serde::ser::{Serialize, SerializeTuple, Serializer};
-    use wren_protocol::{Action, MAX_KEYS, MAX_LAYERS};
+    use wren_protocol::{Action, MAX_KEYS, MAX_LAYERS, RpcError};
 
-    use super::Layers;
+    use super::{Layers, validate_action};
 
     /// One layer without its trailing `NoOp` entries.
     struct Trimmed<'a>(&'a [Action; MAX_KEYS]);
@@ -680,10 +828,74 @@ mod layers_serde {
         tuple.end()
     }
 
-    /// Fills one layer in place from a list of at most `MAX_KEYS` actions.
-    struct LayerSeed<'a>(&'a mut [Action; MAX_KEYS]);
+    /// What a layer is filled with: its actions, or a [`LayerDigest`].
+    pub trait LayerSink {
+        /// Back to an all-[`Action::NoOp`] layer.
+        fn clear(&mut self);
+        /// Stores `action` at `position`, which is below `MAX_KEYS`.
+        fn put(&mut self, position: usize, action: Action);
+    }
 
-    impl<'de> DeserializeSeed<'de> for LayerSeed<'_> {
+    impl LayerSink for [Action; MAX_KEYS] {
+        fn clear(&mut self) {
+            self.fill(Action::NoOp);
+        }
+
+        fn put(&mut self, position: usize, action: Action) {
+            self[position] = action;
+        }
+    }
+
+    /// What [`DynamicConfig::validate`](super::DynamicConfig::validate)
+    /// needs to know about a layer, for any `key_count`.
+    #[derive(Clone, Copy, Default)]
+    pub struct LayerDigest {
+        /// The first position whose action `validate_action` rejects, and
+        /// why.
+        first_invalid: Option<(usize, RpcError)>,
+        /// The last position that is not `Action::NoOp`.
+        last_used: Option<usize>,
+    }
+
+    impl LayerSink for LayerDigest {
+        fn clear(&mut self) {
+            *self = Self::default();
+        }
+
+        fn put(&mut self, position: usize, action: Action) {
+            if self.first_invalid.is_none()
+                && let Err(error) = validate_action(&action)
+            {
+                self.first_invalid = Some((position, error));
+            }
+            if action != Action::NoOp {
+                self.last_used = Some(position);
+            }
+        }
+    }
+
+    impl LayerDigest {
+        /// The layer check of `validate`: the first used position with an
+        /// invalid action, else an unused position that is not `NoOp`.
+        /// `Action::NoOp` is always valid, so an invalid action at or above
+        /// `key_count` is also an unused position that is not `NoOp`.
+        pub fn validate(&self, key_count: usize) -> Result<(), RpcError> {
+            if let Some((position, error)) = self.first_invalid
+                && position < key_count
+            {
+                return Err(error);
+            }
+            if self.last_used.is_some_and(|position| position >= key_count) {
+                return Err(RpcError::InvalidParameter);
+            }
+            Ok(())
+        }
+    }
+
+    /// Fills one layer from a list of at most `MAX_KEYS` actions.
+    struct LayerSeed<'a, S>(&'a mut S);
+
+    impl<'de, S: LayerSink> DeserializeSeed<'de> for LayerSeed<'_, S> {
         type Value = ();
 
         fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -691,7 +903,7 @@ mod layers_serde {
         }
     }
 
-    impl<'de> Visitor<'de> for LayerSeed<'_> {
+    impl<'de, S: LayerSink> Visitor<'de> for LayerSeed<'_, S> {
         type Value = ();
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -701,37 +913,59 @@ mod layers_serde {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
             let mut len = 0;
             while let Some(action) = seq.next_element::<Action>()? {
-                let Some(slot) = self.0.get_mut(len) else {
+                if len >= MAX_KEYS {
                     return Err(de::Error::invalid_length(len + 1, &self));
-                };
-                *slot = action;
+                }
+                self.0.put(len, action);
                 len += 1;
             }
             Ok(())
         }
     }
 
-    struct LayersVisitor;
+    /// Fills all [`MAX_LAYERS`] layers in place, each cleared first.
+    pub struct LayersSeed<'a, S>(pub &'a mut [S; MAX_LAYERS]);
 
-    impl<'de> Visitor<'de> for LayersVisitor {
-        type Value = Layers;
+    impl<'de, S: LayerSink> DeserializeSeed<'de> for LayersSeed<'_, S> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_tuple(MAX_LAYERS, self)
+        }
+    }
+
+    impl<'de, S: LayerSink> Visitor<'de> for LayersSeed<'_, S> {
+        type Value = ();
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(f, "{MAX_LAYERS} layers")
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Layers, A::Error> {
-            let mut layers = [[Action::NoOp; MAX_KEYS]; MAX_LAYERS];
-            for (index, layer) in layers.iter_mut().enumerate() {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            for index in 0..MAX_LAYERS {
+                let layer = &mut self.0[index];
+                layer.clear();
                 seq.next_element_seed(LayerSeed(layer))?
                     .ok_or_else(|| de::Error::invalid_length(index, &self))?;
             }
-            Ok(layers)
+            Ok(())
         }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Layers, D::Error> {
-        deserializer.deserialize_tuple(MAX_LAYERS, LayersVisitor)
+        let mut layers = [[Action::NoOp; MAX_KEYS]; MAX_LAYERS];
+        LayersSeed(&mut layers).deserialize(deserializer)?;
+        Ok(layers)
+    }
+
+    /// Reads the layers like [`deserialize`] but keeps only a
+    /// [`LayerDigest`] of each.
+    pub fn digest<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[LayerDigest; MAX_LAYERS], D::Error> {
+        let mut digests = [LayerDigest::default(); MAX_LAYERS];
+        LayersSeed(&mut digests).deserialize(deserializer)?;
+        Ok(digests)
     }
 }
 

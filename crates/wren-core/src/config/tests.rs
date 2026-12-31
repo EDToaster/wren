@@ -1156,3 +1156,256 @@ fn config_error_messages_name_the_problem() {
         "stored config is invalid: invalid layer"
     );
 }
+
+#[test]
+fn combos_need_a_timeout() {
+    let mut config = DynamicConfig::corne_default();
+    let original = config.clone();
+    for enabled in [true, false] {
+        let zero = ComboDef {
+            timeout_ms: 0,
+            ..combo(0, enabled, &[1, 2])
+        };
+        assert_eq!(
+            config.validate_combo(&zero),
+            Err(RpcError::InvalidParameter)
+        );
+        assert_eq!(config.set_combo(zero), Err(RpcError::InvalidParameter));
+    }
+    assert_eq!(config, original);
+    assert_eq!(
+        config.set_combo(ComboDef {
+            timeout_ms: 1,
+            ..combo(0, true, &[1, 2])
+        }),
+        Ok(())
+    );
+
+    // A stored config with such a combo falls back like any invalid one.
+    let mut stored = DynamicConfig::corne_default();
+    stored.combos[5].timeout_ms = 0;
+    assert_eq!(
+        DynamicConfig::decode(&encode(&stored)),
+        Err(ConfigError::Invalid(RpcError::InvalidParameter))
+    );
+}
+
+#[test]
+fn reset_to_default_restores_every_field() {
+    let mut config = DynamicConfig::corne_default();
+    for layer in &mut config.layers {
+        layer.fill(Action::key(KeyCode::A));
+    }
+    config.key_count = 7;
+    config.version = PROTOCOL_VERSION.wrapping_add(1);
+    config.hold_tap_profiles[3].tapping_term_ms = 1;
+    config.combos[2] = combo(2, true, &[1, 2]);
+    config.power_policy.debounce_press_ms = 9;
+    config.display.brightness_pct = config.display.brightness_pct.wrapping_add(1);
+    config.dongle_power.sleep_timeout_ms = config.dongle_power.sleep_timeout_ms.wrapping_add(1);
+    config.reset_to_default();
+    assert_eq!(config, DynamicConfig::corne_default());
+}
+
+/// xorshift64*: deterministic and dependency-free.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// Mostly valid actions, with the invalid ones `validate_action` rejects.
+fn random_action(rng: &mut Rng) -> Action {
+    match rng.below(12) {
+        0 => Action::NoOp,
+        1 => Action::Transparent,
+        2 => Action::MomentaryLayer(rng.below(10) as u8),
+        3 => Action::ToggleLayer(rng.below(10) as u8),
+        4 => Action::hold_tap(rng.below(10) as u8, KeyCode::LCTRL, KeyCode::A),
+        5 => Action::layer_tap(rng.below(10) as u8, rng.below(10) as u8, KeyCode::B),
+        6 => Action::BtSelect(rng.below(6) as u8),
+        7 => Action::BootloaderOn(Component::Right),
+        8 => Action::Key {
+            code: KeyCode(rng.next() as u16),
+            mods: Modifiers::from_bits(rng.next() as u8),
+        },
+        _ => Action::key(KeyCode::keyboard(0x04 + rng.below(30) as u8)),
+    }
+}
+
+/// A config that may break any rule `validate` checks.
+fn random_config(rng: &mut Rng) -> DynamicConfig {
+    let mut config = DynamicConfig::corne_default();
+    config.key_count = match rng.below(10) {
+        0 => 0,
+        1 => 65,
+        2 => rng.below(64) as u8 + 1,
+        _ => 42,
+    };
+    for layer in &mut config.layers {
+        if rng.chance(50) {
+            continue;
+        }
+        for _ in 0..rng.below(8) {
+            let key = if rng.chance(90) {
+                rng.below(42)
+            } else {
+                rng.below(MAX_KEYS as u64)
+            };
+            layer[key as usize] = random_action(rng);
+        }
+    }
+    for profile in &mut config.hold_tap_profiles {
+        if rng.chance(10) {
+            profile.id = rng.below(10) as u8;
+        }
+        profile.tapping_term_ms = rng.next() as u16;
+    }
+    for combo in &mut config.combos {
+        if rng.chance(30) {
+            let len = rng.below(5) as usize;
+            let keys: Vec<u8> = (0..len).map(|_| rng.below(45) as u8).collect();
+            combo.keys = ComboKeys::from_slice(&keys).unwrap();
+            combo.enabled = rng.chance(70);
+            combo.timeout_ms = if rng.chance(10) { 0 } else { rng.next() as u16 };
+            combo.action = random_action(rng);
+        }
+        if rng.chance(3) {
+            combo.id = rng.below(20) as u8;
+        }
+    }
+    if rng.chance(10) {
+        config.power_policy.host_tx_power_dbm = rng.next() as i8;
+    }
+    if rng.chance(10) {
+        config.power_policy.debounce_press_ms = rng.next() as u8;
+    }
+    config
+}
+
+/// `config` with everything `validate` rejects put back to the factory
+/// value.
+fn repaired(mut config: DynamicConfig) -> DynamicConfig {
+    let factory = DynamicConfig::corne_default();
+    if config.key_count == 0 || usize::from(config.key_count) > MAX_KEYS {
+        config.key_count = factory.key_count;
+    }
+    for layer in &mut config.layers {
+        for (key, action) in layer.iter_mut().enumerate() {
+            if key >= usize::from(config.key_count) || validate_action(action).is_err() {
+                *action = Action::NoOp;
+            }
+        }
+    }
+    for (slot, profile) in config.hold_tap_profiles.iter_mut().enumerate() {
+        profile.id = slot as u8;
+    }
+    for (slot, combo) in config.combos.iter_mut().enumerate() {
+        combo.id = slot as u8;
+    }
+    for slot in 0..MAX_COMBOS {
+        if config.validate_combo(&config.combos[slot]).is_err() {
+            config.combos[slot] = factory.combos[slot].clone();
+        }
+    }
+    if validate_power_policy(&config.power_policy).is_err() {
+        config.power_policy = PowerPolicy::DEFAULT;
+    }
+    assert_eq!(config.validate(), Ok(()));
+    config
+}
+
+/// The blob of a random config, possibly invalid or damaged.
+fn random_blob(rng: &mut Rng) -> Vec<u8> {
+    let config = random_config(rng);
+    let mut bytes = encode(&if rng.chance(50) {
+        repaired(config)
+    } else {
+        config
+    });
+    match rng.below(10) {
+        0 => {
+            let len = rng.below(bytes.len() as u64 + 1) as usize;
+            bytes.truncate(len);
+        }
+        1 => bytes.extend((0..rng.below(4) + 1).map(|_| rng.next() as u8)),
+        2 | 3 => {
+            for _ in 0..rng.below(4) + 1 {
+                let at = rng.below(bytes.len() as u64) as usize;
+                bytes[at] = if rng.chance(50) {
+                    rng.next() as u8
+                } else {
+                    bytes[at] ^ 1 << rng.below(8)
+                };
+            }
+        }
+        4 => {
+            let at = rng.below(bytes.len() as u64) as usize;
+            bytes.remove(at);
+        }
+        _ => {}
+    }
+    bytes
+}
+
+/// `decode_from` as it was before it streamed the layers: decode a whole
+/// second config, validate it, then move it in.
+fn reference_decode_from(config: &mut DynamicConfig, bytes: &[u8]) -> Result<(), ConfigError> {
+    let (found, _) = postcard::take_from_bytes::<u16>(bytes)
+        .map_err(|error| ConfigError::Codec(error.into()))?;
+    if found != PROTOCOL_VERSION {
+        return Err(ConfigError::VersionMismatch { found });
+    }
+    let (decoded, rest) = postcard::take_from_bytes::<DynamicConfig>(bytes)
+        .map_err(|error| ConfigError::Codec(error.into()))?;
+    if !rest.is_empty() {
+        return Err(ConfigError::Codec(CodecError::TrailingBytes));
+    }
+    decoded.validate().map_err(ConfigError::Invalid)?;
+    *config = decoded;
+    Ok(())
+}
+
+#[test]
+fn streaming_decode_matches_decoding_a_whole_config() {
+    let mut rng = Rng(0x5EED_CAFE);
+    let (mut accepted, mut rejected) = (0, 0);
+    for case in 0..20_000 {
+        let bytes = random_blob(&mut rng);
+        let mut start = random_config(&mut rng);
+        start.display.brightness_pct = rng.next() as u8;
+        start.dongle_power.sleep_timeout_ms = rng.next() as u32;
+        let mut streamed = start.clone();
+        let mut whole = start.clone();
+        let result = streamed.decode_from(&bytes);
+        assert_eq!(
+            result,
+            reference_decode_from(&mut whole, &bytes),
+            "case {case}"
+        );
+        assert_eq!(streamed, whole, "case {case}");
+        if result.is_ok() {
+            accepted += 1;
+        } else {
+            assert_eq!(streamed, start, "case {case}: an error changes nothing");
+            rejected += 1;
+        }
+    }
+    assert!(
+        accepted > 1_000 && rejected > 1_000,
+        "{accepted} / {rejected}"
+    );
+}
