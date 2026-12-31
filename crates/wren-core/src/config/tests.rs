@@ -43,13 +43,13 @@ const ZMK_NUM: &str = "
                          &trans  &trans  &trans    &kp DEL  &mo 3   &trans
 ";
 
-/// The system layer. `&bootloader` takes the half to reboot; ZMK's own takes
-/// no argument.
+/// The system layer. `&bootloader` takes the board to reboot; ZMK's own
+/// takes no argument.
 const ZMK_SYSTEM: &str = "
-&trans  &trans  &trans  &trans  &trans  &trans    &trans  &trans  &trans  &trans  &trans  &bt BT_CLR
-&trans  &trans  &trans  &trans  &trans  &trans    &trans  &trans  &trans  &trans  &trans  &bootloader LEFT
-&trans  &trans  &trans  &trans  &trans  &trans    &trans  &trans  &trans  &trans  &trans  &bootloader RIGHT
-                        &trans  &trans  &trans    &trans  &trans  &trans
+&trans  &trans  &trans  &trans  &trans  &trans    &bt BT_CLR  &trans  &trans  &trans  &trans  &bootloader DONGLE
+&trans  &trans  &trans  &trans  &trans  &trans    &trans      &trans  &trans  &trans  &trans  &bootloader LEFT
+&trans  &trans  &trans  &trans  &trans  &trans    &trans      &trans  &trans  &trans  &trans  &bootloader RIGHT
+                        &trans  &trans  &trans    &trans      &trans  &trans
 ";
 
 /// Translates a ZMK key name to a [`KeyCode`] using the raw HID usage IDs
@@ -135,9 +135,10 @@ fn parse_zmk_bindings(bindings: &str) -> Vec<Action> {
                 other => panic!("unknown bt command {other}"),
             },
             "&bootloader" => Action::BootloaderOn(match arg() {
+                "DONGLE" => Component::Dongle,
                 "LEFT" => Component::Left,
                 "RIGHT" => Component::Right,
-                other => panic!("unknown half {other}"),
+                other => panic!("unknown board {other}"),
             }),
             "&trans" => Action::Transparent,
             other => panic!("unknown behavior {other}"),
@@ -843,7 +844,7 @@ fn dongle_power_follows_the_same_rules() {
 #[test]
 fn separately_stored_settings_stay_out_of_the_config_blob() {
     let mut config = DynamicConfig::corne_default();
-    config.display.screen = 1;
+    config.display.screen = 0;
     config.dongle_power.deep_idle_ms = 1;
     let bytes = encode(&config);
     assert_eq!(bytes.len(), DynamicConfig::CORNE_DEFAULT_ENCODED_LEN);

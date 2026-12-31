@@ -134,7 +134,7 @@ impl DynamicConfig {
 
     /// Exact [`DynamicConfig::encode`] output size of
     /// [`DynamicConfig::corne_default`], in bytes.
-    pub const CORNE_DEFAULT_ENCODED_LEN: usize = 710;
+    pub const CORNE_DEFAULT_ENCODED_LEN: usize = 713;
 
     /// Upper bound on [`DynamicConfig::encode`] output for a board with
     /// `key_count` keys, in bytes.

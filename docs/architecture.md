@@ -41,9 +41,9 @@ Wren is a greenfield, battery-first wireless split keyboard firmware written in 
 | State | Entry condition | Split link | Host link | MCU |
 | --- | --- | --- | --- | --- |
 | `Active` | Any local or remote key event | 7.5 ms, subrate 1, 2M PHY | 7.5 ms (host negotiated), latency 30 | System ON (`WFE` between interrupts) |
-| `ShortIdle` | No key events for `short_idle_ms` (default 2 s) | Subrate `short_idle_subrate` (default 4 = 30 ms) | Peripheral latency active if granted | System ON (`WFE`) |
-| `DeepIdle` | No key events for `deep_idle_ms` (default 15 s) | Subrate `deep_idle_subrate` (default 16 = 120 ms) | Peripheral latency active if granted | System ON (`WFE`) |
-| `CoordinatedSleep` | No key events for `sleep_timeout_ms` (default 3,600,000 ms = 1 h) | Central commands subrate 1, sends `SplitCommand::EnterSleep`, waits for the ack or a grace of three deep-idle windows (2.5–15 s; 3.6 s by default), disconnects | Disconnects cleanly | GPIO `SENSE` armed on rows, enters System OFF |
+| `ShortIdle` | No key events for `short_idle_ms` (default 60 s) | Subrate `short_idle_subrate` (default 4 = 30 ms) | Peripheral latency active if granted | System ON (`WFE`) |
+| `DeepIdle` | No key events for `deep_idle_ms` (default 5 min) | Subrate `deep_idle_subrate` (default 16 = 120 ms) | Peripheral latency active if granted | System ON (`WFE`) |
+| `CoordinatedSleep` | No key events for `sleep_timeout_ms` (default 7,200,000 ms = 2 h) | Central commands subrate 1, sends `SplitCommand::EnterSleep`, waits for the ack or a grace of three deep-idle windows (2.5–15 s; 3.6 s by default), disconnects | Disconnects cleanly | GPIO `SENSE` armed on rows, enters System OFF |
 
 A time of 0 disables its tier, and the next enabled one follows instead.
 

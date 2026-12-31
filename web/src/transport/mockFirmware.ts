@@ -13,6 +13,7 @@ import {
   MOCK_DEVICE_INFO,
   defaultCombos,
   defaultCorneLayers,
+  defaultDisplaySettings,
   defaultHoldTapProfiles,
   validateAction,
   validateCombo,
@@ -55,11 +56,7 @@ export function defaultDynamicConfig(): DynamicConfig {
     combos: defaultCombos(),
     power: { ...DEFAULT_POWER_POLICY },
     donglePower: { ...DEFAULT_DONGLE_POWER },
-    display: {
-      screen: 0, brightness_pct: 80, off_after_min: 10,
-      host_names: ["", "", "", "", ""],
-      layer_names: ["Base", "Nav", "Num", "Sys", "", "", "", ""],
-    },
+    display: defaultDisplaySettings(),
   };
 }
 

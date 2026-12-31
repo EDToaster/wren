@@ -708,7 +708,8 @@ fn system_keys_queue_system_events() {
 #[test]
 fn factory_system_layer_needs_both_layer_keys() {
     let cases = [
-        (11, SystemEvent::BtClear),
+        (6, SystemEvent::BtClear),
+        (11, SystemEvent::Bootloader(Some(Component::Dongle))),
         (23, SystemEvent::Bootloader(Some(Component::Left))),
         (35, SystemEvent::Bootloader(Some(Component::Right))),
     ];

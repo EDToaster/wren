@@ -269,7 +269,13 @@ mod tests {
 
     use super::*;
 
-    const POLICY: PowerPolicy = PowerPolicy::DEFAULT;
+    /// Explicit tiers for the timelines below, independent of factory tuning.
+    const POLICY: PowerPolicy = PowerPolicy {
+        short_idle_ms: 2_000,
+        deep_idle_ms: 15_000,
+        sleep_timeout_ms: 3_600_000,
+        ..PowerPolicy::DEFAULT
+    };
 
     fn window(pace: SplitPace) -> u16 {
         pace.factor * (pace.latency + 1)

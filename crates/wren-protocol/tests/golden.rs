@@ -202,7 +202,7 @@ fn rpc_request_set_power_policy() {
     assert_golden(
         "RpcRequest::SetPowerPolicy(default)",
         &RpcRequest::SetPowerPolicy(PowerPolicy::default()),
-        "0a d0 0f 98 75 80 dd db 01 04 10 fc 00 ac 02 01 0a",
+        "0a e0 d4 03 e0 a7 12 80 ba b7 03 04 10 fc 00 ac 02 01 0a",
     );
     assert_golden(
         "RpcRequest::SetPowerPolicy(custom)",
@@ -313,7 +313,7 @@ fn display_settings() {
     assert_golden(
         "RpcRequest::SetDisplay(default)",
         &RpcRequest::SetDisplay(DisplaySettings::default()),
-        "14 00 50 0a 00 00 00 00 00 04 42 61 73 65 03 4e 61 76 03 4e 75 6d 03 53 79 73 00 00 00 00",
+        "14 01 64 00 00 04 44 45 53 4b 03 4d 41 43 00 00 04 42 61 73 65 03 4e 61 76 03 4e 75 6d 03 53 79 73 00 00 00 00",
     );
     // The same settings and bytes as the configurator's vectors.ts.
     let mut settings = DisplaySettings {
@@ -653,7 +653,7 @@ fn rpc_response_remaining_variants() {
     assert_golden(
         "RpcResponse::PowerPolicy(default)",
         &RpcResponse::PowerPolicy(PowerPolicy::default()),
-        "07 d0 0f 98 75 80 dd db 01 04 10 fc 00 ac 02 01 0a",
+        "07 e0 d4 03 e0 a7 12 80 ba b7 03 04 10 fc 00 ac 02 01 0a",
     );
 }
 

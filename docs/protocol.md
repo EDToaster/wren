@@ -143,9 +143,9 @@ action: Action
 
 ### `PowerPolicy` (struct)
 ```text
-short_idle_ms: u32               // default 2_000 (2 s, 0 = disabled)
-deep_idle_ms: u32                // default 15_000 (15 s, 0 = disabled)
-sleep_timeout_ms: u32            // default 3_600_000 (1 h, 0 = disabled)
+short_idle_ms: u32               // default 60_000 (60 s, 0 = disabled)
+deep_idle_ms: u32                // default 300_000 (5 min, 0 = disabled)
+sleep_timeout_ms: u32            // default 7_200_000 (2 h, 0 = disabled)
 short_idle_subrate: u16          // default 4 (30 ms effective split interval)
 deep_idle_subrate: u16           // default 16 (120 ms effective split interval)
 split_tx_power_dbm: i8           // default -4
@@ -225,14 +225,14 @@ A half is left or right according to the firmware image it runs.
 
 ### `DisplaySettings` (struct)
 ```text
-screen: u8                                  // screen design, below the `screens` count of response 13; 0 without a screen
+screen: u8                                  // screen design, below the `screens` count of response 13; `SetDisplay` takes only 0 without a screen
 brightness_pct: u8                          // backlight, 1..=100
 off_after_min: u8                           // idle minutes until the backlight turns off, 0 = never
 host_names: [heapless::String<10>; 5]       // USB, then Bluetooth profiles 0..=3
 layer_names: [heapless::String<6>; 8]       // layers 0..=7
 ```
 
-The arrays have no length prefix. Each string is a varint byte length followed by that many bytes; the firmware accepts only printable ASCII (`0x20..=0x7E`), and an empty name means the screen shows its own default. Defaults: screen 0, 80 %, 10 minutes, empty host names, layer names `Base`, `Nav`, `Num`, `Sys` and four empty ones.
+The arrays have no length prefix. Each string is a varint byte length followed by that many bytes; the firmware accepts only printable ASCII (`0x20..=0x7E`), and an empty name means the screen shows its own default. Defaults: screen 1, 100 %, never off (0 minutes), host names `DESK` for Bluetooth profile 0 and `MAC` for profile 1 with the other three empty, layer names `Base`, `Nav`, `Num`, `Sys` and four empty ones.
 
 The settings are part of the keyboard's config: `SetDisplay` applies them at once, `SaveConfig` stores them with the rest, and `ResetDefaults` restores the defaults. Choosing a screen on the dongle's touch screen stores only `screen`; it does not save other unsaved changes.
 

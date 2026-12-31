@@ -13,7 +13,8 @@
 //!
 //! The factory keymap started as `config/corne.keymap` of
 //! `EDToaster/edtoaster-zmk-keymaps`. It adds a system layer, reached by
-//! holding both layer keys, that holds the bootloader keys and `BtClear`.
+//! holding both layer keys, that holds `BtClear` and a bootloader key for the
+//! dongle and each half.
 
 use wren_protocol::{
     Action, Component, HoldTapFlavor, HoldTapProfile, KeyCode, MAX_KEYS, Modifiers, pressed_bit,
@@ -303,10 +304,10 @@ pub const NUM_LAYER: [Action; KEYS] = [
 /// Factory system layer.
 #[rustfmt::skip]
 pub const SYSTEM_LAYER: [Action; KEYS] = [
-    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         TRANS, TRANS, TRANS, TRANS, TRANS, Action::BtClear,
-    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         TRANS, TRANS, TRANS, TRANS, TRANS, boot(Component::Left),
-    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         TRANS, TRANS, TRANS, TRANS, TRANS, boot(Component::Right),
-                         TRANS, TRANS, TRANS,         TRANS, TRANS, TRANS,
+    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         Action::BtClear, TRANS, TRANS, TRANS, TRANS, boot(Component::Dongle),
+    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         TRANS,           TRANS, TRANS, TRANS, TRANS, boot(Component::Left),
+    TRANS, TRANS, TRANS, TRANS, TRANS, TRANS,         TRANS,           TRANS, TRANS, TRANS, TRANS, boot(Component::Right),
+                         TRANS, TRANS, TRANS,         TRANS,           TRANS, TRANS,
 ];
 
 /// A layer whose 42 positions all fall through to the layer below.

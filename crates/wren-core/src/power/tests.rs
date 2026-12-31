@@ -12,17 +12,18 @@ use super::{
     SCAN_SLOW_WINDOW_MS, SLEEP_ACK_GRACE_MS, ScanMode, resolve_output_target, sleep_ack_grace_ms,
 };
 
+const HOUR_MS: u64 = 3_600_000;
+
 /// Explicit intervals for the simulated timelines below (independent of factory tuning).
 const POLICY: PowerPolicy = PowerPolicy {
     short_idle_ms: 5_000,
     deep_idle_ms: 60_000,
+    sleep_timeout_ms: HOUR_MS as u32,
     ..PowerPolicy::DEFAULT
 };
 
 /// The sleep acknowledgement grace for [`POLICY`].
 const GRACE: u64 = sleep_ack_grace_ms(&POLICY);
-
-const HOUR_MS: u64 = 3_600_000;
 
 #[test]
 fn read_residency_mid_tier_without_double_counting_or_waking() {
