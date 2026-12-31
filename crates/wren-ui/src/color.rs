@@ -16,10 +16,21 @@ impl Color {
     /// `self` with `over` laid on top at `alpha` of 32.
     #[inline(always)]
     pub const fn mix(self, over: Self, alpha: u32) -> Self {
+        self.mix_packed(over.pack(), alpha)
+    }
+
+    /// Channels spread across 32 bits (`0g_r_b`) for [`Self::mix_packed`].
+    #[inline(always)]
+    pub(crate) const fn pack(self) -> u32 {
+        (self.0 as u32 | (self.0 as u32) << 16) & 0x07e0_f81f
+    }
+
+    /// [`Self::mix`] with `over` already prepared by [`Self::pack`].
+    #[inline(always)]
+    pub(crate) const fn mix_packed(self, over: u32, alpha: u32) -> Self {
         const M: u32 = 0x07e0_f81f;
-        let a = (self.0 as u32 | (self.0 as u32) << 16) & M;
-        let b = (over.0 as u32 | (over.0 as u32) << 16) & M;
-        let c = (a * (32 - alpha) + b * alpha) >> 5 & M;
+        let a = self.pack();
+        let c = (a * (32 - alpha) + over * alpha) >> 5 & M;
         Self((c | c >> 16) as u16)
     }
 
