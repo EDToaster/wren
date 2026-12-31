@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use crate::{
     Color, Command, Font, HEIGHT, Mask, Sprite, WIDTH,
-    art::{Glyph, Palette, tint},
+    art::{Glyph, Palette, tint, tint_flipped, tint_forward},
     color::flat,
 };
 
@@ -256,19 +256,73 @@ impl Item {
         matches!(self.kind, Kind::Fill(_))
     }
 
+    /// Rows of `area` where this item unconditionally overwrites every pixel
+    /// across `area.x..area.right()`.
+    fn opaque_rows(&self, area: Rect) -> Range<i16> {
+        if self.area.x > area.x || self.area.right() < area.right() {
+            return 0..0;
+        }
+        match &self.kind {
+            Kind::Fill(_) => {
+                let ink = self.area.clip(area);
+                ink.y..ink.bottom()
+            }
+            Kind::Round(r) if r.fill.is_some() => {
+                let f = self.full;
+                if f.x > area.x || f.right() < area.right() {
+                    return 0..0;
+                }
+                let cap = f.w.min(f.h) / 2;
+                let rad = r.radius.map(|v| i16::from(v).min(cap));
+                let top_l = if area.x - f.x >= rad[0] { 0 } else { rad[0] };
+                let top_r = if f.right() - area.right() >= rad[1] {
+                    0
+                } else {
+                    rad[1]
+                };
+                let bot_r = if f.right() - area.right() >= rad[2] {
+                    0
+                } else {
+                    rad[2]
+                };
+                let bot_l = if area.x - f.x >= rad[3] { 0 } else { rad[3] };
+                let y0 = (f.y + top_l.max(top_r)).max(self.area.y).max(area.y);
+                let y1 = (f.bottom() - bot_l.max(bot_r))
+                    .min(self.area.bottom())
+                    .min(area.bottom());
+                if y0 < y1 { y0..y1 } else { 0..0 }
+            }
+            _ => 0..0,
+        }
+    }
+
+    /// Row work estimate in `Scene::paint` for `ink` inside `area`.
+    fn row_cost(&self, ink: Rect) -> i16 {
+        match &self.kind {
+            Kind::Fill(_) => ink.w / 8 + 4,
+            Kind::Round(r) => {
+                let f = self.full;
+                let cap = f.w.min(f.h) / 2;
+                let rad = r.radius.map(|v| i16::from(v).min(cap));
+                let curved = ink.x - f.x < rad[0].max(rad[3])
+                    || f.right() - ink.right() < rad[1].max(rad[2]);
+                if !curved && !r.dashed {
+                    ink.w / 8 + 4
+                } else {
+                    ink.w + ROW
+                }
+            }
+            _ => ink.w + ROW,
+        }
+    }
+
     /// Lays this item over `band`, all of it inside the item, where `out`
     /// holds the pixels of `area` row by row. Shows what [`Item::row`] does,
     /// without starting over on every row.
-    #[inline(never)]
     fn band(&self, text: &str, band: Rect, area: Rect, out: &mut [Color]) {
-        let start = |y: i16| (y - area.y) as usize * area.w as usize + (band.x - area.x) as usize;
-        let w = band.w as usize;
         match &self.kind {
-            Kind::Fill(c) => {
-                for y in band.y..band.bottom() {
-                    flat(&mut out[start(y)..][..w], *c);
-                }
-            }
+            Kind::Fill(c) => fill_band(*c, band, area, out),
+            Kind::Round(r) => round_band(self.full, r, band, area, out),
             Kind::Text {
                 font,
                 color,
@@ -277,40 +331,27 @@ impl Item {
                 pen,
                 base,
                 ..
-            } => {
-                let s = i32::from(*scale);
-                let mut at = i32::from(*pen) * 16;
-                for c in self.text(text).bytes() {
-                    let Some(g) = font.glyph(c) else { continue };
-                    let left = ((at + 8) >> 4) as i16 + i16::from(g.x) * s as i16;
-                    at += i32::from(g.advance) * s + i32::from(*spacing) * 16;
-                    if left > band.right() {
-                        break;
-                    }
-                    if left + i16::from(g.w) * s as i16 <= band.x {
-                        continue;
-                    }
-                    let top = base - i16::from(g.top) * s as i16;
-                    let end = top + i16::from(g.h) * s as i16;
-                    if font.mono {
-                        let s = s as i16;
-                        mono_glyph(font, g, (left, top), s, band, |y, x, end| {
-                            let at = start(y) + (x - band.x) as usize;
-                            flat(&mut out[at..at + (end - x) as usize], *color);
-                        });
-                        continue;
-                    }
-                    for y in top.max(band.y)..end.min(band.bottom()) {
-                        let row = &mut out[start(y)..][..w];
-                        glyph_row(font, g, *color, left, *base, s as i16, y, band.x, row);
-                    }
-                }
+            } => text_band(
+                font,
+                self.text(text),
+                *color,
+                *spacing,
+                *scale,
+                *pen,
+                *base,
+                band,
+                area,
+                out,
+            ),
+            Kind::Mask { mask, color, flip } => {
+                mask_band(self.full, mask, *color, *flip, band, area, out)
             }
-            _ => {
-                for y in band.y..band.bottom() {
-                    self.row(text, y, band.x, &mut out[start(y)..][..w]);
-                }
-            }
+            Kind::Sprite {
+                sprite,
+                palette,
+                scale,
+                flip,
+            } => sprite_band(self.full, sprite, palette, *scale, *flip, band, area, out),
         }
     }
 
@@ -380,6 +421,186 @@ impl Item {
                         break;
                     }
                 }
+            }
+        }
+    }
+}
+
+fn fill_band(c: Color, band: Rect, area: Rect, out: &mut [Color]) {
+    let stride = area.w as usize;
+    let y0 = (band.y - area.y) as usize;
+    let h = band.h as usize;
+    let slice = &mut out[y0 * stride..(y0 + h) * stride];
+    let w = band.w as usize;
+    if w == stride {
+        flat(slice, c);
+    } else {
+        let dx = (band.x - area.x) as usize;
+        for row in slice.chunks_exact_mut(stride) {
+            flat(&mut row[dx..dx + w], c);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn text_band(
+    font: &Font,
+    text: &str,
+    color: Color,
+    spacing: i8,
+    scale: u8,
+    pen: i16,
+    base: i16,
+    band: Rect,
+    area: Rect,
+    out: &mut [Color],
+) {
+    let stride = area.w as usize;
+    let s = i32::from(scale);
+    let step = i32::from(spacing) * 16;
+    let mut at = i32::from(pen) * 16;
+    for c in text.bytes() {
+        let Some(g) = font.glyph(c) else { continue };
+        let left = ((at + 8) >> 4) as i16 + i16::from(g.x) * s as i16;
+        at += i32::from(g.advance) * s + step;
+        if left > band.right() {
+            break;
+        }
+        if left + i16::from(g.w) * s as i16 <= band.x {
+            continue;
+        }
+        let top = base - i16::from(g.top) * s as i16;
+        let end = top + i16::from(g.h) * s as i16;
+        let y0 = top.max(band.y);
+        let y1 = end.min(band.bottom());
+        if y0 >= y1 {
+            continue;
+        }
+        if font.mono {
+            mono_glyph(font, g, (left, top), s as i16, band, |y, x, end| {
+                let off = (y - area.y) as usize * stride + (x - area.x) as usize;
+                flat(&mut out[off..off + (end - x) as usize], color);
+            });
+            continue;
+        }
+        if scale == 1 {
+            let from = left.max(band.x);
+            let to = (left + i16::from(g.w)).min(band.right());
+            let gx = (from - left) as usize;
+            let dx = (from - area.x) as usize;
+            let len = (to - from) as usize;
+            let gstride = usize::from(g.w).div_ceil(2);
+            let gy0 = (y0 - top) as usize;
+            let rows = (y1 - y0) as usize;
+            let gbits = &font.bits[g.offset as usize + gy0 * gstride..][..rows * gstride];
+            let dst = &mut out[(y0 - area.y) as usize * stride..(y1 - area.y) as usize * stride];
+            for (row, rbits) in dst
+                .chunks_exact_mut(stride)
+                .zip(gbits.chunks_exact(gstride))
+            {
+                tint_forward(rbits, gx, color, &mut row[dx..dx + len]);
+            }
+            continue;
+        }
+        let dx = (band.x - area.x) as usize;
+        let bw = band.w as usize;
+        let dst = &mut out[(y0 - area.y) as usize * stride..(y1 - area.y) as usize * stride];
+        for (y, row) in (y0..y1).zip(dst.chunks_exact_mut(stride)) {
+            glyph_row(
+                font,
+                g,
+                color,
+                left,
+                base,
+                s as i16,
+                y,
+                band.x,
+                &mut row[dx..dx + bw],
+            );
+        }
+    }
+}
+
+#[inline(never)]
+fn mask_band(
+    f: Rect,
+    mask: &Mask,
+    color: Color,
+    flip: bool,
+    band: Rect,
+    area: Rect,
+    out: &mut [Color],
+) {
+    let stride = area.w as usize;
+    let dx = (band.x - area.x) as usize;
+    let bw = band.w as usize;
+    let mstride = usize::from(mask.w).div_ceil(2);
+    let my0 = (band.y - f.y) as usize;
+    let rows = band.h as usize;
+    let mbits = &mask.bits[my0 * mstride..][..rows * mstride];
+    let dst =
+        &mut out[(band.y - area.y) as usize * stride..(band.bottom() - area.y) as usize * stride];
+    let x = band.x - f.x;
+    if flip {
+        let fx = (f.w - 1 - x) as usize;
+        for (row, rbits) in dst
+            .chunks_exact_mut(stride)
+            .zip(mbits.chunks_exact(mstride))
+        {
+            tint_flipped(rbits, fx, color, &mut row[dx..dx + bw]);
+        }
+    } else {
+        let fx = x as usize;
+        for (row, rbits) in dst
+            .chunks_exact_mut(stride)
+            .zip(mbits.chunks_exact(mstride))
+        {
+            tint_forward(rbits, fx, color, &mut row[dx..dx + bw]);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sprite_band(
+    f: Rect,
+    sprite: &Sprite,
+    palette: Palette,
+    scale: u8,
+    flip: bool,
+    band: Rect,
+    area: Rect,
+    out: &mut [Color],
+) {
+    let s = i16::from(scale);
+    let stride = area.w as usize;
+    let cells_x = |from: i16, to: i16, n: usize| {
+        let end = ((to + s - 1) / s).min(n as i16);
+        (from.max(0) / s, end)
+    };
+    let (above, below) = cells_x(band.y - f.y, band.bottom() - f.y, sprite.rows.len());
+    let (first, last) = cells_x(band.x - f.x, band.right() - f.x, sprite.rows[0].len());
+    for sy in above..below {
+        let cells = sprite.rows[sy as usize].as_bytes();
+        let y0 = (f.y + sy * s).max(band.y);
+        let y1 = (f.y + (sy + 1) * s).min(band.bottom());
+        let dst = &mut out[(y0 - area.y) as usize * stride..(y1 - area.y) as usize * stride];
+        for cell in first..last {
+            let i = if flip {
+                cells.len() - 1 - cell as usize
+            } else {
+                cell as usize
+            };
+            let Some((_, c)) = palette.iter().find(|p| p.0 == cells[i]) else {
+                continue;
+            };
+            let rx0 = (f.x + cell * s).max(band.x);
+            let rx1 = (f.x + (cell + 1) * s).min(band.right());
+            let dx = (rx0 - area.x) as usize;
+            let len = (rx1 - rx0) as usize;
+            for row in dst.chunks_exact_mut(stride) {
+                flat(&mut row[dx..dx + len], *c);
             }
         }
     }
@@ -521,22 +742,41 @@ fn spans(e: Option<(i32, i32)>, from: i16, len: usize) -> [Range<usize>; 2] {
 
 fn round_row(f: Rect, r: &Round, y: i16, from: i16, out: &mut [Color]) {
     let cap = f.w.min(f.h) / 2;
-    let to = from + out.len() as i16;
     let radius = r.radius.map(|v| i16::from(v).min(cap));
+    let line = r.line.filter(|(w, _)| *w > 0);
+    let w = line.map_or(0, |(w, _)| i16::from(w));
+    let inner = Rect::new(f.x + w, f.y + w, f.w - 2 * w, f.h - 2 * w);
+    let inner_radius = radius.map(|v| (v - w).max(0));
+    round_row_with(f, r, radius, line, inner, inner_radius, y, from, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn round_row_with(
+    f: Rect,
+    r: &Round,
+    radius: [i16; 4],
+    line: Option<(u8, Color)>,
+    inner: Rect,
+    inner_radius: [i16; 4],
+    y: i16,
+    from: i16,
+    out: &mut [Color],
+) {
+    let to = from + out.len() as i16;
     let outer = edges(f, radius, y, from, to);
     let [full, any] = spans(outer, from, out.len());
     if let Some(c) = r.fill {
+        let packed = c.pack();
         flat(&mut out[full.clone()], c);
         for i in (any.start..full.start).chain(full.end..any.end) {
-            out[i] = out[i].mix(c, cover(i32::from(from) + i as i32, outer));
+            out[i] = out[i].mix_packed(packed, cover(i32::from(from) + i as i32, outer));
         }
     }
-    let Some((w, line)) = r.line else { return };
+    let Some((w, line_color)) = line else { return };
     let w = i16::from(w);
-    let inner = Rect::new(f.x + w, f.y + w, f.w - 2 * w, f.h - 2 * w);
-    let inside = edges(inner, radius.map(|v| (v - w).max(0)), y, from, to);
+    let inside = edges(inner, inner_radius, y, from, to);
     let level = y < f.y + w || y >= f.bottom() - w;
-    let dash = |v: i16| v.rem_euclid(13) < 8;
+    let dash = |v: i16| (v as u32 % 13) < 8;
     let [hole, near] = spans(inside, from, out.len());
     // No outline inside the inner edge, and all of it between the edges.
     let sides = if near.is_empty() {
@@ -544,6 +784,7 @@ fn round_row(f: Rect, r: &Round, y: i16, from: i16, out: &mut [Color]) {
     } else {
         [any.start..hole.start, hole.end.max(any.start)..any.end]
     };
+    let packed_line = line_color.pack();
     for side in sides {
         let solid = if r.dashed {
             side.end..side.end
@@ -561,12 +802,225 @@ fn round_row(f: Rect, r: &Round, y: i16, from: i16, out: &mut [Color]) {
         } else {
             solid
         };
-        flat(&mut out[solid.clone()], line);
+        flat(&mut out[solid.clone()], line_color);
         for i in (side.start..solid.start).chain(solid.end..side.end) {
             let x = from + i as i16;
             let (o, n) = (cover(i32::from(x), outer), cover(i32::from(x), inside));
             if o > n && (!r.dashed || dash(if level { x - f.x } else { y - f.y })) {
-                out[i] = out[i].mix(line, o - n);
+                out[i] = out[i].mix_packed(packed_line, o - n);
+            }
+        }
+    }
+}
+
+/// Paints a straight horizontal border band (`top_r == 0` or `bot_r == 0`)
+/// where every pixel in `band` lies inside the outer edge and outside `inner`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn round_level_band(
+    f: Rect,
+    r: &Round,
+    line_color: Color,
+    band_x: i16,
+    bw: usize,
+    dx: usize,
+    stride: usize,
+    rows: &mut [Color],
+) {
+    if !r.dashed {
+        if bw == stride {
+            flat(rows, line_color);
+        } else {
+            for row in rows.chunks_exact_mut(stride) {
+                flat(&mut row[dx..dx + bw], line_color);
+            }
+        }
+        return;
+    }
+    for row in rows.chunks_exact_mut(stride) {
+        let slice = &mut row[dx..dx + bw];
+        let mut d = ((band_x - f.x) as u32) % 13;
+        for px in slice {
+            if d < 8 {
+                *px = line_color;
+            } else if let Some(c) = r.fill {
+                *px = c;
+            }
+            d += 1;
+            if d == 13 {
+                d = 0;
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn round_band(f: Rect, r: &Round, band: Rect, area: Rect, out: &mut [Color]) {
+    let cap = f.w.min(f.h) / 2;
+    let radius = r.radius.map(|v| i16::from(v).min(cap));
+    let line = r.line.filter(|(w, _)| *w > 0);
+    let w = line.map_or(0, |(w, _)| i16::from(w));
+    let inner = Rect::new(f.x + w, f.y + w, f.w - 2 * w, f.h - 2 * w);
+    let inner_radius = radius.map(|v| (v - w).max(0));
+    let stride = area.w as usize;
+    let dx = (band.x - area.x) as usize;
+    let bw = band.w as usize;
+
+    if line.is_some() && inner.is_empty() {
+        let rows = &mut out
+            [(band.y - area.y) as usize * stride..(band.bottom() - area.y) as usize * stride];
+        for (y, row) in (band.y..band.bottom()).zip(rows.chunks_exact_mut(stride)) {
+            round_row_with(
+                f,
+                r,
+                radius,
+                line,
+                inner,
+                inner_radius,
+                y,
+                band.x,
+                &mut row[dx..dx + bw],
+            );
+        }
+        return;
+    }
+
+    let top_r = (if band.x - f.x < radius[0] {
+        radius[0]
+    } else {
+        0
+    })
+    .max(if f.right() - band.right() < radius[1] {
+        radius[1]
+    } else {
+        0
+    });
+    let bot_r = (if band.x - f.x < radius[3] {
+        radius[3]
+    } else {
+        0
+    })
+    .max(if f.right() - band.right() < radius[2] {
+        radius[2]
+    } else {
+        0
+    });
+
+    let top_end = (f.y + top_r.max(w)).min(band.bottom()).max(band.y);
+    let bot_start = (f.bottom() - bot_r.max(w)).max(top_end).min(band.bottom());
+
+    // Top region: curved corners or straight horizontal top border.
+    if band.y < top_end {
+        let rows =
+            &mut out[(band.y - area.y) as usize * stride..(top_end - area.y) as usize * stride];
+        if top_r == 0
+            && let Some((_, line_color)) = line
+        {
+            round_level_band(f, r, line_color, band.x, bw, dx, stride, rows);
+        } else {
+            for (y, row) in (band.y..top_end).zip(rows.chunks_exact_mut(stride)) {
+                round_row_with(
+                    f,
+                    r,
+                    radius,
+                    line,
+                    inner,
+                    inner_radius,
+                    y,
+                    band.x,
+                    &mut row[dx..dx + bw],
+                );
+            }
+        }
+    }
+
+    // Straight vertical middle region: exact integer edges, no corner math.
+    if top_end < bot_start {
+        let left_end = if line.is_some() {
+            (inner.x - band.x).clamp(0, band.w) as usize
+        } else {
+            0
+        };
+        let right_start = if line.is_some() {
+            (inner.right() - band.x).clamp(left_end as i16, band.w) as usize
+        } else {
+            bw
+        };
+        let has_left = left_end > 0;
+        let has_right = right_start < bw;
+        let rows =
+            &mut out[(top_end - area.y) as usize * stride..(bot_start - area.y) as usize * stride];
+        if !has_left && !has_right {
+            if let Some(c) = r.fill {
+                if bw == stride {
+                    flat(rows, c);
+                } else {
+                    for row in rows.chunks_exact_mut(stride) {
+                        flat(&mut row[dx..dx + bw], c);
+                    }
+                }
+            }
+        } else if let Some((_, line_color)) = line {
+            if !r.dashed {
+                for row in rows.chunks_exact_mut(stride) {
+                    let s = &mut row[dx..dx + bw];
+                    if has_left {
+                        flat(&mut s[..left_end], line_color);
+                    }
+                    if let Some(c) = r.fill {
+                        flat(&mut s[left_end..right_start], c);
+                    }
+                    if has_right {
+                        flat(&mut s[right_start..], line_color);
+                    }
+                }
+            } else {
+                let mut d = ((top_end - f.y) as u32) % 13;
+                for row in rows.chunks_exact_mut(stride) {
+                    let s = &mut row[dx..dx + bw];
+                    if d < 8 {
+                        if has_left {
+                            flat(&mut s[..left_end], line_color);
+                        }
+                        if let Some(c) = r.fill {
+                            flat(&mut s[left_end..right_start], c);
+                        }
+                        if has_right {
+                            flat(&mut s[right_start..], line_color);
+                        }
+                    } else if let Some(c) = r.fill {
+                        flat(s, c);
+                    }
+                    d += 1;
+                    if d == 13 {
+                        d = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // Bottom region: curved corners or straight horizontal bottom border.
+    if bot_start < band.bottom() {
+        let rows = &mut out
+            [(bot_start - area.y) as usize * stride..(band.bottom() - area.y) as usize * stride];
+        if bot_r == 0
+            && let Some((_, line_color)) = line
+        {
+            round_level_band(f, r, line_color, band.x, bw, dx, stride, rows);
+        } else {
+            for (y, row) in (bot_start..band.bottom()).zip(rows.chunks_exact_mut(stride)) {
+                round_row_with(
+                    f,
+                    r,
+                    radius,
+                    line,
+                    inner,
+                    inner_radius,
+                    y,
+                    band.x,
+                    &mut row[dx..dx + bw],
+                );
             }
         }
     }
@@ -586,6 +1040,73 @@ impl Picked {
                 Some(i * 32 + bit)
             })
         })
+    }
+}
+
+/// Bitmask over the rows of one strip (`0..area.h`, at most `HEIGHT`).
+#[derive(Clone, Copy)]
+struct RowMask([u32; (HEIGHT as usize).div_ceil(32)]);
+
+impl RowMask {
+    const EMPTY: Self = Self([0; (HEIGHT as usize).div_ceil(32)]);
+
+    fn set_range(&mut self, from: usize, to: usize) {
+        let mut i = from;
+        while i < to {
+            let word = i / 32;
+            let bit = i % 32;
+            let n = (to - i).min(32 - bit);
+            let bits = if n == 32 {
+                u32::MAX
+            } else {
+                ((1u32 << n) - 1) << bit
+            };
+            self.0[word] |= bits;
+            i += n;
+        }
+    }
+
+    /// Next maximal run `r0..r1` of unset bits inside `from..to`.
+    fn next_clear(&self, mut from: usize, to: usize) -> Option<Range<usize>> {
+        while from < to {
+            let word = from / 32;
+            let bit = from % 32;
+            let avail = (to - from).min(32 - bit);
+            let mask = if avail == 32 {
+                u32::MAX
+            } else {
+                (1u32 << avail) - 1
+            };
+            let bits = (self.0[word] >> bit) & mask;
+            if bits == mask {
+                from += avail;
+            } else {
+                from += bits.trailing_ones() as usize;
+                break;
+            }
+        }
+        if from >= to {
+            return None;
+        }
+        let start = from;
+        while from < to {
+            let word = from / 32;
+            let bit = from % 32;
+            let avail = (to - from).min(32 - bit);
+            let mask = if avail == 32 {
+                u32::MAX
+            } else {
+                (1u32 << avail) - 1
+            };
+            let bits = (self.0[word] >> bit) & mask;
+            if bits == 0 {
+                from += avail;
+            } else {
+                from += bits.trailing_zeros() as usize;
+                break;
+            }
+        }
+        Some(start..from)
     }
 }
 
@@ -683,27 +1204,25 @@ impl Scene {
         if scale == 0 {
             return 0;
         }
-        let width = font.width(text, spacing, scale);
-        let pen = match align {
-            Align::Left => x,
-            Align::Center => x - width / 2,
-            Align::Right => x - width,
-        };
         // As much as one item holds, ending between characters.
         let mut cut = text.len().min(MAX_TEXT);
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
-        if cut < text.len() {
+        let overflowed = cut < text.len();
+        if overflowed {
             self.overflow = true;
         }
         let kept = &text[..cut];
         let s = i32::from(scale);
-        let (mut at, mut ink) = (i32::from(pen) * 16, None::<Rect>);
+        let step = i32::from(spacing) * 16;
+        // Measure relative to 0 so width and ink bounds take one pass when
+        // the text fits in `MAX_TEXT`.
+        let (mut at, mut rel_ink) = (0i32, None::<Rect>);
         for c in kept.bytes() {
             let Some(g) = font.glyph(c) else { continue };
             let left = ((at + 8) >> 4) as i16 + i16::from(g.x) * s as i16;
-            at += i32::from(g.advance) * s + i32::from(spacing) * 16;
+            at += i32::from(g.advance) * s + step;
             if g.w != 0 {
                 let r = Rect::new(
                     left,
@@ -711,10 +1230,28 @@ impl Scene {
                     i16::from(g.w) * s as i16,
                     i16::from(g.h) * s as i16,
                 );
-                ink = Some(ink.map_or(r, |i| i.union(r)));
+                rel_ink = Some(rel_ink.map_or(r, |i| i.union(r)));
             }
         }
-        if let Some(ink) = ink {
+        let mut total = at;
+        if overflowed {
+            for c in text[cut..].bytes() {
+                if let Some(g) = font.glyph(c) {
+                    total += i32::from(g.advance) * s + step;
+                }
+            }
+        }
+        if total != 0 {
+            total -= step;
+        }
+        let width = ((total + 8) >> 4) as i16;
+        let pen = match align {
+            Align::Left => x,
+            Align::Center => x - width / 2,
+            Align::Right => x - width,
+        };
+        if let Some(mut ink) = rel_ink {
+            ink.x += pen;
             self.push_text(ink, kept, |start, len| Kind::Text {
                 font,
                 color,
@@ -775,10 +1312,10 @@ impl Scene {
         spacing: i8,
         scale: u8,
     ) -> i16 {
-        if let Some(font) = fonts
-            .iter()
-            .find(|f| f.has(text) && f.width(text, spacing, scale) <= max)
-        {
+        if let Some(font) = fonts.iter().find(|f| {
+            f.width_if_has(text, spacing, scale)
+                .is_some_and(|w| w <= max)
+        }) {
             return self.text_with(font, at, align, color, text, spacing, scale);
         }
         let can = |f: &&&Font| f.has(text) && f.has("..");
@@ -908,35 +1445,78 @@ impl Scene {
     ) {
         let picked = self.pick(area);
         let mut spent = 0;
-        let mut items = picked.iter().map(|i| &self.items[i]).peekable();
-        if !items
-            .peek()
-            .is_some_and(|i| i.opaque() && i.area.clip(area) == area)
-        {
-            for part in out.chunks_mut(slice as usize * 8) {
-                flat(part, Color(0));
-                yield_now().await;
+
+        // Collect vertical spans where a later opaque item overwrites every
+        // pixel across `area.x..area.right()`, so earlier items skip them.
+        let mut spans = heapless::Vec::<(u8, u8, u8), 16>::new();
+        let mut covered = RowMask::EMPTY;
+        let mut last_opaque = 0usize;
+        for idx in picked.iter() {
+            let r = self.items[idx].opaque_rows(area);
+            if r.start < r.end {
+                let a = (r.start - area.y) as u8;
+                let b = (r.end - area.y) as u8;
+                covered.set_range(usize::from(a), usize::from(b));
+                if spans.push((idx as u8, a, b)).is_ok() {
+                    last_opaque = idx;
+                }
             }
         }
-        for item in items {
+
+        // Clear only rows not covered by any opaque item in this strip.
+        let area_h = area.h as usize;
+        let stride = area.w as usize;
+        let mut clear_from = 0;
+        while let Some(run) = covered.next_clear(clear_from, area_h) {
+            clear_from = run.end;
+            let dst = &mut out[run.start * stride..run.end * stride];
+            for part in dst.chunks_mut(slice as usize * 8) {
+                flat(part, Color(0));
+                yield_now().await;
+                spent = 0;
+            }
+        }
+
+        for idx in picked.iter() {
+            let item = &self.items[idx];
             let ink = item.area.clip(area);
-            let row = if item.opaque() {
-                ink.w / 8 + 4
-            } else {
-                ink.w + ROW
-            };
-            let mut y = ink.y;
-            while y < ink.bottom() {
-                let mut rows = (slice - spent) / row;
-                if rows < (ink.bottom() - y).min(4) {
-                    yield_now().await;
-                    spent = 0;
-                    rows = (slice / row).max(1);
+            let row = item.row_cost(ink);
+            let rel_start = (ink.y - area.y) as usize;
+            let rel_end = (ink.bottom() - area.y) as usize;
+
+            if idx < last_opaque {
+                covered = RowMask::EMPTY;
+                for &(sidx, a, b) in &spans {
+                    if usize::from(sidx) > idx {
+                        covered.set_range(usize::from(a), usize::from(b));
+                    }
                 }
-                let band = Rect::new(ink.x, y, ink.w, rows.min(ink.bottom() - y));
-                item.band(&self.text, band, area, out);
-                spent += band.h * row + ITEM;
-                y += band.h;
+            }
+            let mut from = rel_start;
+            while from < rel_end {
+                let run = if idx < last_opaque {
+                    let Some(r) = covered.next_clear(from, rel_end) else {
+                        break;
+                    };
+                    r
+                } else {
+                    from..rel_end
+                };
+                from = run.end;
+                let mut y = area.y + run.start as i16;
+                let end = area.y + run.end as i16;
+                while y < end {
+                    let mut rows = (slice - spent) / row;
+                    if rows < (end - y).min(4) {
+                        yield_now().await;
+                        spent = 0;
+                        rows = (slice / row).max(1);
+                    }
+                    let band = Rect::new(ink.x, y, ink.w, rows.min(end - y));
+                    item.band(&self.text, band, area, out);
+                    spent += band.h * row + ITEM;
+                    y += band.h;
+                }
             }
         }
     }
@@ -1011,6 +1591,16 @@ impl Shown {
             }
         }
         let _ = self.dirty.push(r);
+        // Overlapping rectangles can together exceed their bounding union even
+        // when no individual pair met the merge rule above.
+        if self.dirty.len() > 1 {
+            let all = self.dirty.iter().copied().reduce(Rect::union).unwrap();
+            let total: i32 = self.dirty.iter().map(|d| d.area()).sum();
+            if all.area() <= total + (self.dirty.len() as i32 - 1) * 400 {
+                self.dirty.clear();
+                let _ = self.dirty.push(all);
+            }
+        }
     }
 
     /// Notes what differs from the last scene. Items are matched in order,
@@ -1478,5 +2068,103 @@ mod tests {
                 assert_eq!(fast, plain, "row {y} of {f:?} from {from}, {style:?}");
             }
         }
+    }
+
+    #[test]
+    fn rounded_bands_match_a_plain_painter() {
+        let mut seed = 19u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) % n) as i16
+        };
+        for _ in 0..10_000 {
+            let f = Rect::new(next(30) - 5, next(20) - 5, 1 + next(60), 1 + next(40));
+            let style = Round {
+                fill: (next(3) != 0).then_some(Color(0x1234)),
+                line: (next(3) != 0).then(|| (next(6) as u8, Color(0xfedc))),
+                radius: core::array::from_fn(|_| next(34) as u8),
+                dashed: next(4) == 0,
+            };
+            let bx = f.x + next(f.w as u32);
+            let bw = 1 + next((f.right() - bx) as u32);
+            let by = f.y + next(f.h as u32);
+            let bh = 1 + next((f.bottom() - by) as u32);
+            let band = Rect::new(bx, by, bw, bh);
+            let pad_l = next(5);
+            let pad_t = next(5);
+            let area = Rect::new(
+                bx - pad_l,
+                by - pad_t,
+                pad_l + bw + next(8),
+                pad_t + bh + next(8),
+            );
+            let mut fast = vec![Color(0x8410); area.area() as usize];
+            let mut plain = fast.clone();
+            round_band(f, &style, band, area, &mut fast);
+            let stride = area.w as usize;
+            let lead = (band.x - area.x) as usize;
+            for y in band.y..band.bottom() {
+                let at = (y - area.y) as usize * stride + lead;
+                plain_row(f, &style, y, band.x, &mut plain[at..at + band.w as usize]);
+            }
+            assert_eq!(fast, plain, "band {band:?} of {f:?} in {area:?}, {style:?}");
+        }
+    }
+
+    #[test]
+    fn partial_vertical_occlusion_matches_row_by_row() {
+        let area = Rect::new(16, 0, 16, 240);
+        let mut s = Scene::new();
+        // Background text and shapes spanning the strip, partially covered by
+        // opaque fills and rounded rectangles with flat middle bands.
+        s.fill(Rect::new(0, 0, 64, 240), Color(0x1111));
+        s.text(&PIXEL, (18, 40), Align::Left, Color(0x2222), "AW");
+        s.round(
+            Rect::new(10, 20, 40, 80),
+            Round {
+                fill: Some(Color(0x3333)),
+                line: Some((3, Color(0x4444))),
+                radius: [12, 12, 16, 16],
+                dashed: false,
+            },
+        );
+        // Opaque middle of a second rounded rect covering rows 120..190.
+        s.round(
+            Rect::new(0, 110, 80, 90),
+            Round {
+                fill: Some(Color(0x5555)),
+                line: Some((2, Color(0x6666))),
+                radius: [10; 4],
+                dashed: false,
+            },
+        );
+        // Plain fill covering the bottom rows.
+        s.fill(Rect::new(16, 200, 16, 40), Color(0x7777));
+
+        let fast = paint_now(&s, area);
+        let picked = s.pick(area);
+        let mut ref_out = vec![Color(0x5555); area.area() as usize];
+        for (row_idx, dst) in ref_out.chunks_exact_mut(area.w as usize).enumerate() {
+            s.row(&picked, area.x, area.y + row_idx as i16, dst);
+        }
+        assert_eq!(fast, ref_out);
+    }
+
+    #[test]
+    fn overlapping_dirty_rects_collapse_to_their_union() {
+        let mut shown = Shown::new();
+        // Two wide rects and two tall rects whose pairwise unions exceed the
+        // per-pair slack, yet whose combined area exceeds the screen union.
+        shown.mark(Rect::new(0, 0, 280, 60));
+        shown.mark(Rect::new(0, 180, 280, 60));
+        shown.mark(Rect::new(0, 0, 150, 240));
+        shown.mark(Rect::new(130, 0, 150, 240));
+        assert_eq!(shown.dirty.as_slice(), &[Rect::FULL]);
+
+        // Distant non-overlapping rects stay separate.
+        let mut shown = Shown::new();
+        shown.mark(Rect::new(0, 0, 20, 20));
+        shown.mark(Rect::new(260, 220, 20, 20));
+        assert_eq!(shown.dirty.len(), 2);
     }
 }

@@ -1,7 +1,7 @@
 //! Fonts, tinted masks and pixel art. Fonts and masks are generated from
 //! TTF and SVG files by `tools/ui_art.py`; sprites are typed by hand.
 
-use crate::{Color, color::flat};
+use crate::Color;
 
 /// One character of a [`Font`].
 #[derive(Clone, Copy, Debug)]
@@ -64,17 +64,31 @@ impl Font {
     pub fn has(&self, text: &str) -> bool {
         text.bytes().all(|c| self.glyph(c).is_some())
     }
+    /// Pen movement over `text` if every character can be drawn, in one pass.
+    pub(crate) fn width_if_has(&self, text: &str, spacing: i8, scale: u8) -> Option<i16> {
+        let mut pen = 0i32;
+        let step = i32::from(spacing) * 16;
+        for c in text.bytes() {
+            let g = self.glyph(c)?;
+            pen += i32::from(g.advance) * i32::from(scale) + step;
+        }
+        if pen != 0 {
+            pen -= step;
+        }
+        Some(((pen + 8) >> 4) as i16)
+    }
     /// Pen movement over `text` in pixels, with `spacing` extra between
     /// characters, at `scale`.
     pub fn width(&self, text: &str, spacing: i8, scale: u8) -> i16 {
         let mut pen = 0i32;
+        let step = i32::from(spacing) * 16;
         for c in text.bytes() {
             if let Some(g) = self.glyph(c) {
-                pen += i32::from(g.advance) * i32::from(scale) + i32::from(spacing) * 16;
+                pen += i32::from(g.advance) * i32::from(scale) + step;
             }
         }
         if pen != 0 {
-            pen -= i32::from(spacing) * 16;
+            pen -= step;
         }
         ((pen + 8) >> 4) as i16
     }
@@ -106,66 +120,102 @@ const ALPHA: [u8; 16] = {
     t
 };
 
+#[inline(always)]
+fn put_nibble(px: &mut Color, v: u8, color: Color, packed: u32) {
+    match v {
+        0 => {}
+        15 => *px = color,
+        v => *px = px.mix_packed(packed, u32::from(ALPHA[usize::from(v)])),
+    }
+}
+
+/// Lays `color` over `out` through a row of 4-bit coverage, starting at
+/// pixel `x` of the row and advancing left to right.
+pub(crate) fn tint_forward(bits: &[u8], x: usize, color: Color, mut out: &mut [Color]) {
+    let packed = color.pack();
+    let Some(bytes) = bits.get(x / 2..) else {
+        return;
+    };
+    let mut bytes = bytes.iter();
+    if x & 1 == 1 {
+        let Some((px, rest)) = out.split_first_mut() else {
+            return;
+        };
+        let Some(&b) = bytes.next() else {
+            return;
+        };
+        put_nibble(px, b & 15, color, packed);
+        out = rest;
+    }
+    // Two pixels from one byte, high nibble first; much of a shape's
+    // rectangle is empty and much of the rest solid.
+    let (pairs, tail) = out.as_chunks_mut::<2>();
+    for ([p0, p1], &byte) in pairs.iter_mut().zip(bytes.by_ref()) {
+        match byte {
+            0 => {}
+            0xff => {
+                *p0 = color;
+                *p1 = color;
+            }
+            b => {
+                put_nibble(p0, b >> 4, color, packed);
+                put_nibble(p1, b & 15, color, packed);
+            }
+        }
+    }
+    if let (Some(px), Some(&byte)) = (tail.first_mut(), bytes.next()) {
+        put_nibble(px, byte >> 4, color, packed);
+    }
+}
+
+/// Lays `color` over `out` through a row of 4-bit coverage, starting at
+/// pixel `x` of the row and going backwards.
+pub(crate) fn tint_flipped(bits: &[u8], mut x: usize, color: Color, out: &mut [Color]) {
+    let packed = color.pack();
+    // Pixels `x`, `x - 1`, ... down to 0, so no more than `x + 1`.
+    let n = out.len().min(x + 1);
+    let mut out = &mut out[..n];
+    if x & 1 == 0 {
+        let Some((px, rest)) = out.split_first_mut() else {
+            return;
+        };
+        if let Some(&b) = bits.get(x / 2) {
+            put_nibble(px, b >> 4, color, packed);
+        }
+        out = rest;
+        x = x.wrapping_sub(1);
+    }
+    if out.is_empty() {
+        return;
+    }
+    // Now `x` is odd: each byte gives its low nibble, then its high one.
+    let mut bytes = bits[..=x / 2].iter().rev();
+    let (pairs, tail) = out.as_chunks_mut::<2>();
+    for ([p0, p1], &byte) in pairs.iter_mut().zip(bytes.by_ref()) {
+        match byte {
+            0 => {}
+            0xff => {
+                *p0 = color;
+                *p1 = color;
+            }
+            b => {
+                put_nibble(p0, b & 15, color, packed);
+                put_nibble(p1, b >> 4, color, packed);
+            }
+        }
+    }
+    if let (Some(px), Some(&byte)) = (tail.first_mut(), bytes.next()) {
+        put_nibble(px, byte & 15, color, packed);
+    }
+}
+
 /// Lays `color` over `out` through a row of 4-bit coverage, starting at
 /// pixel `x` of the row and going backwards if `flip`.
 pub(crate) fn tint(bits: &[u8], x: usize, flip: bool, color: Color, out: &mut [Color]) {
-    let put = |px: &mut Color, v: u8| match v {
-        0 => {}
-        15 => *px = color,
-        v => *px = px.mix(color, u32::from(ALPHA[usize::from(v)])),
-    };
-    // Two pixels from one byte, high nibble first; much of a shape's
-    // rectangle is empty and much of the rest solid.
-    let pair = |pair: &mut [Color], byte: u8| match byte {
-        0 => {}
-        0xff => flat(pair, color),
-        b => {
-            put(&mut pair[0], b >> 4);
-            if let Some(px) = pair.get_mut(1) {
-                put(px, b & 15);
-            }
-        }
-    };
     if flip {
-        // Pixels `x`, `x - 1`, ... down to 0, so no more than `x + 1`.
-        let n = out.len().min(x + 1);
-        let mut out = &mut out[..n];
-        let mut x = x;
-        if x & 1 == 0
-            && let Some((px, rest)) = core::mem::take(&mut out).split_first_mut()
-        {
-            put(px, bits[x / 2] >> 4);
-            out = rest;
-            x = x.wrapping_sub(1);
-        }
-        if out.is_empty() {
-            return;
-        }
-        // Now `x` is odd: each byte gives its low nibble, then its high one.
-        for (two, byte) in out.chunks_mut(2).zip(bits[..=x / 2].iter().rev()) {
-            match *byte {
-                0 => {}
-                0xff => flat(two, color),
-                b => {
-                    put(&mut two[0], b & 15);
-                    if let Some(px) = two.get_mut(1) {
-                        put(px, b >> 4);
-                    }
-                }
-            }
-        }
-        return;
-    }
-    let mut out = out;
-    let mut bytes = bits[x / 2..].iter();
-    if x & 1 == 1
-        && let Some((px, rest)) = core::mem::take(&mut out).split_first_mut()
-    {
-        put(px, bytes.next().map_or(0, |b| b & 15));
-        out = rest;
-    }
-    for (two, byte) in out.chunks_mut(2).zip(bytes) {
-        pair(two, *byte);
+        tint_flipped(bits, x, color, out);
+    } else {
+        tint_forward(bits, x, color, out);
     }
 }
 

@@ -1,9 +1,13 @@
 //! ST7789V2 on SPIM3, written only, except for a few registers read back
 //! over the same data wire. The panel cannot hold the bus clock.
 
-use core::{convert::Infallible, future::pending, mem::MaybeUninit, pin::pin, task::Poll};
+use core::{
+    convert::Infallible,
+    future::pending,
+    mem::MaybeUninit,
+    sync::atomic::{Ordering, compiler_fence},
+};
 use embassy_futures::{
-    poll_once,
     select::{Either, select},
     yield_now,
 };
@@ -20,7 +24,7 @@ use embassy_nrf::{
     spim::{self, Spim},
 };
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, zerocopy_channel::Channel};
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Duration, Timer};
 use wren_ui::{
     Color, Rect, Ui,
     panel::{self, MADCTL, STRIP_PIXELS},
@@ -143,6 +147,9 @@ pub(crate) struct Panel {
     awake: bool,
     /// Whether the panel answers reads, so that we can follow its refresh.
     readable: bool,
+    /// Last CASET `(x, w)` and RASET `(y, h)` written to the panel.
+    col: Option<(i16, i16)>,
+    row: Option<(i16, i16)>,
 }
 
 impl Panel {
@@ -172,6 +179,8 @@ impl Panel {
             light: 0,
             awake: false,
             readable: false,
+            col: None,
+            row: None,
         }
     }
 
@@ -195,7 +204,7 @@ impl Panel {
         self.light = percent;
     }
 
-    async fn write(&mut self, bank: &mut Bank, bytes: &[u8], pixels: usize) -> Result<(), Error> {
+    fn write_cmd(&mut self, bank: &mut Bank, bytes: &[u8]) -> Result<(), Error> {
         bank.command[..bytes.len()].copy_from_slice(bytes);
         // SPIM3 can switch itself off. On an nRF52840 (AAD0), ENABLE read 0
         // about 0.1 ms after the first Bluetooth scan ended, 50 ms into boot.
@@ -205,114 +214,180 @@ impl Panel {
         // no error. Check on both sides of each command and send it again.
         for _ in 0..3 {
             if !spi_enabled() {
+                self.col = None;
+                self.row = None;
                 pac::SPIM3
                     .enable()
                     .write(|w| w.set_enable(pac::spim::vals::Enable::Enabled));
             }
-            self.transfer(bank, bytes.len(), pixels).await?;
+            let cmd = &bank.command[..bytes.len()];
+            self.dc.set_low();
+            self.cs.set_low();
+            let mut res = self.short(&cmd[..1]);
+            if res.is_ok() {
+                self.dc.set_high();
+                if cmd.len() > 1 {
+                    res = self.short(&cmd[1..]);
+                }
+            }
+            self.cs.set_high();
+            res?;
             if spi_enabled() {
+                return Ok(());
+            }
+            self.col = None;
+            self.row = None;
+        }
+        Err(Error)
+    }
+
+    async fn write_pixels(&mut self, bank: &mut Bank, cmd: u8, pixels: usize) -> Result<(), Error> {
+        bank.command[0] = cmd;
+        for _ in 0..3 {
+            if !spi_enabled() {
+                self.col = None;
+                self.row = None;
+                pac::SPIM3
+                    .enable()
+                    .write(|w| w.set_enable(pac::spim::vals::Enable::Enabled));
+            }
+            self.dc.set_low();
+            self.cs.set_low();
+            let res = self.short(&bank.command[..1]);
+            let res = match res {
+                Ok(()) => {
+                    self.dc.set_high();
+                    self.spi
+                        .write_from_ram(bank.sent(pixels))
+                        .await
+                        .map_err(Error::from)
+                }
+                Err(e) => Err(e),
+            };
+            self.cs.set_high();
+            res?;
+            if spi_enabled() {
+                return Ok(());
+            }
+            self.col = None;
+            self.row = None;
+        }
+        Err(Error)
+    }
+
+    /// Sends a few RAM bytes directly via SPIM3 EasyDMA without enabling the
+    /// END interrupt or yielding: 15 bytes take under 4 us at 32 MHz, far less
+    /// than a waker registration and NVIC round-trip.
+    fn short(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let spi = pac::SPIM3;
+        spi.intenclr().write(|w| w.set_end(true));
+        spi.events_end().write_value(0);
+        spi.dma().rx().ptr().write_value(bytes.as_ptr() as u32);
+        spi.dma().rx().maxcnt().write(|w| w.set_maxcnt(0));
+        spi.dma().tx().ptr().write_value(bytes.as_ptr() as u32);
+        spi.dma()
+            .tx()
+            .maxcnt()
+            .write(|w| w.set_maxcnt(bytes.len() as _));
+        compiler_fence(Ordering::Release);
+        spi.tasks_start().write_value(1);
+        // 15 bytes take ~240 CPU cycles; cap the wait so a wedged bus never hangs.
+        for _ in 0..4000 {
+            if spi.events_end().read() != 0 {
+                spi.events_end().write_value(0);
+                compiler_fence(Ordering::Acquire);
                 return Ok(());
             }
         }
         Err(Error)
     }
 
-    async fn transfer(&mut self, bank: &Bank, len: usize, pixels: usize) -> Result<(), Error> {
-        let cmd = &bank.command[..len];
-        self.dc.set_low();
-        self.cs.set_low();
-        self.short(&cmd[..1]).await?;
-        self.dc.set_high();
-        if cmd.len() > 1 {
-            self.short(&cmd[1..]).await?;
-        }
-        if pixels != 0 {
-            self.spi.write_from_ram(bank.sent(pixels)).await?;
-        }
-        self.cs.set_high();
-        Ok(())
-    }
-
-    /// Sends a few bytes without letting other work in between: that would
-    /// take far longer than the bytes, several times for every strip.
-    async fn short(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let mut sent = pin!(self.spi.write_from_ram(bytes));
-        // 15 bytes take 4 us. Never spin for long, should it not finish.
-        for _ in 0..200 {
-            if let Poll::Ready(done) = poll_once(sent.as_mut()) {
-                return Ok(done?);
-            }
-        }
-        Ok(sent.await?)
-    }
-
-    /// The first 24 bits the panel answers, first bit highest in 32. Takes
-    /// about 25 us.
+    /// Reads `command` twice over the shared data wire and returns the second
+    /// `bits`-bit answer, first bit highest in 32.
+    ///
+    /// The panel reports the scanline as of the read before, and the first
+    /// read after init may answer for an earlier command, so every caller
+    /// reads twice. Keeping SPIM3 disabled across the pair avoids toggling
+    /// the peripheral twice.
     ///
     /// The module has one data wire, which SPIM3 cannot read back from, so
     /// the pins are driven by hand here. A read is slow (150 ns a bit at
     /// least) but only needs edges in order: an interrupt may stretch it.
-    fn read(&mut self, command: u8) -> u32 {
+    fn read_pair(&mut self, command: u8, bits: u32) -> u32 {
         use pac::gpio::vals::{Dir, Input};
         const CLK: usize = 5;
         const DIN: usize = 4;
-        const HALF_BIT: u32 = 16;
+        // At 64 MHz, WRITE_HALF (~160 ns) and READ_HALF (~250 ns) stay well
+        // above the ST7789V2 minimums (15 ns write pulse, 150 ns read cycle).
+        const WRITE_HALF: u32 = 6;
+        const READ_HALF: u32 = 10;
         let gpio = pac::P0;
-        let set = |pin: usize, high: bool| {
+        let drive = |pin: usize, high: bool| {
             if high {
                 gpio.outset().write(|w| w.set_pin(pin, true));
             } else {
                 gpio.outclr().write(|w| w.set_pin(pin, true));
             }
-            cortex_m::asm::delay(HALF_BIT);
         };
-        set(CLK, false);
+        drive(CLK, false);
+        cortex_m::asm::delay(WRITE_HALF);
         // Every transfer has ended. Give the pins back to the GPIO.
         pac::SPIM3
             .enable()
             .write(|w| w.set_enable(pac::spim::vals::Enable::Disabled));
         let output = gpio.pin_cnf(DIN).read();
-        self.dc.set_low();
-        self.cs.set_low();
-        for bit in (0..8).rev() {
-            set(DIN, command >> bit & 1 != 0);
-            set(CLK, true);
-            if bit == 0 {
-                // The panel drives the wire from the next falling edge.
-                gpio.pin_cnf(DIN).write(|w| {
-                    w.set_dir(Dir::Input);
-                    w.set_input(Input::Connect);
-                });
-                self.dc.set_high();
+        let mut answer = 0u32;
+        for _ in 0..2 {
+            gpio.pin_cnf(DIN).write_value(output);
+            self.dc.set_low();
+            self.cs.set_low();
+            for bit in (0..8).rev() {
+                drive(DIN, command >> bit & 1 != 0);
+                drive(CLK, true);
+                cortex_m::asm::delay(WRITE_HALF);
+                if bit == 0 {
+                    // The panel drives the wire from the next falling edge.
+                    gpio.pin_cnf(DIN).write(|w| {
+                        w.set_dir(Dir::Input);
+                        w.set_input(Input::Connect);
+                    });
+                    self.dc.set_high();
+                }
+                drive(CLK, false);
+                cortex_m::asm::delay(WRITE_HALF);
             }
-            set(CLK, false);
+            answer = 0;
+            for _ in 0..bits {
+                answer = answer << 1 | u32::from(gpio.in_().read().pin(DIN));
+                drive(CLK, true);
+                cortex_m::asm::delay(READ_HALF);
+                drive(CLK, false);
+                cortex_m::asm::delay(READ_HALF);
+            }
+            self.cs.set_high();
+            cortex_m::asm::delay(READ_HALF);
         }
-        let mut answer = 0;
-        for _ in 0..24 {
-            answer = answer << 1 | u32::from(gpio.in_().read().pin(DIN));
-            set(CLK, true);
-            set(CLK, false);
-        }
-        self.cs.set_high();
-        cortex_m::asm::delay(HALF_BIT);
         gpio.pin_cnf(DIN).write_value(output);
         pac::SPIM3
             .enable()
             .write(|w| w.set_enable(pac::spim::vals::Enable::Enabled));
-        answer << 8
+        answer << (32 - bits)
     }
 
     /// Lets the refresh pass the next piece of a repaint.
-    async fn follow(&mut self, repaint: &mut Repaint, area: Rect, give_up: Instant) {
-        while self.readable && repaint.unsure() && Instant::now() < give_up {
-            // A read answers with the line at the time of the read before it.
-            self.read(0x45);
-            let line = refresh::line(self.read(0x45));
+    async fn follow(&mut self, repaint: &mut Repaint, area: Rect, wait_left: &mut Duration) {
+        while self.readable && repaint.unsure() && *wait_left > Duration::from_ticks(0) {
+            let line = refresh::line(self.read_pair(0x45, 17));
             match repaint.wait(line, area.right()) {
                 0 => return,
                 lines => {
-                    let pause = Duration::from_micros(lines as u64 * refresh::LINE_US);
-                    Timer::at(give_up.min(Instant::now() + pause)).await;
+                    let pause =
+                        Duration::from_micros(lines as u64 * refresh::LINE_US).min(*wait_left);
+                    *wait_left -= pause;
+                    Timer::after(pause).await;
                 }
             }
         }
@@ -320,33 +395,43 @@ impl Panel {
 
     async fn send(&mut self, bank: &mut Bank, area: Rect) -> Result<(), Error> {
         let w = panel::window(area);
-        self.write(bank, &w[..5], 0).await?;
-        self.write(bank, &w[5..10], 0).await?;
+        let col = (area.x, area.w);
+        if self.col != Some(col) {
+            self.write_cmd(bank, &w[..5])?;
+            self.col = Some(col);
+        }
+        let row = (area.y, area.h);
+        if self.row != Some(row) {
+            self.write_cmd(bank, &w[5..10])?;
+            self.row = Some(row);
+        }
         let pixels = area.w as usize * area.h as usize;
-        self.write(bank, &w[10..], pixels).await
+        self.write_pixels(bank, w[10], pixels).await
     }
 
     pub(super) async fn init(&mut self, bank: &mut Bank) -> Result<(), Error> {
+        self.col = None;
+        self.row = None;
         Timer::after_millis(100).await;
         self.rst.set_high();
         Timer::after_millis(120).await;
         for cmd in INIT {
-            self.write(bank, cmd, 0).await?;
+            self.write_cmd(bank, cmd)?;
         }
-        // Without an answer everything still works, only not in step. The
-        // first read may answer for the command before it.
-        self.read(0x0b);
-        self.readable = (self.read(0x0b) >> 24) as u8 == MADCTL;
+        // Without an answer everything still works, only not in step.
+        self.readable = (self.read_pair(0x0b, 8) >> 24) as u8 == MADCTL;
         Ok(())
     }
 
     pub(super) async fn sleep(&mut self, bank: &mut Bank) -> Result<(), Error> {
         self.light(0).await;
         if self.awake {
-            self.write(bank, &[0x28], 0).await?;
-            self.write(bank, &[0x10], 0).await?;
+            self.write_cmd(bank, &[0x28])?;
+            self.write_cmd(bank, &[0x10])?;
             Timer::after_millis(120).await;
             self.awake = false;
+            self.col = None;
+            self.row = None;
         }
         Ok(())
     }
@@ -361,14 +446,20 @@ impl Panel {
             return self.sleep(&mut banks[0]).await;
         }
         if !self.awake {
-            self.write(&mut banks[0], &[0x11], 0).await?;
+            self.write_cmd(&mut banks[0], &[0x11])?;
             Timer::after_millis(120).await;
             ui.invalidate();
         }
 
+        if self.awake && ui.pieces(STRIP_PIXELS).next().is_none() {
+            self.light(brightness).await;
+            return Ok(());
+        }
         let mut repaint = Repaint::new(ui.pieces(STRIP_PIXELS));
         // Nobody sees the first frame, and a refresh and a half is plenty.
-        let give_up = Instant::now() + Duration::from_millis(if self.awake { 30 } else { 0 });
+        // Cap total time spent waiting on the scanline rather than elapsed
+        // wall time so long frames do not drop sync halfway through.
+        let mut wait_left = Duration::from_millis(if self.awake { 30 } else { 0 });
         let awake = self.awake;
         // Painting runs ahead of sending, most of all while sending waits
         // for the refresh, so that sending rarely waits for paint.
@@ -394,6 +485,9 @@ impl Panel {
                 };
                 panel::paint(ui, area, &mut bank.pixels, yield_now).await;
                 painted.send_done();
+                // Hand the finished strip to `send` right away so Strip 0
+                // starts DMA without waiting for Strip 1's first slice.
+                yield_now().await;
             }
             pending::<Infallible>().await
         };
@@ -403,17 +497,19 @@ impl Panel {
                 let Some(area) = bank.area else {
                     return Ok::<_, Error>(());
                 };
-                self.follow(&mut repaint, area, give_up).await;
+                self.follow(&mut repaint, area, &mut wait_left).await;
                 self.send(bank, area).await?;
                 ready.receive_done();
             }
         };
-        match select(paint, send).await {
-            Either::First(never) => match never {},
-            Either::Second(sent) => sent?,
+        // Poll `send` first so a completed SPIM3 DMA immediately starts the
+        // next already-painted strip instead of stalling behind a paint slice.
+        match select(send, paint).await {
+            Either::First(sent) => sent?,
+            Either::Second(never) => match never {},
         }
         if !self.awake {
-            self.write(&mut banks[0], &[0x29], 0).await?;
+            self.write_cmd(&mut banks[0], &[0x29])?;
             self.awake = true;
             WAKE.signal(());
         }

@@ -112,12 +112,31 @@ async fn display(
                 Contact::Cancel => ui.cancel_touch(),
             }
         }
-        let now = Instant::now().as_millis();
+        let mut now = Instant::now().as_millis();
         wake = ui.refresh(now);
         while let Some(cmd) = ui.next_command() {
             let _ = COMMANDS.try_send(cmd);
         }
         yield_now().await;
+        // If the coordinator already answered a command we just sent (or new
+        // state arrived while yielding), fold it into this frame instead of
+        // painting an intermediate one first.
+        let (status, look) = (MODEL.try_take(), LOOK.try_take());
+        if status.is_some() || look.is_some() {
+            now = Instant::now().as_millis();
+            if let Some(status) = status {
+                ui.set_status(&status, now);
+            }
+            if let Some(look) = look {
+                ui.set_screen(look.screen);
+                ui.set_backlight(look.brightness, look.off_after_min);
+                ui.set_names(&look.names);
+            }
+            wake = ui.refresh(now);
+            while let Some(cmd) = ui.next_command() {
+                let _ = COMMANDS.try_send(cmd);
+            }
+        }
         let brightness = ui.backlight(now);
         panel.draw(&mut ui, banks, brightness).await?;
         if brightness != 0 {
