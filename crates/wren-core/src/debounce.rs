@@ -35,35 +35,8 @@ pub struct DebounceEvent {
     pub pressed: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct KeyState {
-    /// Debounced state reported to the keymap engine.
-    pressed: bool,
-    /// Raw reading of the most recent scan.
-    raw: bool,
-    /// Time of the scan at which `raw` last changed.
-    raw_since_ms: u64,
-}
-
-impl KeyState {
-    const RELEASED: Self = Self {
-        pressed: false,
-        raw: false,
-        raw_since_ms: 0,
-    };
-
-    /// When the pending transition commits, or `None` if the raw reading
-    /// agrees with the debounced state.
-    const fn deadline_ms(&self, press_ms: u8, release_ms: u8) -> Option<u64> {
-        if self.raw == self.pressed {
-            return None;
-        }
-        let wait_ms = if self.raw { press_ms } else { release_ms };
-        Some(self.raw_since_ms.saturating_add(wait_ms as u64))
-    }
-}
-
-/// Eager-press / deferred-release debouncer for a `ROWS` x `COLS` matrix.
+/// Eager-press / deferred-release debouncer for a `ROWS` x `COLS` matrix
+/// of at most 64 keys.
 ///
 /// See the [module documentation](self) for the algorithm and how to drive
 /// it.
@@ -71,7 +44,14 @@ impl KeyState {
 pub struct Debouncer<const ROWS: usize, const COLS: usize> {
     press_ms: u8,
     release_ms: u8,
-    keys: [[KeyState; COLS]; ROWS],
+    /// Bit `row * COLS + col` set: the key is debounced-pressed, as reported
+    /// to the keymap engine.
+    pressed: u64,
+    /// Bit `row * COLS + col` set: the key was closed in the most recent
+    /// scan. A key whose bit differs from `pressed` is settling.
+    raw: u64,
+    /// Time of the scan at which each key's `raw` bit last changed.
+    raw_since_ms: [[u64; COLS]; ROWS],
 }
 
 impl<const ROWS: usize, const COLS: usize> Default for Debouncer<ROWS, COLS> {
@@ -100,11 +80,15 @@ impl<const ROWS: usize, const COLS: usize> Debouncer<ROWS, COLS> {
         const {
             // Events carry rows and columns as `u8`.
             assert!(ROWS <= u8::MAX as usize && COLS <= u8::MAX as usize);
+            // Key states are bits of a `u64`.
+            assert!(ROWS * COLS <= u64::BITS as usize);
         }
         Self {
             press_ms,
             release_ms,
-            keys: [[KeyState::RELEASED; COLS]; ROWS],
+            pressed: 0,
+            raw: 0,
+            raw_since_ms: [[0; COLS]; ROWS],
         }
     }
 
@@ -140,29 +124,29 @@ impl<const ROWS: usize, const COLS: usize> Debouncer<ROWS, COLS> {
         raw: &[[bool; COLS]; ROWS],
         now_ms: u64,
     ) -> DebounceEvents<ROWS, COLS> {
-        let mut events = DebounceEvents {
-            changed: [[false; COLS]; ROWS],
-            pressed: [[false; COLS]; ROWS],
-            next: 0,
-        };
         let (press_ms, release_ms) = (self.press_ms, self.release_ms);
-        for (row, (keys, raw_row)) in self.keys.iter_mut().zip(raw).enumerate() {
-            for (col, (key, raw_now)) in keys.iter_mut().zip(raw_row).enumerate() {
-                if key.raw != *raw_now {
-                    key.raw = *raw_now;
-                    key.raw_since_ms = now_ms;
+        let mut changed = 0;
+        let mut bit = 1u64;
+        for (raw_row, since_row) in raw.iter().zip(&mut self.raw_since_ms) {
+            for (raw_now, raw_since_ms) in raw_row.iter().zip(since_row) {
+                if (self.raw & bit != 0) != *raw_now {
+                    self.raw ^= bit;
+                    *raw_since_ms = now_ms;
                 }
-                if key
-                    .deadline_ms(press_ms, release_ms)
-                    .is_some_and(|deadline| deadline <= now_ms)
+                if (self.raw ^ self.pressed) & bit != 0
+                    && deadline_ms(*raw_now, *raw_since_ms, press_ms, release_ms) <= now_ms
                 {
-                    key.pressed = key.raw;
-                    events.changed[row][col] = true;
+                    self.pressed ^= bit;
+                    changed |= bit;
                 }
-                events.pressed[row][col] = key.pressed;
+                // Shifting out the top bit after the 64th key is harmless.
+                bit = bit.wrapping_shl(1);
             }
         }
-        events
+        DebounceEvents {
+            changed,
+            pressed: self.pressed,
+        }
     }
 
     /// When the earliest pending transition commits, or `None` if no key is
@@ -172,26 +156,30 @@ impl<const ROWS: usize, const COLS: usize> Debouncer<ROWS, COLS> {
     /// may be at or before the time of the last update, which means "scan
     /// again now".
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        self.keys
-            .iter()
-            .flatten()
-            .filter_map(|key| key.deadline_ms(self.press_ms, self.release_ms))
-            .min()
+        let since = self.raw_since_ms.as_flattened();
+        let mut settling = self.raw ^ self.pressed;
+        let mut earliest: Option<u64> = None;
+        while settling != 0 {
+            let index = settling.trailing_zeros() as usize;
+            settling &= settling - 1;
+            let raw = self.raw >> index & 1 == 1;
+            let deadline = deadline_ms(raw, since[index], self.press_ms, self.release_ms);
+            earliest = Some(earliest.map_or(deadline, |earliest| earliest.min(deadline)));
+        }
+        earliest
     }
 
     /// `true` while at least one key has a transition pending, which is
     /// exactly when [`Debouncer::next_deadline_ms`] is `Some`.
-    pub fn is_settling(&self) -> bool {
-        self.keys.iter().flatten().any(|key| key.raw != key.pressed)
+    pub const fn is_settling(&self) -> bool {
+        self.raw != self.pressed
     }
 
     /// Debounced state of one key; `false` if the coordinate is outside the
     /// matrix.
-    pub fn is_pressed(&self, row: u8, col: u8) -> bool {
-        self.keys
-            .get(row as usize)
-            .and_then(|keys| keys.get(col as usize))
-            .is_some_and(|key| key.pressed)
+    pub const fn is_pressed(&self, row: u8, col: u8) -> bool {
+        let (row, col) = (row as usize, col as usize);
+        row < ROWS && col < COLS && self.pressed >> (row * COLS + col) & 1 == 1
     }
 
     /// `true` while at least one key is debounced-pressed.
@@ -200,15 +188,24 @@ impl<const ROWS: usize, const COLS: usize> Debouncer<ROWS, COLS> {
     /// several keys are held, so the firmware keeps scanning while this is
     /// `true` and only sleeps on the matrix interrupt once it is `false` and
     /// [`Debouncer::next_deadline_ms`] is `None`.
-    pub fn any_pressed(&self) -> bool {
-        self.keys.iter().flatten().any(|key| key.pressed)
+    pub const fn any_pressed(&self) -> bool {
+        self.pressed != 0
     }
 
     /// Forgets all key state, as after a wake from deep sleep. Keys that
     /// were pressed do not produce release events.
     pub const fn reset(&mut self) {
-        self.keys = [[KeyState::RELEASED; COLS]; ROWS];
+        self.pressed = 0;
+        self.raw = 0;
+        self.raw_since_ms = [[0; COLS]; ROWS];
     }
+}
+
+/// When the pending transition of a settling key commits, given its raw
+/// reading and when that last changed.
+const fn deadline_ms(raw: bool, raw_since_ms: u64, press_ms: u8, release_ms: u8) -> u64 {
+    let wait_ms = if raw { press_ms } else { release_ms };
+    raw_since_ms.saturating_add(wait_ms as u64)
 }
 
 /// The debounced changes of one [`Debouncer::update`] call.
@@ -219,16 +216,16 @@ impl<const ROWS: usize, const COLS: usize> Debouncer<ROWS, COLS> {
 #[derive(Clone, Debug)]
 #[must_use = "debounced key events are lost unless they are iterated"]
 pub struct DebounceEvents<const ROWS: usize, const COLS: usize> {
-    changed: [[bool; COLS]; ROWS],
-    pressed: [[bool; COLS]; ROWS],
-    /// Row-major index of the next key to look at.
-    next: usize,
+    /// Bit `row * COLS + col` set: the key changed and is not yielded yet.
+    changed: u64,
+    /// Bit `row * COLS + col` set: the key is debounced-pressed.
+    pressed: u64,
 }
 
 impl<const ROWS: usize, const COLS: usize> DebounceEvents<ROWS, COLS> {
     /// `true` if no key changed (or every change was already yielded).
-    pub fn is_empty(&self) -> bool {
-        self.clone().next().is_none()
+    pub const fn is_empty(&self) -> bool {
+        self.changed == 0
     }
 }
 
@@ -236,22 +233,21 @@ impl<const ROWS: usize, const COLS: usize> Iterator for DebounceEvents<ROWS, COL
     type Item = DebounceEvent;
 
     fn next(&mut self) -> Option<DebounceEvent> {
-        while self.next < ROWS * COLS {
-            let (row, col) = (self.next / COLS, self.next % COLS);
-            self.next += 1;
-            if self.changed[row][col] {
-                return Some(DebounceEvent {
-                    row: row as u8,
-                    col: col as u8,
-                    pressed: self.pressed[row][col],
-                });
-            }
+        if self.changed == 0 {
+            return None;
         }
-        None
+        let index = self.changed.trailing_zeros() as usize;
+        self.changed &= self.changed - 1;
+        Some(DebounceEvent {
+            row: (index / COLS) as u8,
+            col: (index % COLS) as u8,
+            pressed: self.pressed >> index & 1 == 1,
+        })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some((ROWS * COLS).saturating_sub(self.next)))
+        let len = self.changed.count_ones() as usize;
+        (len, Some(len))
     }
 }
 
@@ -495,5 +491,235 @@ mod tests {
         let debouncer = Debouncer::<ROWS, COLS>::new();
         assert!(!debouncer.is_pressed(4, 0));
         assert!(!debouncer.is_pressed(0, 6));
+    }
+
+    /// The debouncer as it was before key states became bit sets, kept to
+    /// check the two against each other.
+    mod reference {
+        use std::vec::Vec;
+
+        use super::DebounceEvent;
+
+        #[derive(Clone, Copy)]
+        struct KeyState {
+            pressed: bool,
+            raw: bool,
+            raw_since_ms: u64,
+        }
+
+        impl KeyState {
+            const RELEASED: Self = Self {
+                pressed: false,
+                raw: false,
+                raw_since_ms: 0,
+            };
+
+            const fn deadline_ms(&self, press_ms: u8, release_ms: u8) -> Option<u64> {
+                if self.raw == self.pressed {
+                    return None;
+                }
+                let wait_ms = if self.raw { press_ms } else { release_ms };
+                Some(self.raw_since_ms.saturating_add(wait_ms as u64))
+            }
+        }
+
+        pub struct Debouncer<const ROWS: usize, const COLS: usize> {
+            pub press_ms: u8,
+            pub release_ms: u8,
+            keys: [[KeyState; COLS]; ROWS],
+        }
+
+        impl<const ROWS: usize, const COLS: usize> Debouncer<ROWS, COLS> {
+            pub const fn with_timing(press_ms: u8, release_ms: u8) -> Self {
+                Self {
+                    press_ms,
+                    release_ms,
+                    keys: [[KeyState::RELEASED; COLS]; ROWS],
+                }
+            }
+
+            pub fn update(
+                &mut self,
+                raw: &[[bool; COLS]; ROWS],
+                now_ms: u64,
+            ) -> Vec<DebounceEvent> {
+                let mut events = Vec::new();
+                let (press_ms, release_ms) = (self.press_ms, self.release_ms);
+                for (row, (keys, raw_row)) in self.keys.iter_mut().zip(raw).enumerate() {
+                    for (col, (key, raw_now)) in keys.iter_mut().zip(raw_row).enumerate() {
+                        if key.raw != *raw_now {
+                            key.raw = *raw_now;
+                            key.raw_since_ms = now_ms;
+                        }
+                        if key
+                            .deadline_ms(press_ms, release_ms)
+                            .is_some_and(|deadline| deadline <= now_ms)
+                        {
+                            key.pressed = key.raw;
+                            events.push(DebounceEvent {
+                                row: row as u8,
+                                col: col as u8,
+                                pressed: key.pressed,
+                            });
+                        }
+                    }
+                }
+                events
+            }
+
+            pub fn next_deadline_ms(&self) -> Option<u64> {
+                self.keys
+                    .iter()
+                    .flatten()
+                    .filter_map(|key| key.deadline_ms(self.press_ms, self.release_ms))
+                    .min()
+            }
+
+            pub fn is_settling(&self) -> bool {
+                self.keys.iter().flatten().any(|key| key.raw != key.pressed)
+            }
+
+            pub fn is_pressed(&self, row: u8, col: u8) -> bool {
+                self.keys
+                    .get(row as usize)
+                    .and_then(|keys| keys.get(col as usize))
+                    .is_some_and(|key| key.pressed)
+            }
+
+            pub fn any_pressed(&self) -> bool {
+                self.keys.iter().flatten().any(|key| key.pressed)
+            }
+
+            pub fn reset(&mut self) {
+                self.keys = [[KeyState::RELEASED; COLS]; ROWS];
+            }
+        }
+    }
+
+    /// xorshift64*: deterministic and dependency-free.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn assert_same<const R: usize, const C: usize>(
+        new: &Debouncer<R, C>,
+        old: &reference::Debouncer<R, C>,
+        step: usize,
+    ) {
+        assert_eq!(
+            new.next_deadline_ms(),
+            old.next_deadline_ms(),
+            "step {step}"
+        );
+        assert_eq!(new.is_settling(), old.is_settling(), "step {step}");
+        assert_eq!(new.any_pressed(), old.any_pressed(), "step {step}");
+        assert_eq!(
+            (new.press_ms(), new.release_ms()),
+            (old.press_ms, old.release_ms),
+            "step {step}"
+        );
+        for row in 0..=R as u8 {
+            for col in 0..=C as u8 {
+                assert_eq!(
+                    new.is_pressed(row, col),
+                    old.is_pressed(row, col),
+                    "step {step} ({row}, {col})"
+                );
+            }
+        }
+    }
+
+    /// Runs random scans, timing changes, resets and clock jumps (idle gaps,
+    /// clocks stepping back, times near `u64::MAX`) through both debouncers.
+    fn differential<const R: usize, const C: usize>(seed: u64, steps: usize) {
+        let mut rng = Rng(seed);
+        let (press, release) = (rng.below(12) as u8, rng.below(30) as u8);
+        let mut new = Debouncer::<R, C>::with_timing(press, release);
+        let mut old = reference::Debouncer::<R, C>::with_timing(press, release);
+        let mut raw = [[false; C]; R];
+        let mut now: u64 = rng.below(1_000);
+        for step in 0..steps {
+            match rng.below(1_000) {
+                0..=9 => {
+                    let (press, release) = match rng.below(4) {
+                        0 => (0, 0),
+                        1 => (u8::MAX, u8::MAX),
+                        _ => (rng.below(60) as u8, rng.below(120) as u8),
+                    };
+                    new.set_timing(press, release);
+                    old.press_ms = press;
+                    old.release_ms = release;
+                }
+                10..=12 => {
+                    new.reset();
+                    old.reset();
+                }
+                13..=15 => {
+                    let policy = PowerPolicy {
+                        debounce_press_ms: rng.below(51) as u8,
+                        debounce_release_ms: rng.below(101) as u8,
+                        ..PowerPolicy::DEFAULT
+                    };
+                    new.apply_policy(&policy);
+                    old.press_ms = policy.debounce_press_ms;
+                    old.release_ms = policy.debounce_release_ms;
+                }
+                _ => {}
+            }
+            now = match rng.below(100) {
+                0 => now.saturating_add(65_536 + rng.below(10_000_000)),
+                1 => now.saturating_sub(rng.below(50)),
+                2 => u64::MAX - rng.below(300),
+                3 => rng.below(300),
+                4..=30 => now,
+                _ => now.saturating_add(rng.below(15)),
+            };
+            if R * C > 0 {
+                for _ in 0..rng.below(4) {
+                    let (row, col) = (rng.below(R as u64) as usize, rng.below(C as u64) as usize);
+                    raw[row][col] = !raw[row][col];
+                }
+            }
+            if rng.below(50) == 0 {
+                raw = [[false; C]; R];
+            }
+            let events: Vec<_> = new.update(&raw, now).collect();
+            assert_eq!(events, old.update(&raw, now), "step {step}");
+            assert_same(&new, &old, step);
+        }
+    }
+
+    #[test]
+    fn bit_set_debouncer_matches_the_per_key_original() {
+        for seed in 1..=40u64 {
+            differential::<ROWS, COLS>(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 5_000);
+        }
+        for seed in 1..=10 {
+            differential::<8, 8>(seed, 3_000);
+            differential::<1, 1>(seed, 2_000);
+            differential::<3, 5>(seed, 2_000);
+            differential::<64, 1>(seed, 1_000);
+            differential::<0, 4>(seed, 100);
+        }
+    }
+
+    #[test]
+    fn events_know_their_exact_length() {
+        let mut debouncer = Debouncer::<ROWS, COLS>::with_timing(0, 0);
+        let mut events = debouncer.update(&matrix(&[(0, 0), (3, 5)]), 1);
+        assert_eq!(events.size_hint(), (2, Some(2)));
+        assert_eq!(events.next(), Some(press(0, 0)));
+        assert_eq!(events.size_hint(), (1, Some(1)));
     }
 }

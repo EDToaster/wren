@@ -191,7 +191,9 @@ impl SatellitePower {
             self.on_activity(now_ms);
         } else if policy.sleep_enabled() {
             let timeout = u64::from(policy.sleep_timeout_ms);
-            let earliest = (now_ms + LINK_GRACE_MS.min(timeout)).saturating_sub(timeout);
+            let earliest = now_ms
+                .saturating_add(LINK_GRACE_MS.min(timeout))
+                .saturating_sub(timeout);
             self.last_activity_ms = self.last_activity_ms.max(earliest);
         }
     }

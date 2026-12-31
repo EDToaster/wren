@@ -1,5 +1,8 @@
 //! Behavior tests of the keymap engine, mostly on the factory Corne layout.
 
+mod differential;
+mod reference;
+
 use std::vec::Vec;
 
 use wren_protocol::{

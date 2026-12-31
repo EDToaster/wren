@@ -288,7 +288,7 @@ fn try_handle(
             RpcResponse::Ok
         }
         RpcRequest::ResetDefaults => {
-            *config = DynamicConfig::corne_default();
+            config.reset_to_default();
             // Flash still holds the old config until the write succeeds.
             state.status.config_dirty = true;
             effect = RpcSideEffect::PersistConfigAndApplyPowerPolicy;
