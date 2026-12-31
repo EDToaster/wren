@@ -24,7 +24,8 @@ mod ui;
 pub use art::{Font, Glyph, Mask, Sprite};
 pub use color::Color;
 pub use model::{
-    Battery, HOSTS, Half, Host, HostLink, HostName, LAYERS, LayerName, Model, Mods, Side,
+    Battery, HOSTS, Half, Host, HostLink, HostName, LAYERS, LayerName, Model, Mods, Names, Side,
+    Status,
 };
 pub use scene::{Align, Rect, Round, Scene, Target};
 pub use screens::{SCREENS, Screen};

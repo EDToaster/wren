@@ -2,7 +2,7 @@
 
 use crate::{Font, Glyph};
 
-const fn g(offset: u32, w: u8, h: u8, x: i8, top: i8, advance: u16) -> Glyph {
+const fn g(offset: u16, w: u8, h: u8, x: i8, top: i8, advance: u16) -> Glyph {
     Glyph {
         offset,
         w,

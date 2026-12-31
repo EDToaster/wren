@@ -3,7 +3,8 @@
 use core::cell::Cell;
 
 use crate::{
-    Battery, Color, Half, HostLink, LAYERS, Model, Rect, SCREENS, Scene, Side, Target, scene::Shown,
+    Battery, Color, HOSTS, Half, HostLink, LAYERS, Model, Names, Rect, SCREENS, Scene, Side,
+    Status, Target, model::neighbour, scene::Shown,
 };
 
 /// Finger movement that turns a touch into a swipe, in pixels.
@@ -126,8 +127,7 @@ pub struct Cx<'a> {
     pub alert: Option<Alert>,
     /// Keys to light: held now or tapped a moment ago.
     pub keys: u64,
-    /// Typing speed in words a minute.
-    pub wpm: u8,
+    wpm: u8,
     /// The layer before the current one, for transitions.
     pub last_layer: u8,
     /// Milliseconds since the layer changed.
@@ -142,9 +142,18 @@ pub struct Cx<'a> {
     pub alert_age: u64,
     now: u64,
     wake: Cell<u64>,
+    /// `wpm` was looked at, so its changes need frames.
+    wpm_read: Cell<bool>,
 }
 
 impl Cx<'_> {
+    /// Typing speed in words a minute. It changes every half second while
+    /// typing, so screens that call this are drawn that often.
+    pub fn wpm(&self) -> u8 {
+        self.wpm_read.set(true);
+        self.wpm
+    }
+
     fn wake_in(&self, ms: u64) {
         self.wake.set(self.wake.get().min(self.now + ms));
     }
@@ -206,11 +215,35 @@ struct Finger {
     at: u64,
     target: Option<Target>,
     /// What the screen showed when the finger went down: a touch means that.
-    seen: Model,
+    seen: Seen,
     seen_alert: Option<Alert>,
     sideways: Option<bool>,
     /// Already acted on as a hold, or only woke the screen.
     spent: bool,
+}
+
+/// What a tap, hold or swipe looks at in the model, as it was drawn.
+#[derive(Clone, Copy)]
+struct Seen {
+    locked: u8,
+    layer_count: u8,
+    host: u8,
+    links: [HostLink; HOSTS],
+}
+
+impl Seen {
+    fn of(model: &Model) -> Self {
+        Self {
+            locked: model.locked,
+            layer_count: model.layer_count,
+            host: model.host,
+            links: model.links(),
+        }
+    }
+
+    fn link(&self, host: u8) -> Option<HostLink> {
+        self.links.get(usize::from(host)).copied()
+    }
 }
 
 /// What a tap, hold or swipe does, worked out from one state of the screen.
@@ -293,8 +326,8 @@ pub struct Ui {
     /// The finger that touched the dark screen may still be down, though a
     /// cancelled report made us forget it.
     waking: bool,
-    /// The model the panel was last drawn from.
-    drawn: Model,
+    /// The model the panel was last drawn from, as far as touches care.
+    drawn: Seen,
     /// When the backlight came on; `None` while it is off.
     lit_at: Option<u64>,
     /// `Pair` was sent from the list, which may not show pairing yet.
@@ -340,7 +373,7 @@ impl Ui {
             page: 0,
             finger: None,
             waking: false,
-            drawn: Model::default(),
+            drawn: Seen::of(&Model::default()),
             lit_at: None,
             asked_to_pair: false,
             opened_at: 0,
@@ -393,6 +426,12 @@ impl Ui {
 
     /// Takes in what the keyboard is doing now.
     pub fn set_model(&mut self, model: &Model, now: u64) {
+        self.set_status(&model.status(), now);
+        self.set_names(&model.names());
+    }
+
+    /// Takes in what the keyboard is doing now, all but the names.
+    pub fn set_status(&mut self, model: &Status, now: u64) {
         let old = &self.model;
         let pressed = model.keys & !old.keys;
         if pressed != 0 {
@@ -410,8 +449,7 @@ impl Ui {
         if model.host != old.host {
             self.host_at = now;
         }
-        if model.host != old.host
-            || (model.hosts.iter().zip(&old.hosts)).any(|(a, b)| a.link != b.link)
+        if model.host != old.host || (model.links.iter().zip(&old.hosts)).any(|(a, b)| *a != b.link)
         {
             self.link_at = now;
         }
@@ -425,7 +463,12 @@ impl Ui {
         for (watch, half) in self.halves.iter_mut().zip(model.halves) {
             watch.update(half, now);
         }
-        self.model.clone_from(model);
+        self.model.set_status(model);
+    }
+
+    /// Takes in the names of layers and computers.
+    pub fn set_names(&mut self, names: &Names) {
+        self.model.set_names(names);
     }
 
     fn count_presses(&mut self, n: u8, now: u64) {
@@ -480,7 +523,7 @@ impl Ui {
                 now: at,
                 at: now,
                 target: self.scene.hit(at.0, at.1),
-                seen: self.drawn.clone(),
+                seen: self.drawn,
                 seen_alert: self.shown_alert,
                 sideways: None,
                 spent: self.waking,
@@ -497,7 +540,7 @@ impl Ui {
     }
 
     /// When holding still on `target` does something, and how soon.
-    fn hold(&self, model: &Model, target: Option<Target>) -> Option<(u64, Command)> {
+    fn hold(&self, seen: &Seen, target: Option<Target>) -> Option<(u64, Command)> {
         match (self.view, target?) {
             (View::Home, Target::Layer | Target::Lock(_)) => Some((HOLD_MS, Command::LockLayer(0))),
             (View::Home, Target::Hosts) if SCREENS.len() > 1 => Some((
@@ -507,8 +550,8 @@ impl Ui {
             // A new computer may pair in the place of one already there.
             (View::Switcher, Target::Host(h))
                 if h != 0
-                    && model.hosts.get(usize::from(h)).is_some_and(|host| {
-                        !matches!(host.link, HostLink::Empty | HostLink::Pairing)
+                    && seen.link(h).is_some_and(|link| {
+                        !matches!(link, HostLink::Empty | HostLink::Pairing)
                     }) =>
             {
                 Some((HOLD_SCREEN_MS, Command::Pair(h)))
@@ -535,7 +578,7 @@ impl Ui {
         f.spent = true;
         let target = f.target;
         // If its meaning changed, the hold does nothing.
-        if self.hold(&self.model, target).map(|(_, c)| c) != Some(command) {
+        if self.hold(&Seen::of(&self.model), target).map(|(_, c)| c) != Some(command) {
             return;
         }
         if let Command::SaveScreen(n) = command {
@@ -603,12 +646,12 @@ impl Ui {
             }
             (
                 self.swipe(&f.seen, sideways, by < 0),
-                self.swipe(&self.model, sideways, by < 0),
+                self.swipe(&Seen::of(&self.model), sideways, by < 0),
             )
         } else if f.target.is_some() && self.scene.hit(f.now.0, f.now.1) == f.target {
             (
                 self.tap(&f.seen, f.seen_alert, f.target),
-                self.tap(&self.model, self.alert(now), f.target),
+                self.tap(&Seen::of(&self.model), self.alert(now), f.target),
             )
         } else {
             return;
@@ -665,12 +708,12 @@ impl Ui {
         SCREENS[usize::from(self.screen)].switcher_pages()
     }
 
-    /// What a swipe does, seeing `model`.
-    fn swipe(&self, model: &Model, sideways: bool, back: bool) -> Act {
+    /// What a swipe does, seeing `seen`.
+    fn swipe(&self, seen: &Seen, sideways: bool, back: bool) -> Act {
         match (self.view, sideways, back) {
             (View::Home, true, _) => {
-                let host = model.neighbour(if back { 1 } else { -1 });
-                if host == model.host {
+                let host = neighbour(&seen.links, seen.host, if back { 1 } else { -1 });
+                if host == seen.host {
                     Act::Nothing
                 } else {
                     Act::Send(Command::SelectHost(host))
@@ -688,7 +731,7 @@ impl Ui {
     }
 
     /// What a tap on `target` does, seeing `model` and `alert`.
-    fn tap(&self, model: &Model, alert: Option<Alert>, target: Option<Target>) -> Act {
+    fn tap(&self, model: &Seen, alert: Option<Alert>, target: Option<Target>) -> Act {
         let Some(target) = target else {
             return Act::Nothing;
         };
@@ -700,7 +743,7 @@ impl Ui {
                 (model.locked + 1) % model.layer_count.clamp(1, LAYERS as u8),
             )),
             Target::Lock(n) => Act::Send(Command::LockLayer(if n == model.locked { 0 } else { n })),
-            Target::Host(h) => match model.hosts.get(usize::from(h)).map(|host| host.link) {
+            Target::Host(h) => match model.link(h) {
                 None => Act::Nothing,
                 Some(HostLink::Empty) if h != 0 => Act::Send(Command::Pair(h)),
                 Some(HostLink::Pairing) => Act::Send(Command::StopPairing),
@@ -837,11 +880,15 @@ impl Ui {
             alert_age: since(now, self.alert_at),
             now,
             wake: Cell::new(u64::MAX),
+            wpm_read: Cell::new(false),
         };
         self.scene.clear();
         SCREENS[usize::from(self.screen)].draw(&cx, &mut self.scene);
-        self.drawn.clone_from(&self.model);
+        self.drawn = Seen::of(&self.model);
         let mut wake = cx.wake.get();
+        // Speed falls as presses age, but only screens that show it care.
+        // Pairing keeps the frames: each one pushes the switcher's timeout.
+        let wpm_wake = cx.wpm_read.get() || self.pairing();
         self.shown.update(&self.scene);
 
         let mut at = |t: u64| {
@@ -851,7 +898,7 @@ impl Ui {
         };
         at(self.flash.1);
         at(self.peek_until);
-        if typed != 0 {
+        if typed != 0 && wpm_wake {
             at((now / 500 + 1) * 500);
         }
         if self.view == View::Switcher && !self.pairing() {
@@ -950,7 +997,50 @@ mod tests {
             alert_age: 0,
             now,
             wake: Cell::new(u64::MAX),
+            wpm_read: Cell::new(false),
         }
+    }
+
+    #[test]
+    fn status_and_names_make_the_whole_model() {
+        fn name<const N: usize>(s: &str) -> heapless::String<N> {
+            s.try_into().unwrap()
+        }
+        let model = Model {
+            layer: 2,
+            locked: 3,
+            layer_count: 5,
+            layer_names: core::array::from_fn(|i| name(["a", "b", "c", "d", "e", "", "g", "h"][i])),
+            hosts: core::array::from_fn(|i| crate::Host {
+                name: name(["", "Mac", "Pad", "Phone", "TV"][i]),
+                link: [
+                    HostLink::Away,
+                    HostLink::Connecting,
+                    HostLink::Pairing,
+                    HostLink::Empty,
+                    HostLink::Ready,
+                ][i],
+            }),
+            host: 4,
+            halves: [Half::Linked(Some(7)), Half::Asleep],
+            keys: 1 << 40 | 9,
+            mods: crate::Mods {
+                ctrl: true,
+                shift: false,
+                alt: true,
+                gui: true,
+            },
+            suspended: true,
+        };
+        let mut ui = Ui::new();
+        ui.set_status(&model.status(), 5);
+        assert_ne!(*ui.model(), model);
+        ui.set_names(&model.names());
+        assert_eq!(*ui.model(), model);
+        // Names stay when only the status changes.
+        ui.set_status(&Status::default(), 6);
+        assert_eq!(ui.model().names(), model.names());
+        assert_eq!(ui.model().status(), Status::default());
     }
 
     #[test]

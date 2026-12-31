@@ -839,6 +839,31 @@ fn touches_still_work_while_typing_changes_the_model() {
 }
 
 #[test]
+fn a_screen_woken_only_when_it_asks_misses_nothing_while_typing() {
+    screens(|name, i| {
+        let mut m = typical();
+        let (mut lazy, mut eager) = (Rig::new(i, &m), Rig::new(i, &m));
+        let mut next = lazy.settle();
+        for step in 0..1_800u64 {
+            lazy.now += 5;
+            eager.now += 5;
+            // Typing fast enough to move the speed, though between keys
+            // only the ageing of old ones can change it.
+            if step < 1_400 && step % 30 == 0 {
+                type_a_key(&mut m);
+                lazy.set(&m);
+                eager.set(&m);
+                next = lazy.settle();
+            } else if next.is_some_and(|t| t <= lazy.now) {
+                next = lazy.settle();
+            }
+            eager.settle();
+            assert!(lazy.panel == eager.panel, "{name}: {} ms", step * 5);
+        }
+    });
+}
+
+#[test]
 fn a_touch_asks_to_look_for_a_missing_half_once() {
     screens(|name, i| {
         for half in [Half::Lost, Half::Searching] {

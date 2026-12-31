@@ -1,5 +1,7 @@
 //! What the firmware tells the screen. Plain data: the firmware fills it in
-//! and hands it to [`Ui::set_model`](crate::Ui::set_model) when it changes.
+//! and hands it to [`Ui::set_model`](crate::Ui::set_model) when it changes,
+//! or in two parts: [`Status`] on every change and [`Names`] when the
+//! configuration does.
 
 /// Computers a dongle can type to: USB, then the four Bluetooth profiles.
 pub const HOSTS: usize = 5;
@@ -181,17 +183,110 @@ impl Model {
     }
     /// The next (`1`) or previous (`-1`) computer that is set up.
     pub fn neighbour(&self, step: i8) -> u8 {
-        let n = HOSTS as i8;
-        let mut i = self.host.min(n as u8 - 1) as i8;
-        for _ in 0..n {
-            i = (i + step).rem_euclid(n);
-            let link = self.hosts[i as usize].link;
-            if i == 0 || !matches!(link, HostLink::Empty | HostLink::Pairing) {
-                return i as u8;
-            }
-        }
-        self.host
+        neighbour(&self.links(), self.host, step)
     }
+    /// The link of every computer.
+    pub fn links(&self) -> [HostLink; HOSTS] {
+        self.hosts.each_ref().map(|h| h.link)
+    }
+    /// Everything but the names.
+    pub fn status(&self) -> Status {
+        Status {
+            layer: self.layer,
+            locked: self.locked,
+            layer_count: self.layer_count,
+            links: self.links(),
+            host: self.host,
+            halves: self.halves,
+            keys: self.keys,
+            mods: self.mods,
+            suspended: self.suspended,
+        }
+    }
+    /// The names alone.
+    pub fn names(&self) -> Names {
+        Names {
+            layers: self.layer_names.clone(),
+            hosts: self.hosts.each_ref().map(|h| h.name.clone()),
+        }
+    }
+    pub(crate) fn set_status(&mut self, s: &Status) {
+        self.layer = s.layer;
+        self.locked = s.locked;
+        self.layer_count = s.layer_count;
+        for (host, link) in self.hosts.iter_mut().zip(s.links) {
+            host.link = link;
+        }
+        self.host = s.host;
+        self.halves = s.halves;
+        self.keys = s.keys;
+        self.mods = s.mods;
+        self.suspended = s.suspended;
+    }
+    pub(crate) fn set_names(&mut self, names: &Names) {
+        self.layer_names.clone_from(&names.layers);
+        for (host, name) in self.hosts.iter_mut().zip(&names.hosts) {
+            host.name.clone_from(name);
+        }
+    }
+}
+
+/// The part of a [`Model`] that changes as the keyboard is used: small, and
+/// cheap to send on every key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Status {
+    /// See [`Model::layer`].
+    pub layer: u8,
+    /// See [`Model::locked`].
+    pub locked: u8,
+    /// See [`Model::layer_count`].
+    pub layer_count: u8,
+    /// The link of each of [`Model::hosts`].
+    pub links: [HostLink; HOSTS],
+    /// See [`Model::host`].
+    pub host: u8,
+    /// See [`Model::halves`].
+    pub halves: [Half; 2],
+    /// See [`Model::keys`].
+    pub keys: u64,
+    /// See [`Model::mods`].
+    pub mods: Mods,
+    /// See [`Model::suspended`].
+    pub suspended: bool,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Model::default().status()
+    }
+}
+
+/// The part of a [`Model`] that changes only with the configuration.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Names {
+    /// See [`Model::layer_names`].
+    pub layers: [LayerName; LAYERS],
+    /// The name of each of [`Model::hosts`].
+    pub hosts: [HostName; HOSTS],
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Model::default().names()
+    }
+}
+
+/// The next (`1`) or previous (`-1`) computer after `host` that is set up.
+pub(crate) fn neighbour(links: &[HostLink; HOSTS], host: u8, step: i8) -> u8 {
+    let n = HOSTS as i8;
+    let mut i = host.min(n as u8 - 1) as i8;
+    for _ in 0..n {
+        i = (i + step).rem_euclid(n);
+        if i == 0 || !matches!(links[i as usize], HostLink::Empty | HostLink::Pairing) {
+            return i as u8;
+        }
+    }
+    host
 }
 
 fn numbered<const N: usize>(prefix: &str, n: u8) -> heapless::String<N> {

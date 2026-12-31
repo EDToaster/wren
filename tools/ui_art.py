@@ -81,6 +81,8 @@ def font(spec):
     for c in chars:
         x0, y0, x1, y1 = face.getbbox(c, anchor="ls", mode="1" if mono else "L")
         advance = round(face.getlength(c) * 16)
+        # `Glyph::offset` is a u16.
+        assert len(bits) <= 0xFFFF, f"{spec['name']}: {c!r} starts past 64 KiB of bitmaps"
         if x1 <= x0 or y1 <= y0:
             glyphs.append(f"g({len(bits)},0,0,0,0,{advance})")
             continue
@@ -102,7 +104,7 @@ def font(spec):
         f"/// {spec['file']} at {spec['px']} px.\n"
         f"pub static {spec['name']}: Font = Font {{ chars: b\"{text}\", glyphs: &[{','.join(glyphs)}], "
         f"bits: {literal(bits)}, mono: {str(mono).lower()}, cap: {-top} }};\n",
-        len(bits) + 12 * len(chars),
+        len(bits) + 8 * len(chars),
     )
 
 
@@ -133,7 +135,7 @@ def build(folder):
     out += f"use crate::{{{', '.join(used)}}};\n\n"
     if spec.get("font"):
         out += (
-            "const fn g(offset: u32, w: u8, h: u8, x: i8, top: i8, advance: u16) -> Glyph {\n"
+            "const fn g(offset: u16, w: u8, h: u8, x: i8, top: i8, advance: u16) -> Glyph {\n"
             "    Glyph {\n        offset,\n        w,\n        h,\n        x,\n        top,\n        advance,\n    }\n}\n\n"
         )
     out += "\n".join("#[rustfmt::skip]\n" + text if not text.startswith("///") else text.replace("\npub", "\n#[rustfmt::skip]\npub", 1) for _, text, _ in parts)

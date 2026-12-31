@@ -157,9 +157,11 @@ pub fn reply(transport: Transport, token: u32, response: &RpcResponse, bootloade
 pub mod screen {
     use super::{M, Queue, Signal};
 
-    /// What to show. The coordinator signals it whenever it changes.
-    pub static MODEL: Signal<M, wren_ui::Model> = Signal::new();
-    /// Which design to show and how bright, at boot and when changed.
+    /// What to show, all but the names. The coordinator signals it
+    /// whenever it changes, which can be on every key.
+    pub static MODEL: Signal<M, wren_ui::Status> = Signal::new();
+    /// Which design to show, how bright and the names on it, at boot and
+    /// when the configuration changes.
     pub static LOOK: Signal<M, Look> = Signal::new();
     /// What the person asked for by touch, for the coordinator to do.
     pub static COMMANDS: Queue<wren_ui::Command, 8> = Queue::new();
@@ -171,7 +173,7 @@ pub mod screen {
     /// closed and opened again is never mistaken for the same one.
     pub static PAIRING: Signal<M, Option<wren_core::OpenWindow>> = Signal::new();
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct Look {
         /// Index into `wren_ui::SCREENS`.
         pub screen: u8,
@@ -179,5 +181,7 @@ pub mod screen {
         pub brightness: u8,
         /// Idle minutes until the backlight turns off; 0 keeps it on.
         pub off_after_min: u8,
+        /// Names of layers and computers.
+        pub names: wren_ui::Names,
     }
 }

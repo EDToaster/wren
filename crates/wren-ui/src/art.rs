@@ -1,13 +1,13 @@
 //! Fonts, tinted masks and pixel art. Fonts and masks are generated from
 //! TTF and SVG files by `tools/ui_art.py`; sprites are typed by hand.
 
-use crate::Color;
+use crate::{Color, color::flat};
 
 /// One character of a [`Font`].
 #[derive(Clone, Copy, Debug)]
 pub struct Glyph {
     /// First byte in [`Font::bits`].
-    pub offset: u32,
+    pub offset: u16,
     /// Bitmap width.
     pub w: u8,
     /// Bitmap height.
@@ -35,13 +35,30 @@ pub struct Font {
     pub cap: u8,
 }
 
+// Eight bytes a glyph: fonts hold hundreds of them.
+const _: () = assert!(size_of::<Glyph>() == 8);
+
 impl Font {
     pub(crate) fn glyph(&self, c: u8) -> Option<&Glyph> {
         // Letters exist in one case only in some fonts; fall back to it.
         [c, c.to_ascii_uppercase(), c.to_ascii_lowercase()]
             .iter()
-            .find_map(|c| self.chars.binary_search(c).ok())
+            .find_map(|c| self.index(*c))
             .and_then(|i| self.glyphs.get(i))
+    }
+    /// Where `c` is in `chars`. Most fonts are one unbroken run of ASCII,
+    /// where that is just the distance from the first character.
+    fn index(&self, c: u8) -> Option<usize> {
+        let (&first, &last) = (self.chars.first()?, self.chars.last()?);
+        let guess = usize::from(c.wrapping_sub(first));
+        if self.chars.get(guess) == Some(&c) {
+            return Some(guess);
+        }
+        if usize::from(last.wrapping_sub(first)) + 1 == self.chars.len() {
+            // Unbroken, so `c` would have been at `guess`.
+            return None;
+        }
+        self.chars.binary_search(&c).ok()
     }
     /// Whether every character of `text` can be drawn.
     pub fn has(&self, text: &str) -> bool {
@@ -97,10 +114,45 @@ pub(crate) fn tint(bits: &[u8], x: usize, flip: bool, color: Color, out: &mut [C
         15 => *px = color,
         v => *px = px.mix(color, u32::from(ALPHA[usize::from(v)])),
     };
+    // Two pixels from one byte, high nibble first; much of a shape's
+    // rectangle is empty and much of the rest solid.
+    let pair = |pair: &mut [Color], byte: u8| match byte {
+        0 => {}
+        0xff => flat(pair, color),
+        b => {
+            put(&mut pair[0], b >> 4);
+            if let Some(px) = pair.get_mut(1) {
+                put(px, b & 15);
+            }
+        }
+    };
     if flip {
-        for (px, x) in out.iter_mut().zip((0..=x).rev()) {
-            let byte = bits[x / 2];
-            put(px, if x & 1 == 0 { byte >> 4 } else { byte & 15 });
+        // Pixels `x`, `x - 1`, ... down to 0, so no more than `x + 1`.
+        let n = out.len().min(x + 1);
+        let mut out = &mut out[..n];
+        let mut x = x;
+        if x & 1 == 0
+            && let Some((px, rest)) = core::mem::take(&mut out).split_first_mut()
+        {
+            put(px, bits[x / 2] >> 4);
+            out = rest;
+            x = x.wrapping_sub(1);
+        }
+        if out.is_empty() {
+            return;
+        }
+        // Now `x` is odd: each byte gives its low nibble, then its high one.
+        for (two, byte) in out.chunks_mut(2).zip(bits[..=x / 2].iter().rev()) {
+            match *byte {
+                0 => {}
+                0xff => flat(two, color),
+                b => {
+                    put(&mut two[0], b & 15);
+                    if let Some(px) = two.get_mut(1) {
+                        put(px, b >> 4);
+                    }
+                }
+            }
         }
         return;
     }
@@ -112,14 +164,8 @@ pub(crate) fn tint(bits: &[u8], x: usize, flip: bool, color: Color, out: &mut [C
         put(px, bytes.next().map_or(0, |b| b & 15));
         out = rest;
     }
-    for (pair, byte) in out.chunks_mut(2).zip(bytes) {
-        // Much of a shape's rectangle is empty.
-        if *byte != 0 {
-            put(&mut pair[0], byte >> 4);
-            if let Some(px) = pair.get_mut(1) {
-                put(px, byte & 15);
-            }
-        }
+    for (two, byte) in out.chunks_mut(2).zip(bytes) {
+        pair(two, *byte);
     }
 }
 
@@ -144,3 +190,104 @@ impl Sprite {
 
 /// Colours for the characters of a [`Sprite`].
 pub type Palette = &'static [(u8, Color)];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One pixel at a time, as `tint` was first written.
+    fn plain_tint(bits: &[u8], x: usize, flip: bool, color: Color, out: &mut [Color]) {
+        let xs: &mut dyn Iterator<Item = usize> = if flip {
+            &mut (0..=x).rev()
+        } else {
+            &mut (x..bits.len() * 2)
+        };
+        for (px, x) in out.iter_mut().zip(xs) {
+            let byte = bits[x / 2];
+            match if x & 1 == 0 { byte >> 4 } else { byte & 15 } {
+                0 => {}
+                15 => *px = color,
+                v => *px = px.mix(color, u32::from(ALPHA[usize::from(v)])),
+            }
+        }
+    }
+
+    #[test]
+    fn tint_matches_a_plain_painter() {
+        let color = Color(0xf81f);
+        // Every byte, so every pair of nibbles, then runs of solid and empty
+        // bytes for the whole-byte shortcuts.
+        let mut bits = [0u8; 256 + 9];
+        bits[..256]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = i as u8);
+        bits[256..].copy_from_slice(&[0xff, 0xff, 0xff, 0, 0, 0, 0xff, 0, 0xff]);
+        for len in 0..12 {
+            for start in 0..bits.len() * 2 {
+                for flip in [false, true] {
+                    let bg: [Color; 12] = core::array::from_fn(|i| Color(0x1234 + i as u16 * 811));
+                    let (mut fast, mut plain) = (bg, bg);
+                    tint(&bits, start, flip, color, &mut fast[..len]);
+                    plain_tint(&bits, start, flip, color, &mut plain[..len]);
+                    assert_eq!(fast, plain, "x {start}, {len} px, flip {flip}");
+                }
+            }
+        }
+    }
+
+    const G: Glyph = Glyph {
+        offset: 0,
+        w: 0,
+        h: 0,
+        x: 0,
+        top: 0,
+        advance: 16,
+    };
+
+    /// The binary search `glyph` used before it learned to index.
+    fn plain_glyph(font: &Font, c: u8) -> Option<usize> {
+        [c, c.to_ascii_uppercase(), c.to_ascii_lowercase()]
+            .iter()
+            .find_map(|c| font.chars.binary_search(c).ok())
+    }
+
+    #[test]
+    fn glyphs_are_found_as_a_search_finds_them() {
+        static RUN: Font = Font {
+            chars: b" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            glyphs: &[G; 59],
+            bits: &[],
+            mono: false,
+            cap: 1,
+        };
+        static GAPS: Font = Font {
+            chars: b" .0123456789ABCabcxyz",
+            glyphs: &[G; 21],
+            bits: &[],
+            mono: false,
+            cap: 1,
+        };
+        static LOWER: Font = Font {
+            chars: b"abcdefghijklmnopqrstuvwxyz",
+            glyphs: &[G; 26],
+            bits: &[],
+            mono: false,
+            cap: 1,
+        };
+        static NONE: Font = Font {
+            chars: b"",
+            glyphs: &[],
+            bits: &[],
+            mono: false,
+            cap: 1,
+        };
+        for font in [&RUN, &GAPS, &LOWER, &NONE] {
+            for c in 0..=255u8 {
+                let found = font.glyph(c).map(core::ptr::from_ref);
+                let want = plain_glyph(font, c).map(|i| core::ptr::from_ref(&font.glyphs[i]));
+                assert_eq!(found, want, "{:?} in {:?}", c as char, font.chars);
+            }
+        }
+    }
+}
